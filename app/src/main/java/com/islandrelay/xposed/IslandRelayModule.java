@@ -1,0 +1,1394 @@
+package com.islandrelay.xposed;
+
+import android.app.Notification;
+import android.app.PendingIntent;
+import android.app.RemoteInput;
+import android.content.Context;
+import android.content.Intent;
+import android.util.Log;
+
+import com.islandrelay.ReplyKeys;
+
+import java.lang.reflect.Method;
+
+import io.github.libxposed.api.XposedInterface;
+import io.github.libxposed.api.XposedModule;
+import io.github.libxposed.api.XposedModuleInterface;
+
+/**
+ * libxposed API 102 入口（星流同款规范）。
+ *
+ * 为什么不用老的 de.robv.android.xposed.IXposedHookLoadPackage：
+ *   实测 LSPosed 2.2.2 上老接口的模块没有被加载（modules_*.log 里 0 条记录）。
+ *   星流自己的 META-INF/xposed/module.prop 写的是 minApiVersion=102 /
+ *   targetApiVersion=102，走的是 libxposed 新规范。这里对齐同一套。
+ *
+ * 补丁内容与老入口一致：给微信/QQ 通知补一个带 RemoteInput 的 action，
+ * 让星流（com.astraflow.tool）的通知分支走内联输入行，而不是浮窗回复。
+ */
+public final class IslandRelayModule extends XposedModule {
+
+    private static final String TAG = "IslandRelay";
+
+    /**
+     * 需要补 RemoteInput 的包。
+     *
+     * com.islandrelay 放在这里是自检用：投一条不带 RemoteInput 的普通测试通知，
+     * 如果 hook 生效，日志会出现 "patched com.islandrelay/... actions 0 -> 1"，
+     * 这就是补丁在 systemui 进程里真实执行的铁证，不必等真实 QQ 消息。
+     */
+    private static final String[] TARGET_PKGS = {
+            "com.tencent.mm",
+            "com.tencent.mobileqq",
+            "com.islandrelay",
+            "com.android.mms",
+            "org.telegram.messenger",
+    };
+
+    private static final String REPLY_LABEL = "回复";
+
+    private static volatile Context sCtx;
+
+    /** system_server 自己的 NotificationListener 实例（如果能拿到）。 */
+    private static volatile Object sListenerRef;
+
+    /** 当前是不是在 system_server 进程里。 */
+    private static volatile boolean sSystemServer = false;
+
+    /** notify hook 是否已在本进程挂上。 */
+    private static volatile boolean sNotifyHooked = false;
+
+    public IslandRelayModule() {
+        super();
+    }
+
+    @Override
+    public void onModuleLoaded(XposedModuleInterface.ModuleLoadedParam param) {
+        log(Log.INFO, TAG, "module loaded (libxposed api " + getApiVersion() + ")");
+
+        // ── QQ 发送通道的启动改到 onPackageLoaded 里 ──
+        // onModuleLoaded 时 /proc/self/cmdline 还是 <pre-initialized>，
+        // 判断不出当前是不是 QQ 主进程；只有 onPackageLoaded 才可靠。
+
+        // 方案 A：在 system_server 进程里，onPackageLoaded 永远不会收到 "android"，
+        // 只会收到它内部加载的各种子包（com.android.providers.settings 等）。
+        // 所以探针必须在模块加载时就把当前 classloader 存下来并试一次。
+        try {
+            ClassLoader cl = IslandRelayModule.class.getClassLoader();
+            String host = detectHostProcess();
+            log(Log.WARN, TAG, "onModuleLoaded host=" + host
+                    + " cl=" + (cl == null ? "null" : cl.getClass().getSimpleName()));
+            if ("system_server".equals(host)) {
+                log(Log.WARN, TAG, "=== IN SYSTEM_SERVER - probing now ===");
+                sSystemServer = true;
+                probeSystemServer(cl);
+            }
+            // IM 进程（任意子进程）都在这里挂 notify hook，
+            // 不依赖 onPackageLoaded 的触发时机。
+            if (host.startsWith("com.tencent.mobileqq") || host.startsWith("com.tencent.mm")) {
+                log(Log.WARN, TAG, "=== IM PROCESS " + host + " - hooking notify ===");
+                sNotifyHooked = true;
+                hookNotifyTopLevel(host.split(":")[0], cl);
+                if (host.startsWith("com.tencent.mobileqq") && !host.contains(":")) {
+                    hookPendingIntent(host, cl);
+                }
+            }
+        } catch (Throwable t) {
+            log(Log.ERROR, TAG, "onModuleLoaded probe fail: " + t);
+        }
+    }
+
+    /** 判断当前进程是不是 system_server。 */
+    private static String detectHostProcess() {
+        try {
+            // 读 /proc/self/cmdline 是最直接的办法
+            java.io.FileInputStream in = new java.io.FileInputStream("/proc/self/cmdline");
+            byte[] buf = new byte[128];
+            int n = in.read(buf);
+            in.close();
+            if (n <= 0) return "?";
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < n; i++) {
+                if (buf[i] == 0) break;
+                sb.append((char) (buf[i] & 0xFF));
+            }
+            return sb.toString();
+        } catch (Throwable t) {
+            return "err:" + t.getClass().getSimpleName();
+        }
+    }
+
+    @Override
+    public void onPackageLoaded(XposedModuleInterface.PackageLoadedParam param) {
+        String pkg = param.getPackageName();
+
+        // 方案 A：system_server 进程里，用 com.android.server.* 包的 classloader。
+        // onModuleLoaded 时 classloader 还是 LSPosed 的内存 dex（p1），
+        // 看不到 com.android.server.*；到 package loaded 阶段才是真 classloader。
+        if (pkg != null && pkg.startsWith("com.android.server")) {
+            log(Log.WARN, TAG, "system_server pkg loaded: " + pkg + " -> installing NMS hook");
+            sSystemServer = true;
+            ClassLoader cl = param.getDefaultClassLoader();
+            probeSystemServer(cl);
+            hookNmsEnqueue(cl);
+        }
+
+        // 最高层：在目标应用进程里 hook notify()，拿到原样 Notification
+        if ("com.tencent.mobileqq".equals(pkg) || "com.tencent.mm".equals(pkg)) {
+            log(Log.WARN, TAG, "target app loaded: " + pkg + " -> hooking notify");
+
+            // QQ 发送通道：等 AppRuntime 就绪后起本地 socket 服务。
+            // 只在该包真正 loaded 时启动；主进程过滤在 QQEntry 里做。
+            if ("com.tencent.mobileqq".equals(pkg)) {
+                try {
+                    com.islandrelay.qqsend.QQEntry.boot(pkg, param.getDefaultClassLoader());
+                } catch (Throwable t) {
+                    log(Log.ERROR, TAG, "QQEntry.boot fail: " + t);
+                }
+                hookPendingIntent(pkg, param.getDefaultClassLoader());
+                try {
+                    com.islandrelay.EnvSpoof.setXposedInterface(this);
+                    com.islandrelay.EnvSpoof.setHostClassLoader(param.getDefaultClassLoader());
+                    com.islandrelay.EnvSpoof.install();
+                } catch (Throwable t) {
+                    log(Log.ERROR, TAG, "EnvSpoof install fail: " + t);
+                }
+            }
+
+            hookNotifyTopLevel(pkg, param.getDefaultClassLoader());
+        }
+
+        log(Log.INFO, TAG, "package loaded: " + pkg);
+
+        if (!"com.android.systemui".equals(pkg)) return;
+
+        ClassLoader cl = param.getDefaultClassLoader();
+
+        captureContext(cl);
+        hookGetNotification(cl);
+        hookOnPosted(cl);
+    }
+
+    /**
+     * 方案 A 核心：在 NMS 的 enqueueNotificationInternal 上挂缓存 hook。
+     *
+     * 为何能拿到 PendingIntent：
+     *   NMS 就是通知入队的地方，那一刻它持有目标应用原样的 Notification，
+     *   PendingIntent 从未离开过这个进程。缓存下来的 actions 可以随时 send()。
+     *
+     * 选参参数为 12 的重载（最完整那个）。
+     */
+    private void hookNmsEnqueue(ClassLoader cl) {
+        try {
+            Class<?> nms = null;
+            for (ClassLoader c : new ClassLoader[]{
+                    cl, ClassLoader.getSystemClassLoader(),
+                    Thread.currentThread().getContextClassLoader(),
+                    IslandRelayModule.class.getClassLoader()}) {
+                if (c == null) continue;
+                try {
+                    nms = Class.forName("com.android.server.notification.NotificationManagerService", false, c);
+                    break;
+                } catch (Throwable ignored) {
+                }
+            }
+            if (nms == null) {
+                log(Log.ERROR, TAG, "hookNmsEnqueue: NMS not found");
+                return;
+            }
+
+            Method target = null;
+            for (Method m : nms.getDeclaredMethods()) {
+                if (!"enqueueNotificationInternal".equals(m.getName())) continue;
+                if (m.getParameterCount() == 12) { target = m; break; }
+                if (target == null) target = m;
+            }
+            if (target == null) {
+                log(Log.ERROR, TAG, "hookNmsEnqueue: enqueueNotificationInternal not found");
+                return;
+            }
+            target.setAccessible(true);
+            final Method fm = target;
+            final int pc = fm.getParameterCount();
+            log(Log.WARN, TAG, "installing NMS enqueue hook, params=" + pc);
+
+            hook(fm).intercept(chain -> {
+                Object ret = chain.proceed();
+                try {
+                    captureFromEnqueueArgs(chain, pc);
+                } catch (Throwable t) {
+                    log(Log.WARN, TAG, "enqueue capture fail: " + t);
+                }
+                return ret;
+            });
+            log(Log.WARN, TAG, "=== NMS ENQUEUE HOOK INSTALLED ===");
+        } catch (Throwable t) {
+            log(Log.ERROR, TAG, "hookNmsEnqueue fail: " + t);
+        }
+    }
+
+    /**
+     * 从 enqueue 的参数里取 Notification，把带 RemoteInput 的 actions 缓存。
+     *
+     * 实测参数表（ColorOS / Android 15）：
+     *   0:String(pkg) 1:String(tag) 2:Integer(userId) 3:Integer(id)
+     *   4:null 5:Integer 6:Notification  7:Integer 8:Boolean
+     *   9:PostNotificationTracker 10:Boolean 11:Boolean
+     *
+     * 注意：不能用 instanceof Notification 判断——
+     *   插件里的 Notification 引用与 system_server 里的不是同一个 Class 对象，
+     *   instanceof 恒为 false。改按类名判断。
+     */
+    private void captureFromEnqueueArgs(io.github.libxposed.api.XposedInterface.Chain chain, int pc) {
+        Object nObj = chain.getArg(6);
+        String cls6 = nObj == null ? "null" : nObj.getClass().getName();
+        log(Log.INFO, TAG, "[NMS] arg6=" + cls6);
+
+        if (nObj == null) {
+            for (int i = 0; i < pc; i++) {
+                Object a = chain.getArg(i);
+                if (a == null) continue;
+                String cn = a.getClass().getName();
+                if (cn.endsWith("android.app.Notification")) { nObj = a; break; }
+            }
+        }
+        if (nObj == null) return;
+        String cn = nObj.getClass().getName();
+        if (!cn.endsWith("android.app.Notification")) {
+            log(Log.INFO, TAG, "[NMS] not-notification class=" + cn);
+            return;
+        }
+
+        try {
+            String pkg = String.valueOf(chain.getArg(0));
+            String tag = chain.getArg(1) == null ? null : String.valueOf(chain.getArg(1));
+            int id = chain.getArg(3) instanceof Integer ? (Integer) chain.getArg(3) : -1;
+
+            Object[] actions = readActions(nObj);
+            int len = actions == null ? -1 : actions.length;
+            if (len < 0) {
+                // 只列非 static 的实例字段，这才是真正的数据成员
+                StringBuilder sb = new StringBuilder();
+                Class<?> cc = nObj.getClass();
+                int guard = 0;
+                while (cc != null && guard++ < 3) {
+                    for (java.lang.reflect.Field f : cc.getDeclaredFields()) {
+                        if (java.lang.reflect.Modifier.isStatic(f.getModifiers())) continue;
+                        sb.append(f.getName()).append('(').append(f.getType().getSimpleName()).append(") ");
+                    }
+                    cc = cc.getSuperclass();
+                }
+                log(Log.INFO, TAG, "[NMS] INSTFIELDS " + sb);
+            }
+            log(Log.INFO, TAG, "[NMS] act=" + len + " pkg=" + pkg + "/" + id);
+            if (actions == null || actions.length == 0) return;
+
+            // 逐个 action 看有没有 RemoteInput（多路兜底：getRemoteInputs / ri 字段）
+            int riCount = 0;
+            for (Object a : actions) {
+                if (a == null) continue;
+                Object ris = callNoArg(a, "getRemoteInputs");
+                if (ris == null) ris = readField(a, "mRemoteInputs");
+                if (ris == null) ris = readField(a, "remoteInputs");
+                if (ris instanceof Object[] && ((Object[]) ris).length > 0) riCount++;
+            }
+            log(Log.INFO, TAG, "[NMS] act=" + actions.length + " ri=" + riCount
+                    + " pkg=" + pkg + "/" + id);
+            if (riCount == 0) return;
+
+            log(Log.WARN, TAG, "[NMS] CACHE " + pkg + "/" + id + " tag=" + tag
+                    + " actions=" + actions.length + " ri=" + riCount);
+            storeActions(pkg, tag, id, actions);
+        } catch (Throwable t) {
+            log(Log.WARN, TAG, "[NMS] capture fail: " + t);
+        }
+    }
+
+    /** 全局缓存：key -> actions 数组（跨包共享，供发送时取）。 */
+    private static final java.util.HashMap<String, Object[]> sNmsCache = new java.util.HashMap<>();
+
+    // ───────────────────── 反射工具（多路兜底） ─────────────────────
+
+    /** 读 actions：逐字段尝试并输出异常原因。 */
+    private Object[] readActions(Object n) {
+        if (n == null) return null;
+        Class<?> c = n.getClass();
+        int guard = 0;
+        while (c != null && guard++ < 6) {
+            java.lang.reflect.Field[] fs;
+            try {
+                fs = c.getDeclaredFields();
+            } catch (Throwable t) {
+                log(Log.WARN, TAG, "getDeclaredFields fail at " + c.getName() + ": " + t);
+                c = c.getSuperclass();
+                continue;
+            }
+            for (java.lang.reflect.Field f : fs) {
+                if (java.lang.reflect.Modifier.isStatic(f.getModifiers())) continue;
+                String fn = f.getName();
+                String tn = f.getType().getSimpleName();
+                if (!"actions".equals(fn) && !tn.contains("Action")) continue;
+                try {
+                    f.setAccessible(true);
+                    Object v = f.get(n);
+                    log(Log.INFO, TAG, "[READ] " + fn + ":" + tn + " = "
+                            + (v == null ? "null" : v.getClass().getSimpleName()
+                               + "/" + java.lang.reflect.Array.getLength(v)));
+                    if (v instanceof Object[]) {
+                        Object[] arr = (Object[]) v;
+                        if (arr.length > 0) return arr;
+                    }
+                } catch (Throwable t) {
+                    log(Log.WARN, TAG, "[READ] " + fn + " fail: " + t.getClass().getSimpleName()
+                            + " " + t.getMessage());
+                }
+            }
+            c = c.getSuperclass();
+        }
+        return null;
+    }
+
+    /** 扫描实例字段，找类型名匹配的数组字段。 */
+    private static Object[] scanByType(Object obj, String typeHint) {
+        Class<?> c = obj.getClass();
+        int guard = 0;
+        while (c != null && guard++ < 6) {
+            try {
+                for (java.lang.reflect.Field f : c.getDeclaredFields()) {
+                    if (java.lang.reflect.Modifier.isStatic(f.getModifiers())) continue;
+                    String tn = f.getType().getSimpleName();
+                    String tn2 = f.getType().getName();
+                    if (!tn.contains(typeHint) && !tn2.contains("$Action")) continue;
+                    try {
+                        f.setAccessible(true);
+                        Object v = f.get(obj);
+                        if (v instanceof Object[]) {
+                            Object[] arr = (Object[]) v;
+                            if (arr.length > 0) {
+                                return arr;
+                            }
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            c = c.getSuperclass();
+        }
+        return null;
+    }
+
+    /** 沿类链找字段，public / declared / 全遍历 三级兼试。 */
+    private static Object readField(Object obj, String name) {
+        if (obj == null) return null;
+        Class<?> c = obj.getClass();
+        int guard = 0;
+        while (c != null && guard++ < 6) {
+            // 1. public 字段
+            try {
+                java.lang.reflect.Field f = c.getField(name);
+                f.setAccessible(true);
+                return f.get(obj);
+            } catch (NoSuchFieldException ignored) {
+            } catch (Throwable t) {
+                return null;
+            }
+            // 2. declared
+            try {
+                java.lang.reflect.Field f = c.getDeclaredField(name);
+                f.setAccessible(true);
+                return f.get(obj);
+            } catch (NoSuchFieldException ignored) {
+            } catch (Throwable t) {
+                return null;
+            }
+            // 3. 全遍历按名字匹配（跨 ClassLoader 时 getDeclaredField 可能不可靠）
+            try {
+                for (java.lang.reflect.Field f : c.getDeclaredFields()) {
+                    if (name.equals(f.getName())) {
+                        f.setAccessible(true);
+                        return f.get(obj);
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            c = c.getSuperclass();
+        }
+        return null;
+    }
+
+    /** 无参反射调用，沿类链找方法。 */
+    private static Object callNoArg(Object obj, String name) {
+        if (obj == null) return null;
+        java.lang.reflect.Method m = findNoArg(obj.getClass(), name);
+        if (m == null) return null;
+        try {
+            m.setAccessible(true);
+            return m.invoke(obj);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private static java.lang.reflect.Method findNoArg(Class<?> c, String name) {
+        while (c != null) {
+            try {
+                return c.getDeclaredMethod(name);
+            } catch (NoSuchMethodException e) {
+                c = c.getSuperclass();
+            } catch (Throwable t) {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    private static synchronized void storeActions(String pkg, String tag, int id, Object[] actions) {
+        if (pkg == null) return;
+        if (sNmsCache.size() > 64) sNmsCache.clear();
+        sNmsCache.put(pkg, actions);
+        sNmsCache.put(pkg + "/" + id + "/" + tag, actions);
+    }
+
+    /** 供 system_server 侧的发送广播使用。 */
+    static synchronized Object[] getNmsActions(String pkg) {
+        return pkg == null ? null : sNmsCache.get(pkg);
+    }
+
+    /**
+     * 最高层 hook：应用进程调用 NotificationManager.notify() 时抓取。
+     *
+     * 实测结论：
+     *   QQ 的 notify() 里传的 Notification，actions 字段能读到；
+     *   但若操作不完整（比如只在 :remotecontrol 子进程挂上），收不到通知。
+     *
+     * 因此本方法同时做两件事：
+     *   1. 尝试将 actions 序列化为可跨进程传递的形式（PendingIntent 本就不能跨进程，
+     *      所以这里只记录“这个包有带 RemoteInput 的通知”，并保存 resultKey/label 等元数据）。
+     *   2. 若同进程内能直接 send，则直接发。
+     */
+    private static volatile boolean sPiHooked = false;
+
+    /**
+     * 在 QQ 进程内 hook PendingIntent.getActivity/getBroadcast，抓取 contentIntent 的 extras
+     * （action=com.tencent.mobileqq.action.MAINACTIVITY 时带 key_uin / troopuin / chatType 等），
+     * 存入 NotifIntentStore，供后续通知 notify 时按标题+正文关联。
+     */
+    private void hookPendingIntent(String pkg, ClassLoader cl) {
+        if (sPiHooked) return;
+        sPiHooked = true;
+        try {
+            Class<?> piCls = cl.loadClass("android.app.PendingIntent");
+            int hooked = 0;
+            for (Method m : piCls.getDeclaredMethods()) {
+                String n = m.getName();
+                if (!"getActivity".equals(n) && !"getActivities".equals(n)
+                        && !"getBroadcast".equals(n) && !"getService".equals(n)
+                        && !"getForegroundService".equals(n)) continue;
+                Class<?>[] ps = m.getParameterTypes();
+                int intentIdx = -1;
+                for (int i = 0; i < ps.length; i++) {
+                    if (ps[i] != null && "android.content.Intent".equals(ps[i].getName())) {
+                        intentIdx = i;
+                        break;
+                    }
+                }
+                final boolean isArray = intentIdx >= 0 && ps[intentIdx].isArray();
+                if (intentIdx < 0) continue;
+                final int idx = intentIdx;
+                m.setAccessible(true);
+                hook(m).intercept(chain -> {
+                    Object ret = chain.proceed();
+                    try {
+                        Object arg = chain.getArg(idx);
+                        Intent in = null;
+                        if (arg instanceof Intent) {
+                            in = (Intent) arg;
+                        } else if (arg instanceof Intent[]) {
+                            Intent[] arr = (Intent[]) arg;
+                            if (arr.length > 0) in = arr[arr.length - 1];
+                        }
+                        if (in != null) {
+                            String act = in.getAction();
+                            if (act != null && (act.contains("MAINACTIVITY")
+                                    || act.contains("notification") || act.contains("open_chat"))) {
+                                String dump = dumpIntentExtras(in);
+                                com.islandrelay.qqsend.NotifIntentStore.rememberIntent(dump);
+                                Log.i(TAG, "PI_CAPTURE act=" + act + " " + dump);
+                            }
+                        }
+                    } catch (Throwable t) {
+                        Log.w(TAG, "PI_CAPTURE fail: " + t);
+                    }
+                    return ret;
+                });
+                hooked++;
+            }
+            log(Log.WARN, TAG, "hookPendingIntent installed count=" + hooked);
+        } catch (Throwable t) {
+            log(Log.WARN, TAG, "hookPendingIntent fail: " + t);
+        }
+    }
+
+    /** 把 Intent 的 extras 全量转成单行文本（key=value）。 */
+    private static String dumpIntentExtras(Intent in) {
+        StringBuilder sb = new StringBuilder();
+        try {
+            android.os.Bundle b = in.getExtras();
+            if (b == null) return "extras=null";
+            for (String k : b.keySet()) {
+                Object v = b.get(k);
+                sb.append(k).append('=').append(v == null ? "null" : String.valueOf(v)).append(';');
+            }
+        } catch (Throwable t) {
+            sb.append("err=").append(t);
+        }
+        return sb.toString();
+    }
+
+    private void hookNotifyTopLevel(String pkg, ClassLoader cl) {
+        try {
+            Class<?> nmCls = cl.loadClass("android.app.NotificationManager");
+            for (Method m : nmCls.getDeclaredMethods()) {
+                String n = m.getName();
+                if (!"notify".equals(n) && !"notifyAsPackage".equals(n)) continue;
+                Class<?>[] ps = m.getParameterTypes();
+                boolean hasNotif = false;
+                for (Class<?> p : ps) {
+                    if (p != null && "android.app.Notification".equals(p.getName())) { hasNotif = true; break; }
+                }
+                if (!hasNotif) continue;
+                m.setAccessible(true);
+                final Method fm = m;
+                final int pc = ps.length;
+                log(Log.WARN, TAG, "installing notify hook on " + pkg + " sig=" + m);
+                hook(fm).intercept(chain -> {
+                    try {
+                        for (int i = 0; i < pc; i++) {
+                            Object a = chain.getArg(i);
+                            if (a == null) continue;
+                            if (!a.getClass().getName().endsWith("android.app.Notification")) continue;
+                            // 把最近捕获的 MAINACTIVITY contentIntent extras 按通知 id/标题+正文绑定
+                            try {
+                                Notification nn = (Notification) a;
+                                if (nn.extras != null) {
+                                    CharSequence t = nn.extras.getCharSequence(Notification.EXTRA_TITLE);
+                                    CharSequence x = nn.extras.getCharSequence(Notification.EXTRA_TEXT);
+                                    int nid = -1;
+                                    for (int j = 0; j < pc; j++) {
+                                        Object o = chain.getArg(j);
+                                        if (o instanceof Integer && (Integer) o > 0) { nid = (Integer) o; break; }
+                                    }
+                                    com.islandrelay.qqsend.NotifIntentStore.bindNotification(
+                                            nid,
+                                            t == null ? null : t.toString(),
+                                            x == null ? null : x.toString(),
+                                            nn.when);
+                                }
+                            } catch (Throwable ignored) {}
+                            Object[] acts = readActions(a);
+                            int len = acts == null ? -1 : acts.length;
+                            log(Log.INFO, TAG, "[TOP] " + pkg + " arg" + i + " act=" + len);
+                            if (acts != null && acts.length > 0) {
+                                String tag = null;
+                                int nid = -1;
+                                for (int j = 0; j < pc; j++) {
+                                    Object o = chain.getArg(j);
+                                    if (o instanceof String) {
+                                        String s = (String) o;
+                                        if (s.indexOf('.') > 0) { /* pkg arg, ignore */ }
+                                        else if (tag == null) tag = s;
+                                    } else if (o instanceof Integer) {
+                                        int v = (Integer) o;
+                                        if (nid < 0 && v > 0) nid = v;
+                                    }
+                                }
+                                storeActions(pkg, tag, nid, acts);
+                                log(Log.WARN, TAG, "[TOP] CACHE " + pkg + "/" + nid + " actions=" + acts.length);
+                                break;
+                            }
+                        }
+                    } catch (Throwable t) {
+                        log(Log.WARN, TAG, "top capture fail: " + t);
+                    }
+                    return chain.proceed();
+                });
+            }
+        } catch (Throwable t) {
+            log(Log.WARN, TAG, "hookNotifyTopLevel fail (" + pkg + "): " + t);
+        }
+    }
+
+    /**
+     * system_server 探针：只验证能否反射访问 NotificationManagerService，
+     * 不 hook、不修改、不拦截。
+     */
+    private void probeSystemServer(ClassLoader cl) {
+        try {
+            Class<?> nms = null;
+            Throwable last = null;
+
+            // 多路 hi 尝试：传入的 cl -> 系统 cl -> 当前线程 cl -> Class.forName
+            ClassLoader[] cands = new ClassLoader[] {
+                    cl,
+                    ClassLoader.getSystemClassLoader(),
+                    Thread.currentThread().getContextClassLoader(),
+                    IslandRelayModule.class.getClassLoader(),
+            };
+            for (ClassLoader c : cands) {
+                if (c == null) continue;
+                try {
+                    nms = Class.forName("com.android.server.notification.NotificationManagerService", false, c);
+                    log(Log.WARN, TAG, "probe: NMS found via " + c.getClass().getSimpleName()
+                            + " -> " + nms.getName());
+                    break;
+                } catch (Throwable t) {
+                    last = t;
+                }
+            }
+            if (nms == null) {
+                log(Log.ERROR, TAG, "probe: NMS not found in any classloader, last=" + last);
+                return;
+            }
+
+            Method[] ms = nms.getDeclaredMethods();
+            int enqueue = 0;
+            for (Method m : ms) {
+                if ("enqueueNotificationInternal".equals(m.getName())) {
+                    enqueue++;
+                    log(Log.WARN, TAG, "probe: found " + m.getName()
+                            + " params=" + m.getParameterCount());
+                }
+            }
+            log(Log.WARN, TAG, "probe: enqueueNotificationInternal count=" + enqueue);
+
+            Class<?> lp = cl.loadClass("com.android.server.notification.NotificationRecord");
+            log(Log.WARN, TAG, "probe: NotificationRecord loaded, methods="
+                    + lp.getDeclaredMethods().length);
+
+            log(Log.WARN, TAG, "=== PROBE OK - system_server hookable ===");
+        } catch (Throwable t) {
+            log(Log.ERROR, TAG, "probe fail: " + t);
+        }
+    }
+
+    /** 抓 Application.attach(Context) 拿 systemui 的 Context。 */
+    private void captureContext(ClassLoader cl) {
+        try {
+            Class<?> appCls = cl.loadClass("android.app.Application");
+            Method attach = appCls.getDeclaredMethod("attach", Context.class);
+            attach.setAccessible(true);
+            hook(attach).intercept(chain -> {
+                Object r = chain.proceed();
+                Object a0 = chain.getArg(0);
+                if (a0 instanceof Context) {
+                    sCtx = (Context) a0;
+                    log(Log.INFO, TAG, "captured systemui context");
+                    // context 拿到后才注册发送广播（时机依赖，避免注册时 sCtx 为空）
+                    hookSendReceiver();
+                }
+                return r;
+            });
+        } catch (Throwable t) {
+            log(Log.WARN, TAG, "attach hook fail: " + t);
+        }
+    }
+
+    /**
+     * 主注入点：StatusBarNotification.getNotification()。
+     *
+     * 所有消费者（星流的通知特性、systemui 渲染、我们自己的 NLS）拿到的都是
+     * 这个方法返回的对象，改一次全局可见。这比 hook onNotificationPosted 稳，
+     * 因为星流自己也 hook 了那里，先后顺序不可控。
+     */
+    private void hookGetNotification(ClassLoader cl) {
+        try {
+            Class<?> sbn = cl.loadClass("android.service.notification.StatusBarNotification");
+            final Method getNotif = sbn.getDeclaredMethod("getNotification");
+            final Method getPkg = sbn.getMethod("getPackageName");
+            final Method getId = sbn.getMethod("getId");
+            final Method getTag = sbn.getMethod("getTag");
+            getNotif.setAccessible(true);
+
+            hook(getNotif).intercept(chain -> {
+                Object ret = chain.proceed();
+                if (!(ret instanceof Notification)) return ret;
+                try {
+                    Object self = chain.getThisObject();
+                    String pkg = (String) getPkg.invoke(self);
+                    // 诊断：所有 IM 包读到就记一行，确认星流是否走这条读路径。
+                    if (pkg != null && pkg.startsWith("com.tencent")) {
+                        Notification diag = (Notification) ret;
+                        Log.i(TAG, "READ " + pkg + "/" + getId.invoke(self)
+                                + " tag=" + getTag.invoke(self)
+                                + " actions=" + (diag.actions == null ? 0 : diag.actions.length)
+                                + " ri=" + (hasRemoteInput(diag) ? 1 : 0)
+                                + " " + describeActions(diag, pkg));
+                    }
+                    if (!targeted(pkg)) return ret;
+                    Notification n = (Notification) ret;
+                    int id = (Integer) getId.invoke(self);
+                    String tag = (String) getTag.invoke(self);
+                    boolean hadRi = hasRemoteInput(n);
+
+                    // 关键：QQ 会先用带 reply action 的通知投递，再立刻用
+                    // 不带 action 的版本覆盖同一个 key。我们读到的往往是覆盖后那份。
+                    // 所以按 key 记住最后一次见到的带 RemoteInput 的 actions，
+                    // 后来被覆盖成 actions=0 时把它补回去。
+                    String key = pkg + "/" + id + "/" + tag;
+                    if (hadRi) {
+                        Notification.Action[] foreign = filterForeign(n.actions, pkg);
+                        if (foreign != null) {
+                            rememberActions(key, foreign);
+                            rememberActions(pkg + "/latest", foreign);
+                        }
+                    } else {
+                        Notification.Action[] cached = recallActions(key);
+                        if (cached != null && cached.length > 0) {
+                            n.actions = cached;
+                            hadRi = true;
+                            Log.i(TAG, "restored actions " + key + " -> " + cached.length);
+                        }
+                    }
+
+                    // 即使通知本身已带 RemoteInput（新版 QQ 原生就带），
+                    // 仍要补消息形态标记：星流按 category / shortcutId 判分支，
+                    // 缺这两样就走浮窗回复，而不是内联输入行。
+                    patchCategory(n, pkg, id, tag);
+                    if (hadRi) return ret;
+                    patch(pkg, id, tag, n);
+                } catch (Throwable t) {
+                    log(Log.WARN, TAG, "getNotification patch fail: " + t);
+                }
+                return ret;
+            });
+            log(Log.INFO, TAG, "hook installed on StatusBarNotification.getNotification");
+        } catch (Throwable t) {
+            log(Log.ERROR, TAG, "getNotification hook install fail: " + t);
+        }
+    }
+
+    /** 兜底：通知从 NotificationListener 流进来时也补一次。 */
+    private void hookOnPosted(ClassLoader cl) {
+        try {
+            Class<?> cls = cl.loadClass("com.android.systemui.statusbar.NotificationListener");
+            Method m = null;
+            for (Method mm : cls.getDeclaredMethods()) {
+                if ("onNotificationPosted".equals(mm.getName())) { m = mm; break; }
+            }
+            if (m == null) {
+                log(Log.WARN, TAG, "onNotificationPosted not found");
+                return;
+            }
+            final Method fm = m;
+            fm.setAccessible(true);
+            hook(fm).intercept(chain -> {
+                try {
+                    // 存下 systemui 自己的 NotificationListener 实例。
+                    // 它是 NLS 宿主，getActiveNotifications() 返回的对象带真 PendingIntent，
+                    // 用于在 systemui 重启后补缓存（那时 onPosted 不会再触发）。
+                    Object self = chain.getThisObject();
+                    if (self != null) sListenerRef = self;
+
+                    Object sbnObj = chain.getArg(0);
+                    if (sbnObj != null) {
+                        Class<?> sbnCls = sbnObj.getClass();
+                        String pkg = (String) sbnCls.getMethod("getPackageName").invoke(sbnObj);
+                        if (targeted(pkg)) {
+                            Notification n = (Notification)
+                                    sbnCls.getMethod("getNotification").invoke(sbnObj);
+                            if (n != null) {
+                                int id = (Integer) sbnCls.getMethod("getId").invoke(sbnObj);
+                                String tag = (String) sbnCls.getMethod("getTag").invoke(sbnObj);
+
+                                // ── 先记录原始值，再动手。补丁一旦执行就无法再看到原貌。 ──
+                                int rawN = n.actions == null ? 0 : n.actions.length;
+                                String rawDetail = describeActions(n, pkg);
+                                log(Log.INFO, TAG, "RAW " + pkg + "/" + id + " tag=" + tag
+                                        + " actions=" + rawN + " " + rawDetail);
+
+                                // 只缓存「不是我们自己补的」那些 action。
+                                // 判据：actionIntent 指向 com.islandrelay 的就是我们加的假通道，
+                                // 缓存它会导致每次 send 都绕回自己，看起来像成功实际什么都没发。
+                                Notification.Action[] own = filterForeign(n.actions, pkg);
+                                if (own != null && own.length > 0) {
+                                    rememberActions(pkg + "/latest", own);
+                                    rememberActions(pkg + "/" + id + "/" + tag, own);
+                                    log(Log.INFO, TAG, "cached actions onPosted " + pkg
+                                            + "/" + id + " n=" + own.length);
+                                }
+                                patchCategory(n, pkg, id, tag);
+                                if (!hasRemoteInput(n)) patch(pkg, id, tag, n);
+                            }
+                        }
+                    }
+                } catch (Throwable t) {
+                    log(Log.WARN, TAG, "onPosted patch fail: " + t);
+                }
+                return chain.proceed();
+            });
+            log(Log.INFO, TAG, "hook installed on NotificationListener.onNotificationPosted");
+        } catch (Throwable t) {
+            log(Log.ERROR, TAG, "onPosted hook install fail: " + t);
+        }
+    }
+
+    /**
+     * 补消息形态标记。
+     *
+     * 星流按通知是不是「消息型」决定走内联输入行还是浮窗回复。
+     * 判定依据是 Android 标准的三件套：
+     *   Notification.category = CATEGORY_MESSAGE
+     *   Notification.shortcutId != null （conversation shortcut）
+     *   MessagingStyle（可选，部分实现用它判）
+     *
+     * QQ / 微信的通知是 category=null、shortcutId=null、BigTextStyle，
+     * 所以三个条件一个都不满足，必然落进浮窗回复分支。
+     *
+     * 这里只改内存里的 Notification 对象字段，不发通知、不改原应用。
+     */
+    private static void patchCategory(Notification n, String pkg, int id, String tag) {
+        try {
+            boolean changed = false;
+            if (!Notification.CATEGORY_MESSAGE.equals(n.category)) {
+                n.category = Notification.CATEGORY_MESSAGE;
+                changed = true;
+            }
+            // shortcutId 是 conversation 的身份标识，星流用它区分会话。
+            // Notification 上没有公开 setter，只能写隐藏字段 mShortcutId，
+            // 顺带清 mShortcutIdBuffer，避免旧缓存值盖住。
+            if (n.getShortcutId() == null) {
+                String sid = pkg + ":" + (tag == null ? String.valueOf(id) : tag);
+                if (setField(n, "mShortcutId", sid) || setField(n, "shortcutId", sid)) {
+                    changed = true;
+                }
+                setField(n, "mShortcutIdBuffer", null);
+            }
+            if (changed) {
+                Log.i(TAG, "flagged message-shape " + pkg + "/" + id
+                        + " cat=" + n.category + " sid=" + n.getShortcutId());
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "patchCategory fail: " + t);
+        }
+    }
+
+    // ───────────────────── systemui 侧发送 ─────────────────────
+
+    /**
+     * systemui 侧直接投递。
+     *
+     * 为何必须在 systemui 里做：
+     *   app 进程的 NLS 拿到的通知是 NMS 通过 binder 序列化的新副本，
+     *   不经过 getNotification() 的 hook，所以那边永远 actions=0。
+     *   只有 systemui 进程内的对象才持有真正的 PendingIntent。
+     */
+    /** 缓存 PendingIntent 里 key_peerId 的映射，用于 systemui 侧直接查会话 uid。 */
+    private static final java.util.HashMap<String, String> sPeerIdCache = new java.util.HashMap<>();
+
+    private void hookSendReceiver() {
+        try {
+            final Context ctx = sCtx;
+            if (ctx == null) {
+                log(Log.WARN, TAG, "send receiver: no context yet");
+                return;
+            }
+            android.content.BroadcastReceiver r = new android.content.BroadcastReceiver() {
+                @Override
+                public void onReceive(android.content.Context c, android.content.Intent intent) {
+                    if (intent == null) return;
+                    if (ReplyKeys.ACTION_REPLY_RESULT.equals(intent.getAction())) {
+                        // Socket 不能在主线程，必须丢到后台线程；处理完再打日志。
+                        final android.content.Context cx = c;
+                        final android.content.Intent it = intent;
+                        Thread t = new Thread(() -> {
+                            boolean ok = trySysuiDirectReply(cx, it);
+                            log(Log.INFO, TAG, "sysui direct reply handled ok=" + ok);
+                            if (!ok) {
+                                // 非 QQ 包或 QQ 内核不可用：转发回 app 的 manifest receiver，
+                                // 走原有 ReplyResultReceiver → ReplySender 链路，避免回归。
+                                try {
+                                    android.content.Intent fwd = new android.content.Intent(it);
+                                    fwd.setPackage("com.islandrelay");
+                                    cx.sendBroadcast(fwd);
+                                    log(Log.INFO, TAG, "sysui direct fallback forwarded to app");
+                                } catch (Throwable ignored) {}
+                            }
+                        }, "island-sysui-reply");
+                        t.setDaemon(true);
+                        t.start();
+                        return;
+                    }
+                    String pkg = intent.getStringExtra("pkg");
+                    String text = intent.getStringExtra("text");
+                    log(Log.INFO, TAG, "send req pkg=" + pkg + " text=" + text);
+                    boolean ok = sendFromNmsCache(ctx, pkg, text);
+                    if (!ok) {
+                        log(Log.INFO, TAG, "nms cache miss, fallback to systemui path");
+                        ok = sendFromSystemUi(ctx, pkg, text);
+                    }
+                    log(Log.INFO, TAG, "send done ok=" + ok);
+                }
+            };
+            android.content.IntentFilter f = new android.content.IntentFilter(
+                    "com.islandrelay.SYSUI_SEND");
+            f.addAction(ReplyKeys.ACTION_REPLY_RESULT);
+            ctx.registerReceiver(r, f, android.content.Context.RECEIVER_EXPORTED);
+            log(Log.INFO, TAG, "sysui send receiver registered");
+        } catch (Throwable t) {
+            log(Log.ERROR, TAG, "hookSendReceiver fail: " + t);
+        }
+    }
+
+    /**
+     * 在 systemui 进程内接管隆上回复。
+     *
+     * 背景：ColorOS Hans 会把后台的 com.islandrelay 标记 FROZEN，AMS 以
+     * DEFER_BY_OPLUS 无限期挂起发往该应用的 manifest 广播（REPLY_RESULT），
+     * cmd activity unfreeze --sticky 也很快被 Hans 重新冻上。
+     * 而 systemui 进程稳定常驻、持有 INTERNET 权限，可直接回环连 QQ 内核查会话并发送。
+     *
+     * 链路：星流岛内回复 → 补丁 RemoteInput PendingIntent →
+     *   com.islandrelay.REPLY_RESULT 广播（systemui 动态接收）→
+     *   systemui 内 root-shell 经 127.0.0.1:47721 发 TOP + REQ 给 QQ 内核。
+     * 若 QQ 内核未响应投递，返回 false 仍回落到原有 app 广播路径。
+     */
+    private boolean trySysuiDirectReply(Context ctx, android.content.Intent intent) {
+        try {
+            if (intent == null) return false;
+            String pkg = intent.getStringExtra(ReplyKeys.EXTRA_PKG);
+            if (!"com.tencent.mobileqq".equals(pkg)) return false;
+            int id = intent.getIntExtra(ReplyKeys.EXTRA_ID, 0);
+            String conv = intent.getStringExtra(ReplyKeys.EXTRA_CONV);
+            String hint = intent.getStringExtra(ReplyKeys.EXTRA_HINT);
+            android.os.Bundle results = android.app.RemoteInput.getResultsFromIntent(intent);
+            if (results == null) {
+                String act = intent.getAction();
+                if (act != null && act.equals(ReplyKeys.ACTION_REPLY_RESULT) && !"com.tencent.mobileqq".equals(intent.getStringExtra("pkg"))) {
+                    return false;
+                }
+                String raw = intent.getStringExtra("text");
+                if (raw != null && !raw.trim().isEmpty()) {
+                    Log.i(TAG, "sysui direct: reply payload text=pkg=" + pkg + " id=" + id + " text=" + ReplySenderShorten(raw, 32));
+                    return sysuiKernelSend(ctx, conv, raw.trim(), hint, id);
+                }
+                return false;
+            }
+            CharSequence text = results.getCharSequence(ReplyKeys.RESULT_KEY);
+            if (text == null || text.toString().trim().isEmpty()) return false;
+            String t = text.toString().trim();
+            Log.i(TAG, "sysui direct: reply payload text=conv=" + conv + " id=" + id
+                    + " text=" + ReplySenderShorten(t, 32));
+            return sysuiKernelSend(ctx, conv, t, hint, id);
+        } catch (Throwable t) {
+            Log.w(TAG, "sysui direct reply fail: " + t);
+            return false;
+        }
+    }
+
+    private static String ReplySenderShorten(String s, int n) {
+        if (s == null) return "";
+        return s.length() <= n ? s : s.substring(0, n) + "…";
+    }
+
+    /**
+     * systemui 进程内经 Java Socket 直连 QQ 内核 127.0.0.1:47721
+     * （systemui 自身有 INTERNET 权限，不依赖 su）：
+     * 1) 先 TOP 按 conv/notifId 查 peerUid；2) 再 REQ 发送。
+     */
+    private boolean sysuiKernelSend(Context ctx, String conv, String text, String hint, int notifId) {
+        if (conv == null || conv.trim().isEmpty()) {
+            Log.w(TAG, "sysui direct: empty conv, skip");
+            return false;
+        }
+        String clean = conv.trim().replace("\t", "").replace("\n", "");
+        String b64 = android.util.Base64.encodeToString(
+                text.getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                android.util.Base64.NO_WRAP);
+
+        // 调用方（broadcast 接收器）已把本方法丢到后台线程，可直接同步走 Socket。
+        // 跳过 TOP（无 postedAt 时 TOP 会轮询等满 3s），直接走标准 REQ + 空 uid：
+        // CommandServer 会走 Sender.send → RecentProbe.find（单次查表不轮询）按标题+hint 解析并发送。
+        final String h = hint == null ? "" : hint.replace("\t", "").replace("\n", "");
+        String resp = sysuiKernelTalk("REQ\t1\t" + clean + "\t" + b64 + "\t" + h + "\t\t\n");
+        Log.i(TAG, "sysui direct: REQ resp=" + resp);
+        return resp != null && resp.startsWith("OK");
+    }
+
+    private static String sysuiKernelTalk(String request) {
+        java.net.Socket sock = null;
+        try {
+            sock = new java.net.Socket();
+            sock.connect(new java.net.InetSocketAddress("127.0.0.1", 47721), 3000);
+            sock.setSoTimeout(8000);
+            java.io.OutputStream os = sock.getOutputStream();
+            os.write(request.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            os.flush();
+            java.io.BufferedReader br = new java.io.BufferedReader(
+                    new java.io.InputStreamReader(sock.getInputStream(), java.nio.charset.StandardCharsets.UTF_8));
+            String line = br.readLine();
+            return line == null ? null : line.trim();
+        } catch (Throwable e) {
+            Log.w(TAG, "sysuiKernelTalk fail: " + e);
+            return null;
+        } finally {
+            if (sock != null) try { sock.close(); } catch (Throwable ignored) {}
+        }
+    }
+
+    /**
+     * 在 system_server 里用 NMS 缓存发送（真正带 PendingIntent 的那份）。
+     *
+     * 优先级最高：NMS 缓存的对象持有从未离开过 system_server 的 PendingIntent。
+     */
+    private boolean sendFromNmsCache(Context ctx, String pkg, String text) {
+        Object[] actions = getNmsActions(pkg);
+        if (actions == null || actions.length == 0) {
+            log(Log.INFO, TAG, "nms-send: no cache for " + pkg);
+            return false;
+        }
+        for (Object a : actions) {
+            if (a == null) continue;
+            // 跳过补丁注入的假 RemoteInput（指向 com.islandrelay 自己），避免回环
+            if (a instanceof Notification.Action && isOurs((Notification.Action) a, pkg)) continue;
+            Object intent = readField(a, "actionIntent");
+            if (intent == null) intent = callNoArg(a, "getActionIntent");
+            if (intent == null) continue;
+
+            Object risObj = callNoArg(a, "getRemoteInputs");
+            if (risObj == null) risObj = readField(a, "mRemoteInputs");
+            if (!(risObj instanceof Object[])) continue;
+            Object[] ris = (Object[]) risObj;
+            if (ris.length == 0) continue;
+
+            try {
+                android.content.Intent fillIn = new android.content.Intent();
+                android.os.Bundle results = new android.os.Bundle();
+                for (Object ri : ris) {
+                    Object key = callNoArg(ri, "getResultKey");
+                    if (key != null) results.putCharSequence(String.valueOf(key), text);
+                }
+                addResultsToIntent(ris, fillIn, results);
+                sendPendingIntent(intent, ctx, fillIn);
+                log(Log.WARN, TAG, "NMS-SENT pkg=" + pkg + " text=" + text);
+                return true;
+            } catch (Throwable t) {
+                log(Log.WARN, TAG, "NMS-SENT fail: " + t);
+            }
+        }
+        return false;
+    }
+
+    /** 反射调 RemoteInput.addResultsToIntent。 */
+    private static void addResultsToIntent(Object[] ris, android.content.Intent fillIn, android.os.Bundle results) throws Throwable {
+        Class<?> cls = Class.forName("android.app.RemoteInput");
+        java.lang.reflect.Method m = cls.getMethod("addResultsToIntent",
+                android.app.RemoteInput[].class, android.content.Intent.class, android.os.Bundle.class);
+        android.app.RemoteInput[] arr = new android.app.RemoteInput[ris.length];
+        for (int i = 0; i < ris.length; i++) arr[i] = (android.app.RemoteInput) ris[i];
+        m.invoke(null, arr, fillIn, results);
+    }
+
+    /** 反射调 PendingIntent.send。 */
+    private static void sendPendingIntent(Object pi, android.content.Context ctx, android.content.Intent fillIn) throws Throwable {
+        Class<?> cls = Class.forName("android.app.PendingIntent");
+        java.lang.reflect.Method m = cls.getMethod("send",
+                android.content.Context.class, int.class, android.content.Intent.class);
+        m.invoke(pi, ctx, 0, fillIn);
+    }
+
+    /** 在 systemui 进程内把文字塞回目标包通知的 RemoteInput。 */
+    private boolean sendFromSystemUi(Context ctx, String pkg, String text) {
+        if (pkg == null || text == null || text.isEmpty()) return false;
+        Notification.Action[] cached = recallActions(pkg + "/latest");
+        if (cached == null || cached.length == 0) {
+            // 缓存空：可能是 systemui 重启后旧通知没重新投递。
+            // 直接向 NLS 宿主枚举现有通知，那份对象带真 PendingIntent。
+            log(Log.INFO, TAG, "sysui send: cache miss, enumerating active notifications");
+            refreshFromActive(pkg);
+            cached = recallActions(pkg + "/latest");
+        }
+        if (cached == null || cached.length == 0) {
+            log(Log.WARN, TAG, "sysui send: no actions for " + pkg + " even after refresh");
+            return false;
+        }
+        for (Notification.Action a : cached) {
+            if (a == null || a.actionIntent == null) continue;
+            // 跳过我们自己补的假通道：send 它只会绕回 com.islandrelay 自己，
+            // 日志看起来成功，QQ 一无所知。
+            if (isOurs(a, pkg)) {
+                String creator = "?";
+                try {
+                    creator = String.valueOf(a.actionIntent.getCreatorPackage());
+                } catch (Throwable ignored) {
+                }
+                log(Log.INFO, TAG, "sysui send: skip own action title=" + a.title
+                        + " creator=" + creator);
+                continue;
+            }
+            RemoteInput[] ris;
+            try {
+                ris = a.getRemoteInputs();
+            } catch (Throwable t) {
+                continue;
+            }
+            if (ris == null || ris.length == 0) continue;
+            try {
+                android.content.Intent fillIn = new android.content.Intent();
+                android.os.Bundle results = new android.os.Bundle();
+                for (RemoteInput ri : ris) {
+                    results.putCharSequence(ri.getResultKey(), text);
+                }
+                RemoteInput.addResultsToIntent(ris, fillIn, results);
+                a.actionIntent.send(ctx, 0, fillIn);
+                log(Log.INFO, TAG, "sysui SENT key=" + ris[0].getResultKey() + " text=" + text);
+                return true;
+            } catch (Throwable t) {
+                log(Log.WARN, TAG, "sysui send fail: " + t);
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 从 systemui 自己的 NLS 宿主枚举活动通知，把带 RemoteInput 的 actions 缓存下来。
+     *
+     * 为何需要：systemui 重启后，之前已存在的通知不会重新触发 onPosted，
+     * 缓存会是空的。这时直接从 NLS 宿主取一份——那份对象带真 PendingIntent。
+     */
+    private void refreshFromActive(String pkg) {
+        Object inst = sListenerRef;
+        if (inst == null) {
+            log(Log.WARN, TAG, "refreshFromActive: no listener ref");
+            return;
+        }
+        try {
+            java.lang.reflect.Method gm = inst.getClass()
+                    .getMethod("getActiveNotifications");
+            gm.setAccessible(true);
+            Object r = gm.invoke(inst);
+            if (!(r instanceof Object[])) {
+                log(Log.WARN, TAG, "refreshFromActive: unexpected result " + r);
+                return;
+            }
+            Object[] arr = (Object[]) r;
+            log(Log.INFO, TAG, "refreshFromActive: " + arr.length + " active");
+            for (Object sbn : arr) {
+                if (sbn == null) continue;
+                Class<?> c = sbn.getClass();
+                String p = (String) c.getMethod("getPackageName").invoke(sbn);
+                Notification n = (Notification) c.getMethod("getNotification").invoke(sbn);
+                int act = (n == null || n.actions == null) ? 0 : n.actions.length;
+                boolean ri = n != null && hasRemoteInput(n);
+                log(Log.INFO, TAG, "refreshFromActive: item " + p + " actions=" + act + " ri=" + ri);
+                if (!pkg.equals(p)) continue;
+                if (n == null || n.actions == null) continue;
+                if (!ri) continue;
+                rememberActions(pkg + "/latest", n.actions);
+                log(Log.INFO, TAG, "refreshFromActive: cached " + pkg
+                        + " actions=" + n.actions.length);
+                return;
+            }
+            log(Log.WARN, TAG, "refreshFromActive: no ri-notification for " + pkg);
+        } catch (Throwable t) {
+            log(Log.WARN, TAG, "refreshFromActive fail: " + t);
+        }
+    }
+
+    // ───────────────────── action 缓存 ─────────────────────
+
+    /**
+     * 把 action 数组描述成一行可读文本，用于诊断原始内容。
+     * 形如：[0]title=回复 ri=1 sem=1 intent=ok / [1]title=标记已读 ri=0 sem=0 intent=ok
+     */
+    private static String describeActions(Notification n, String ownerPkg) {
+        Notification.Action[] as = n.actions;
+        if (as == null) return "(null)";
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < as.length; i++) {
+            Notification.Action a = as[i];
+            if (a == null) { sb.append('[').append(i).append("]null "); continue; }
+            int ri = -1;
+            try {
+                RemoteInput[] r = a.getRemoteInputs();
+                ri = r == null ? 0 : r.length;
+            } catch (Throwable ignored) {
+            }
+            int sem = -1;
+            try { sem = a.getSemanticAction(); } catch (Throwable ignored) {}
+            boolean mine = isOurs(a, ownerPkg);
+            String creator = "?";
+            try {
+                creator = a.actionIntent == null ? "no-intent"
+                        : String.valueOf(a.actionIntent.getCreatorPackage());
+            } catch (Throwable ignored) {
+            }
+            sb.append('[').append(i).append(']')
+              .append("title=").append(a.title)
+              .append(" ri=").append(ri)
+              .append(" sem=").append(sem)
+              .append(" intent=").append(a.actionIntent == null ? "null" : "ok")
+              .append(" creator=").append(creator)
+              .append(mine ? " MINE" : "")
+              .append(' ');
+        }
+        return sb.toString();
+    }
+
+    /**
+     * 判断一个 action 是不是「我们补丁注入的假通道」。
+     *
+     * 真实环境里 action 的创建者有三种：
+     *   1. 通知应用自己（QQ）            → 微信/QQ 不提供
+     *   2. ROM 通知服务（ColorOS）      → com.oplus.notificationmanager，合法
+     *   3. 我们的补丁（在 systemui 里） → com.android.systemui，假的
+     *
+     * 只能排除第三种。用「创建者 == systemui」作为唯一判据，
+     * 因为 getBroadcast 是在 systemui 进程里调的，PendingIntent 的 uid 就是 systemui。
+     */
+    private static boolean isOurs(Notification.Action a, String ownerPkg) {
+        if (a == null || a.actionIntent == null) return false;
+        try {
+            String cp = a.actionIntent.getCreatorPackage();
+            return "com.android.systemui".equals(cp);
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /** 剔除不是目标应用自己建的 action，只留原生通道。 */
+    private static Notification.Action[] filterForeign(Notification.Action[] as, String ownerPkg) {
+        if (as == null || as.length == 0) return null;
+        java.util.ArrayList<Notification.Action> keep = new java.util.ArrayList<>();
+        for (Notification.Action a : as) {
+            if (a == null) continue;
+            if (isOurs(a, ownerPkg)) continue;
+            keep.add(a);
+        }
+        return keep.isEmpty() ? null : keep.toArray(new Notification.Action[0]);
+    }
+
+    /** key -> 最后一次见到的带 RemoteInput 的 actions。 */
+    private static final java.util.HashMap<String, Notification.Action[]> sActionCache =
+            new java.util.HashMap<>();
+    private static final int CACHE_MAX = 32;
+
+    private static synchronized void rememberActions(String key, Notification.Action[] actions) {
+        if (key == null || actions == null || actions.length == 0) return;
+        if (sActionCache.size() >= CACHE_MAX && !sActionCache.containsKey(key)) {
+            sActionCache.clear();
+        }
+        sActionCache.put(key, actions);
+    }
+
+    private static synchronized Notification.Action[] recallActions(String key) {
+        return key == null ? null : sActionCache.get(key);
+    }
+
+    /** 反射写实例字段（含父类链），成功返回 true。 */
+    private static boolean setField(Object obj, String name, Object value) {
+        Class<?> c = obj.getClass();
+        while (c != null) {
+            try {
+                java.lang.reflect.Field f = c.getDeclaredField(name);
+                f.setAccessible(true);
+                f.set(obj, value);
+                return true;
+            } catch (NoSuchFieldException e) {
+                c = c.getSuperclass();
+            } catch (Throwable t) {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    /** 给通知体补一个带 RemoteInput 的 action（调用方保证未重复）。 */
+    private static void patch(String pkg, int id, String tag, Notification n) {
+        Context ctx = sCtx;
+        if (ctx == null) return;
+
+        // 从通知里取会话标题，随 PendingIntent 一起带给 ReplyResultReceiver，
+        // 避免通知 id 被 QQ 复用时回复落到错误的会话/人。
+        // 必须与 app 侧 RelayListener 用同一套 normalizeTitle，否则 (N条新消息) 后缀
+        // 会导致 resolvedTitle != conv，锁定的 peerUid 被丢弃。
+        String conv = "";
+        String hint = "";
+        int chatTypeHint = 0;
+        try {
+            if (n.extras != null) {
+                CharSequence c = n.extras.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE);
+                if (c == null || c.toString().trim().isEmpty()) {
+                    c = n.extras.getCharSequence(Notification.EXTRA_TITLE);
+                }
+                if (c != null) conv = ReplyKeys.normalizeTitle(c);
+            }
+            // 只接受真实的 group_<群号> / private_<uin>；
+            // patchCategory 会补一个合成的 com.tencent.mobileqq:<id> shortcutId，不能当 hint。
+            String sc = n.getShortcutId();
+            if (sc != null && (sc.startsWith("group_") || sc.startsWith("private_"))) {
+                hint = sc;
+                chatTypeHint = sc.startsWith("group_") ? 2 : 1;
+            } else {
+                String ch = n.getChannelId();
+                if (ch != null && !ch.isEmpty() && !"CHANNEL_ID_SHOW_BADGE".equals(ch)
+                        && !ch.startsWith("push_oplus_category")) hint = ch;
+            }
+        } catch (Throwable ignored) {}
+
+        Intent target = new Intent(ReplyKeys.ACTION_REPLY_RESULT);
+        // 发往 systemui 自己（补丁动态接收器），由 systemui 直接调 QQ 内核 47721 发送；
+        // 这样绕开被 ColorOS Hans 冻结的 app 进程（AMS DEFER_BY_OPLUS 会无限期挂起
+        // 发给 com.islandrelay 的广播）。失败时 systemui 侧会转发回 app 的 manifest receiver。
+        target.setPackage("com.android.systemui");
+        target.putExtra(ReplyKeys.EXTRA_PKG, pkg);
+        target.putExtra(ReplyKeys.EXTRA_ID, id);
+        target.putExtra(ReplyKeys.EXTRA_TAG, tag);
+        target.putExtra(ReplyKeys.EXTRA_CONV, conv);
+        target.putExtra(ReplyKeys.EXTRA_HINT, hint);
+        target.putExtra(ReplyKeys.EXTRA_CHAT_TYPE, chatTypeHint);
+
+        // requestCode 带上 conv 的 hash，避免不同会话复用同一通知 id 时
+        // FLAG_UPDATE_CURRENT 把旧卡片的 PendingIntent extras 覆盖成新会话。
+        int reqCode = (id * 31 + conv.hashCode()) & 0x7fffffff;
+        PendingIntent pi = PendingIntent.getBroadcast(
+                ctx, reqCode, target,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_MUTABLE);
+
+        RemoteInput ri = new RemoteInput.Builder(ReplyKeys.RESULT_KEY)
+                .setLabel(REPLY_LABEL)
+                .setAllowFreeFormInput(true)
+                .build();
+
+        Notification.Action action = new Notification.Action.Builder(
+                android.R.drawable.ic_menu_send, REPLY_LABEL, pi)
+                .addRemoteInput(ri)
+                .setAllowGeneratedReplies(true)
+                .build();
+
+        Notification.Action[] old = n.actions;
+        int len = old == null ? 0 : old.length;
+        Notification.Action[] merged = new Notification.Action[len + 1];
+        if (len > 0) System.arraycopy(old, 0, merged, 0, len);
+        merged[len] = action;
+        n.actions = merged;
+        Log.i(TAG, "patched " + pkg + "/" + id + " actions " + len + " -> " + (len + 1));
+    }
+
+    private static boolean targeted(String pkg) {
+        if (pkg == null) return false;
+        for (String p : TARGET_PKGS) if (p.equals(pkg)) return true;
+        return false;
+    }
+
+    private static boolean hasRemoteInput(Notification n) {
+        Notification.Action[] as = n.actions;
+        if (as == null) return false;
+        for (Notification.Action a : as) {
+            if (a == null) continue;
+            RemoteInput[] ri = a.getRemoteInputs();
+            if (ri != null && ri.length > 0) return true;
+        }
+        return false;
+    }
+}

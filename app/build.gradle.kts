@@ -1,0 +1,52 @@
+﻿plugins {
+    id("com.android.application")
+}
+
+android {
+    namespace = "com.islandrelay"
+    compileSdk = 35
+
+    defaultConfig {
+        applicationId = "com.islandrelay"
+        minSdk = 29
+        targetSdk = 34
+        versionCode = 11
+        versionName = "2.8"
+
+        // LSPosed 只从主 dex（classes.dex）加载模块入口类。
+        // qqsend 的类必须在同一个 dex 里，否则 QQEntry 会 NoClassDefFoundError，
+        // 而 exceptionMode=protective 会把这个异常静默吞掉，表现为"代码从没执行"。
+        multiDexKeepFile = file("main-dex-list.txt")
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    buildTypes {
+        release {
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
+            // 用 debug 签名，保证能直接覆盖安装现有 debug 版（同包名同签名）
+            signingConfig = signingConfigs.getByName("debug")
+        }
+    }
+
+    lint { abortOnError = false }
+
+    packaging {
+        resources.excludes += setOf("META-INF/*.kotlin_module", "kotlin/**")
+    }
+}
+
+dependencies {
+    implementation(files("libs/astraisland-sdk-0.1.3.aar"))
+    implementation("org.jetbrains.kotlin:kotlin-stdlib:2.1.20")
+    compileOnly(files("libs/libxposed-api-102.jar"))
+    implementation(files("libs/libxposed-interface-102.jar"))
+}

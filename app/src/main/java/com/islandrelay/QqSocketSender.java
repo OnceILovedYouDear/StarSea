@@ -1,0 +1,183 @@
+package com.islandrelay;
+
+import android.util.Log;
+
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
+
+/**
+ * 岛上回复 → QQ 内核直发（纯 root 通道，应用本身不申请 INTERNET 权限、不直接联网）。
+ *
+ * 链路：
+ *   岛上输入框 → IslandContent.onSubmit → ReplySender
+ *     → QqSocketSender.send(会话名, 文字)
+ *     → root shell: printf '<b64>' | base64 -d | timeout 10 nc -w 8 127.0.0.1 47721
+ *     → QQ 进程内 CommandServer → IKernelMsgService.sendMsg(...)
+ *
+ * 应用进程本身没有 INTERNET 权限，所有回环连接都由 root（su）子进程发起；
+ * 因此软件无法对外联网。
+ */
+final class QqSocketSender {
+
+    private static final String TAG = "IslandRelay";
+
+    /** 与 QQ 进程内 CommandServer 约定的端口。 */
+    static final int PORT = 47721;
+
+    /** root 看门狗监听的解冻触发文件。 */
+    private static final String WAKE_FILE = "/data/user/0/com.islandrelay/files/wake_qq";
+
+    private QqSocketSender() {}
+
+    static boolean send(String conv, String text) {
+        return send(conv, text, null, 0);
+    }
+
+    static boolean send(String conv, String text, String hint, int chatTypeHint) {
+        return send(conv, text, hint, chatTypeHint, null, 0);
+    }
+
+    static boolean send(String conv, String text, String hint, int chatTypeHint,
+                        String resolvedUid, int resolvedType) {
+        if (conv == null || conv.trim().isEmpty()) {
+            Log.w(TAG, "qqsend: empty conv");
+            return false;
+        }
+        if (text == null || text.trim().isEmpty()) {
+            Log.w(TAG, "qqsend: empty text");
+            return false;
+        }
+
+        String c = conv.trim();
+        String t = text.trim();
+        String b64 = android.util.Base64.encodeToString(
+                t.getBytes(StandardCharsets.UTF_8), android.util.Base64.NO_WRAP);
+        String h = (hint == null ? "" : hint.replace("\t", "").replace("\n", ""));
+        String ru = (resolvedUid == null ? "" : resolvedUid.replace("\t", "").replace("\n", ""));
+        String rt = (resolvedType > 0 ? String.valueOf(resolvedType) : "");
+        String req = "REQ\t1\t" + c + "\t" + b64 + "\t" + h + "\t" + ru + "\t" + rt + "\n";
+
+        if (!alive()) {
+            Log.i(TAG, "qqsend: QQ kernel not alive, requesting unfreeze");
+            wakeQq();
+            waitAlive(6000);
+        }
+
+        String line = rootTalk(req, 10, 8);
+        Log.i(TAG, "qqsend: chatType=1 peer=" + c + " resp=" + line);
+        if (line != null && line.startsWith("OK")) return true;
+
+        Log.i(TAG, "qqsend: chatType=1 failed, wake and retry once");
+        wakeQq();
+        waitAlive(6000);
+        line = rootTalk(req, 10, 8);
+        Log.i(TAG, "qqsend: retry peer=" + c + " resp=" + line);
+        if (line != null && line.startsWith("OK")) return true;
+
+        Log.w(TAG, "qqsend: failed after retry conv=" + c);
+        return false;
+    }
+
+    /** 等 QQ 内核恢复响应（每 200ms 探活，最多 maxMs）。 */
+    private static void waitAlive(long maxMs) {
+        long deadline = System.currentTimeMillis() + maxMs;
+        while (System.currentTimeMillis() < deadline) {
+            if (alive()) {
+                Log.i(TAG, "qqsend: QQ kernel alive after wake");
+                return;
+            }
+            sleep(200);
+        }
+        Log.w(TAG, "qqsend: waitAlive timeout");
+    }
+
+    /** 写触发文件，root 看门狗会解冻 QQ 的 cgroup。 */
+    private static void wakeQq() {
+        try {
+            java.io.File f = new java.io.File(WAKE_FILE);
+            java.io.File dir = f.getParentFile();
+            if (dir != null && !dir.exists()) dir.mkdirs();
+            if (f.exists()) f.delete();
+            if (f.createNewFile()) {
+                Log.i(TAG, "qqsend: wake flag written");
+            } else {
+                Log.w(TAG, "qqsend: wake flag create failed");
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "qqsend: wakeQq fail " + t);
+        }
+    }
+
+    private static void sleep(long ms) {
+        try { Thread.sleep(ms); } catch (Throwable ignored) {}
+    }
+
+    static String[] resolveTop(String name, long postedAt) {
+        return resolveTop(name, postedAt, null);
+    }
+
+    static String[] resolveTop(String name, long postedAt, String text) {
+        return resolveTop(name, postedAt, text, 0);
+    }
+
+    static String[] resolveTop(String name, long postedAt, String text, int notifId) {
+        if (name == null || name.trim().isEmpty()) return null;
+        if (!alive()) {
+            wakeQq();
+            waitAlive(4000);
+            if (!alive()) {
+                Log.w(TAG, "qqsend: TOP abort, QQ still frozen name=" + name);
+                return null;
+            }
+        }
+        String clean = name.trim().replace("\t", "").replace("\n", "");
+        String b64 = "";
+        if (text != null && !text.isEmpty()) {
+            b64 = android.util.Base64.encodeToString(
+                    text.getBytes(StandardCharsets.UTF_8), android.util.Base64.NO_WRAP);
+        }
+        String req = "TOP\t" + clean + "\t" + postedAt + "\t" + b64 + "\t" + notifId + "\n";
+        String line = rootTalk(req, 12, 10);
+        Log.i(TAG, "qqsend: TOP name=" + name + " postedAt=" + postedAt
+                + " text=" + text + " resp=" + line);
+        if (line == null || !line.startsWith("OK\t")) return null;
+        String[] p = line.split("\t", -1);
+        if (p.length >= 3) {
+            String conf = p.length >= 6 ? p[5] : "1";
+            return new String[]{p[1], p[2], conf};
+        }
+        return null;
+    }
+
+    /** 探活：QQ 进程内的服务是否在线（经 root nc 回环）。 */
+    static boolean alive() {
+        String line = rootTalk("PING\n", 4, 2);
+        return line != null && line.startsWith("OK");
+    }
+
+    /**
+     * 用 root 子进程（su + nc）与 127.0.0.1:PORT 做一次一问一答。
+     * 应用本身无 INTERNET 权限，不能直接建 Socket。
+     */
+    private static String rootTalk(String request, int timeoutSec, int ncWaitSec) {
+        Process p = null;
+        try {
+            String b64 = android.util.Base64.encodeToString(
+                    request.getBytes(StandardCharsets.UTF_8), android.util.Base64.NO_WRAP);
+            String cmd = "printf '%s' '" + b64 + "' | base64 -d | timeout " + timeoutSec
+                    + " nc -w " + ncWaitSec + " 127.0.0.1 " + PORT;
+            p = new ProcessBuilder("/system/bin/su", "-c", cmd)
+                    .redirectErrorStream(true).start();
+            BufferedReader r = new BufferedReader(
+                    new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8));
+            String line = r.readLine();
+            return line == null ? null : line.trim();
+        } catch (Throwable e) {
+            Log.w(TAG, "qqsend: rootTalk fail " + e.getClass().getSimpleName() + " " + e.getMessage());
+            return null;
+        } finally {
+            if (p != null) try { p.destroy(); } catch (Throwable ignored) {}
+        }
+    }
+}

@@ -1,0 +1,542 @@
+package com.islandrelay;
+
+import android.util.Log;
+
+import com.islandrelay.qqsend.NotifIntentStore;
+
+import java.io.File;
+import java.io.FileInputStream;
+import java.lang.reflect.Method;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+
+/**
+ * 环境伪装（参考 QTool EnvSpoof 的 6 组 hook，移植到岛中继的 libxposed 102 架构）。
+ * 仅在 QQ 主进程（以及 MSF/其他 QQ 子进程）生效，用来对抗 QQ 风控对 Root / LSPosed / 自动化环境的检测。
+ *
+ * 6 组 hook（默认全开，与 QTool 一致）：
+ *   1. SystemProperties.get  → 16 个 root/解锁属性改为官方值，init.svc.* 模拟器服务改为 stopped
+ *   2. File.exists/isFile/isDirectory/canRead/canWrite → 68 条模拟器/root/Frida/自动化路径返回 false
+ *   3. ApplicationPackageManager 枚举方法 → 从应用列表剔除模块、LSPosed/Magisk/KernelSU 管理器、自动化框架、双开容器
+ *   4. Settings.Global/Secure/System.getInt → adb_enabled/development_settings_enabled/mock_location 返回 0；Debug.isDebuggerConnected → false
+ *   5. Runtime.exec → 含 su/magisk/ksu/supolicy/resetprop/which su 的命令返回 FakeFailedProcess（退出码 127）
+ *   6. com.tencent.turingfd.sdk.xq.TNative$aa 名称含 209311 的方法 → 清洗环境 Map 的 250/251/252/255/257/259/269/288/292/293 字段，
+ *      并对 205（maps 文本）按行过滤（删 frida/xposed/lsposed/magisk/zygisk/riru 等行，保留腾讯自家 so 行）
+ */
+public final class EnvSpoof {
+
+    private static final String TAG = "IslandRelay";
+
+    private static boolean sInstalled = false;
+    private static volatile boolean sTuringHooked = false;
+
+    // ── 1. SystemProperties ──
+    private static final String[][] ROOT_PROPS = {
+            {"ro.boot.flash.locked", "1"},
+            {"ro.boot.vbmeta.device_state", "locked"},
+            {"ro.boot.verifiedbootstate", "green"},
+            {"ro.boot.veritymode", "enforcing"},
+            {"ro.boot.warranty_bit", "0"},
+            {"ro.debuggable", "0"},
+            {"ro.secure", "1"},
+            {"ro.secureboot.lockstate", "locked"},
+            {"ro.vendor.boot.warranty_bit", "0"},
+            {"ro.vendor.warranty_bit", "0"},
+            {"ro.warranty_bit", "0"},
+            {"vendor.boot.vbmeta.device_state", "locked"},
+            {"ro.lineage.device", ""},
+            {"ro.dotOS.device", ""},
+            {"ro.dalvik.vm.native.bridge", ""},
+            {"nemud.player_package", ""},
+            {"ro.build.tags", "release-keys"},
+            {"ro.build.type", "user"},
+            {"service.adb.root", "0"},
+            {"persist.sys.usb.config", "mtp"},
+            {"ro.boot.selinux", "enforcing"},
+            {"ro.kernel.qemu", "0"},
+            {"ro.secureboot.lockstate", "locked"},
+            {"vendor.boot.verifiedbootstate", "green"},
+            {"ro.boot.vbmeta.digest", ""},
+    };
+    private static final Set<String> EMULATOR_SERVICE_PROPS = new HashSet<>(Arrays.asList(
+            "init.svc.su_kpbs_daemon", "init.svc.nemuinit", "init.svc.qemud", "init.svc.vbox86-setup",
+            "init.svc.droid4x", "init.svc.noxd", "init.svc.ttVM_x86-setup", "init.svc.xxkmsg",
+            "init.svc.microvirtd"));
+
+    // ── 2. File checks ──
+    private static final String[] HIDDEN_PATHS = {
+            "/system/priv-app/vmos-pro-intent", "/system/lib64/arm64/nb/libc.so", "/dev/socket/qemud",
+            "/system/bin/qemud", "/dev/qemu_pipe", "/sys/qemu_trace", "/init.goldfish.rc",
+            "/dev/socket/genyd", "/dev/socket/baseband_genyd", "/dev/goldfish_pipe",
+            "/proc/device-tree/goldfish_pipe@a060000", "/ueventd.android_x86.rc", "/fstab.andy",
+            "/ueventd.andy.rc", "/fstab.nox", "/init.nox.rc", "/ueventd.nox.rc", "/data/.bluestacks.prop",
+            "/dev/vboxguest", "/sys/module/vboxguest", "/sys/class/misc/vboxguest",
+            "/sys/devices/virtual/misc/vboxguest", "/dev/vboxuser", "/sys/devices/virtual/misc/vboxuser",
+            "/sys/class/misc/vboxuser", "/sys/module/vboxsf", "/sys/module/vboxvideo", "/fstab.vbox86",
+            "/init.vbox86.rc", "/ueventd.vbox86.rc", "/system/lib/hw/audio.primary.vbox86.so",
+            "/system/lib/hw/camera.vbox86.so", "/system/lib/hw/gps.vbox86.so",
+            "/system/lib/hw/gralloc.vbox86.so", "/system/lib/hw/sensors.vbox86.so",
+            "/proc/device-tree/virtio_mmio@a000000", "/system/etc/init.buildroid.sh",
+            "/system/bin/androVM-prop", "/system/bin/androVM_setprop", "/x86.prop",
+            "/ueventd.ttVM_x86.rc", "/init.ttVM_x86.rc", "/fstab.ttVM_x86", "/system/lib/.aa",
+            "/system/lib/ccc", "/system/lib64/.aa", "/system/lib64/ccc", "/system/bin/magisk",
+            "/system/bin/magiskpolicy", "/system/addon.d/99-magisk.sh", "/system/lib64/libriruloader.so",
+            "/system/framework/org.lineageos.platform-res.apk", "/system/addon.d/50-lineage.sh",
+            "/system/priv-app/LineageSettingsProvider", "/system/priv-app/CMSettingsProvider",
+            "/.dockerenv", "/hmdocker", "/system/etc/mumu-configs", "/system/priv-app/MuMuAudio",
+            "/system/bin/mount.nemusf", "/system/bin/nemuVM-nemu-service", "/system/lib/libnemuVMprop.so",
+            "/dev/mumuvmmguest", "/dev/mumuvmmuser", "/dev/apksafe_pipe", "/system/priv-app/romex",
+            "/data/local/tmp/fs", "/data/local/tmp/svcbin", "/data/local/tmp/engined",
+            "/data/local/tmp/perfd/perfd", "./sc4-500", "/data/local/tmp/frida-server",
+            "/data/local/tmp/re.frida.server",
+            "/system/bin/su", "/system/xbin/su", "/system/sbin/su", "/sbin/su", "/su/bin/su",
+            "/magisk/.core/bin/su", "/system/bin/failsafe/su", "/system/xbin/daemonsu",
+            "/data/adb/magisk", "/data/adb/ksu", "/data/adb/modules", "/data/adb/lspd",
+            "/data/adb/riru", "/data/adb/zygisk", "/data/lspd", "/data/magisk", "/sbin/.magisk",
+            "/debug_ramdisk/.magisk", "/sbin/su", "/system/bin/ksud", "/data/adb/ksud",
+            "/system/bin/zygiskd", "/dev/socket/zygiskd", "/data/local/tmp/lsposed",
+            "/dev/zygiskd", "/system/etc/init/magisk.rc", "/system/etc/init/ksud.rc",
+            "/data/adb/lspd/config/modules_config.db", "/data/adb/lspd/log"
+    };
+
+    // ── 3. Packages ──
+    private static final String[] HIDDEN_PACKAGES = {
+            "com.qtool.app", "com.topjohnwu.magisk", "de.robv.android.xposed.installer",
+            "org.lsposed.manager", "io.github.lsposed.manager", "me.weishu.kernelsu",
+            "com.kingroot.kinguser", "com.kingroot.master", "com.lbe.security", "com.lbe.parallel",
+            "com.sand.airdorid", "com.excelliance.dualaid", "xphonetouch.xphonetouch",
+            "com.koushikdutta.vysor", "com.cyjh.mobileanjian", "com.touchsprite.android",
+            "com.cyjh.gundam", "org.autojs.autojs", "com.sigma_rt.totalcontrol", "tc.mobileagent",
+            // 隐藏 LSPosed / KernelSU / 隐藏方案 / 自动化 / 本模块与星流
+            "me.bmax.apatch", "com.sy.kk", "com.astralsys.kernelsu", "com.kernelsu.next",
+            "org.lsposed.lspatch", "io.github.lsposed.kernelsu", "org.meowcat.edxposed.manager",
+            "com.oasisfeng.island", "com.shelter", "moe.shizuku.privileged.api",
+            "com.termux", "com.termux.api", "com.vanillarice", "com.omarea.vtools",
+            "com.didjdk.adbjoy", "com.byyoung.setting", "com.android.shell.peacekeeper",
+            "com.islandrelay", "com.astraflow.tool"
+    };
+
+    // ── 4. Settings ──
+    private static final Set<String> HIDE_SETTINGS = new HashSet<>(Arrays.asList(
+            "mock_location", "adb_enabled", "development_settings_enabled",
+            "stay_on_while_plugged_in", "install_non_market_apps",
+            "verifier_verify_adb_installs", "development_settings_enabled"));
+
+    // ── 5. Root commands ──
+    private static final String[] ROOT_CMDS = {"su", "magisk", "ksu", "ksud", "supolicy", "resetprop",
+            "which su", "magiskd", "apatch", "apd", "susfs", "zygiskd", "frida-server"};
+
+    // ── 6. Turing map ──
+    private static final String[] MAPS_HIDE_MARKERS = {
+            "frida", "gum-js-loop", "pool-frida", "xposed", "XposedBridge", "lsposed", "LSPosed",
+            "wekit", "WeKit", "libdexkit", "liblsposed", "liblspd", "magisk", "zygisk", "riru",
+            "Riru", "riruloader", "/memfd:", "libriruloader", "kernelsu", "kernelsu-next", "ksud",
+            "apatch", "susfs", "shamiko", "libksu", "zygisk_next", "zygisk-next", "magiskd",
+            "lspatch", "liblspatch", "islandrelay", "astraflow", "libastraisland"
+    };
+    private static final String[] MAPS_KEEP_MARKERS = {
+            "libbeacon", "libunitedconfig.so", "libturingxq.so", "libQSec.so", "libfekit.so",
+            "libMSFKernel.so", "libqimei.so", "libqqdid.so", "libmsfboot", "libwtecdh.so",
+            "libckeygenerator.so", "libqwssl", "libtsmqqsc.so", "libDBEncryptV2.so", "libpiccryptor.so"
+    };
+
+    private EnvSpoof() {}
+
+    public static synchronized void install() {
+        if (sInstalled) return;
+        sInstalled = true;
+        int total = 0;
+        total += hookSystemProperties();
+        total += hookFileChecks();
+        total += hookPackageVisibility();
+        total += hookSettings();
+        total += hookDebug();
+        total += hookExec();
+        total += hookTuringMap();
+        Log.i(TAG, "EnvSpoof installed hooks=" + total);
+        // Turing TNative$aa 通常在 QQ 启动后才加载，轮询补挂（最多 30 秒）
+        Thread t = new Thread(() -> {
+            for (int i = 0; i < 15; i++) {
+                try { Thread.sleep(2000); } catch (Throwable ignored) {}
+                if (sTuringHooked) return;
+                int n = hookTuringMap();
+                if (n > 0) {
+                    Log.i(TAG, "EnvSpoof Turing hooks installed=" + n + " after " + ((i + 1) * 2) + "s");
+                    return;
+                }
+            }
+        }, "island-envspoof-turing");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    // ── 反射 hook 工具（独立于 XposedModule 静态上下文，调用方传 hooker） ──
+
+    private static io.github.libxposed.api.XposedInterface sXi;
+    private static ClassLoader sHostCl;
+
+    public static void setXposedInterface(io.github.libxposed.api.XposedInterface xi) {
+        sXi = xi;
+    }
+
+    public static void setHostClassLoader(ClassLoader cl) {
+        sHostCl = cl;
+    }
+
+    private static void hookAfter(Method m, String label, AfterHook cb) {
+        try {
+            sXi.hook(m).intercept(chain -> {
+                Object ret = chain.proceed();
+                try { return cb.after(ret, chain); } catch (Throwable t) { return ret; }
+            });
+        } catch (Throwable t) {
+            Log.w(TAG, "EnvSpoof hookAfter fail " + label + ": " + t);
+        }
+    }
+
+    private static void hookBefore(Method m, String label, BeforeHook cb) {
+        try {
+            sXi.hook(m).intercept(chain -> {
+                try {
+                    Object r = cb.before(chain);
+                    if (r != SKIP) return r;
+                } catch (Throwable t) {
+                    Log.w(TAG, "EnvSpoof before fail " + label + ": " + t);
+                }
+                return chain.proceed();
+            });
+        } catch (Throwable t) {
+            Log.w(TAG, "EnvSpoof hookBefore fail " + label + ": " + t);
+        }
+    }
+
+    private static final Object SKIP = new Object();
+    private interface AfterHook { Object after(Object ret, io.github.libxposed.api.XposedInterface.Chain chain); }
+    private interface BeforeHook { Object before(io.github.libxposed.api.XposedInterface.Chain chain); }
+
+    // ── 1. SystemProperties ──
+
+    private static int hookSystemProperties() {
+        int n = 0;
+        try {
+            Class<?> sp = Class.forName("android.os.SystemProperties");
+            for (Method m : sp.getDeclaredMethods()) {
+                if (!"get".equals(m.getName()) && !"native_get".equals(m.getName())) continue;
+                if (m.getParameterCount() < 1 || m.getParameterTypes()[0] != String.class) continue;
+                m.setAccessible(true);
+                hookAfter(m, "SystemProperties." + m.getName(), (ret, chain) -> {
+                    Object arg = chain.getArg(0);
+                    if (!(arg instanceof String)) return ret;
+                    String key = (String) arg;
+                    for (String[] kv : ROOT_PROPS) {
+                        if (kv[0].equals(key)) return kv[1];
+                    }
+                    if (EMULATOR_SERVICE_PROPS.contains(key)) return "stopped";
+                    if (key.startsWith("init.svc.") && "running".equals(ret)) return "stopped";
+                    return ret;
+                });
+                n++;
+            }
+        } catch (Throwable t) { Log.w(TAG, "spoof props fail: " + t); }
+        return n;
+    }
+
+    // ── 2. File checks ──
+
+    private static int hookFileChecks() {
+        int n = 0;
+        Set<String> names = new HashSet<>(Arrays.asList("exists", "isFile", "isDirectory", "canRead", "canWrite"));
+        try {
+            Class<?> fc = File.class;
+            for (Method m : fc.getDeclaredMethods()) {
+                if (names.contains(m.getName())) {
+                    if (m.getParameterCount() != 0 || m.getReturnType() != boolean.class) continue;
+                    m.setAccessible(true);
+                    hookAfter(m, "File." + m.getName(), (ret, chain) -> {
+                        if (!Boolean.TRUE.equals(ret)) return ret;
+                        Object self = chain.getThisObject();
+                        if (self instanceof File) {
+                            String p = ((File) self).getPath();
+                            if (isHiddenPath(p)) return false;
+                        }
+                        return ret;
+                    });
+                    n++;
+                } else if ("list".equals(m.getName()) || "listFiles".equals(m.getName())) {
+                    if (m.getParameterCount() > 0) continue;
+                    if (m.getReturnType() != String[].class && m.getReturnType() != File[].class) continue;
+                    m.setAccessible(true);
+                    hookAfter(m, "File." + m.getName(), (ret, chain) -> {
+                        Object self = chain.getThisObject();
+                        if (!(self instanceof File)) return ret;
+                        String p = ((File) self).getPath();
+                        if (p == null || p.contains("/data/adb") || p.endsWith("/data") || p.equals("/data")) {
+                            // 过滤 /data/adb 等目录里暴露 root/框架的项
+                            if (p.startsWith("/data") && !p.contains("/data/user") && !p.contains("/data/data")) {
+                                return emptyListOf(ret);
+                            }
+                        }
+                        return ret;
+                    });
+                    n++;
+                }
+            }
+        } catch (Throwable t) { Log.w(TAG, "spoof file fail: " + t); }
+        return n;
+    }
+
+    private static Object emptyListOf(Object ret) {
+        if (ret instanceof String[]) return new String[0];
+        if (ret instanceof File[]) return new File[0];
+        return ret;
+    }
+
+    private static boolean isHiddenPath(String p) {
+        if (p == null) return false;
+        for (String s : HIDDEN_PATHS) if (p.equals(s) || p.startsWith(s + "/")) return true;
+        return false;
+    }
+
+    // ── 3. Package visibility ──
+
+    private static int hookPackageVisibility() {
+        int n = 0;
+        Set<String> methods = new HashSet<>(Arrays.asList(
+                "getInstalledPackages", "getInstalledApplications",
+                "queryIntentActivities", "queryIntentServices", "queryBroadcastReceivers",
+                "getInstalledPackagesAsUser", "getInstalledApplicationsAsUser",
+                "queryIntentContentProviders", "getPackageInfo", "getApplicationInfo"));
+        try {
+            Class<?> pm = Class.forName("android.app.ApplicationPackageManager");
+            for (Method m : pm.getDeclaredMethods()) {
+                if (!methods.contains(m.getName())) continue;
+                if (!List.class.isAssignableFrom(m.getReturnType())) continue;
+                m.setAccessible(true);
+                hookAfter(m, "PM." + m.getName(), (ret, chain) -> {
+                    if (!(ret instanceof List)) return ret;
+                    List<Object> src = new ArrayList<>();
+                    for (Object o : (List<?>) ret) src.add(o);
+                    List<Object> out = new ArrayList<>();
+                    for (Object o : src) {
+                        String pkg = packageOf(o);
+                        if (pkg == null || !isHiddenPackage(pkg)) out.add(o);
+                    }
+                    return out;
+                });
+                n++;
+            }
+        } catch (Throwable t) { Log.w(TAG, "spoof pkg fail: " + t); }
+        return n;
+    }
+
+    private static String packageOf(Object o) {
+        if (o == null) return null;
+        try {
+            if (o instanceof android.content.pm.ResolveInfo) {
+                android.content.pm.ResolveInfo ri = (android.content.pm.ResolveInfo) o;
+                if (ri.activityInfo != null) return ri.activityInfo.packageName;
+                if (ri.serviceInfo != null) return ri.serviceInfo.packageName;
+                if (ri.providerInfo != null) return ri.providerInfo.packageName;
+                return null;
+            }
+            if (o instanceof android.content.pm.PackageInfo) return ((android.content.pm.PackageInfo) o).packageName;
+            if (o instanceof android.content.pm.ApplicationInfo) return ((android.content.pm.ApplicationInfo) o).packageName;
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    private static boolean isHiddenPackage(String pkg) {
+        for (String p : HIDDEN_PACKAGES) if (p.equals(pkg)) return true;
+        return false;
+    }
+
+    // ── 4. Settings ──
+
+    private static int hookSettings() {
+        int n = 0;
+        try {
+            for (String clsName : new String[]{"android.provider.Settings$Global",
+                    "android.provider.Settings$Secure", "android.provider.Settings$System"}) {
+                Class<?> c = Class.forName(clsName);
+                for (Method m : c.getDeclaredMethods()) {
+                    String mn = m.getName();
+                    if ("getInt".equals(mn) && m.getParameterCount() == 2) {
+                        m.setAccessible(true);
+                        hookBefore(m, clsName + ".getInt", chain -> {
+                            Object name = chain.getArg(1);
+                            if (name instanceof String && HIDE_SETTINGS.contains(name)) return 0;
+                            return SKIP;
+                        });
+                        n++;
+                    } else if ("getLong".equals(mn) && m.getParameterCount() == 2) {
+                        m.setAccessible(true);
+                        hookBefore(m, clsName + ".getLong", chain -> {
+                            Object name = chain.getArg(1);
+                            if (name instanceof String && HIDE_SETTINGS.contains(name)) return 0L;
+                            return SKIP;
+                        });
+                        n++;
+                    } else if ("getString".equals(mn) && m.getParameterCount() >= 2
+                            && m.getParameterTypes()[1] == String.class) {
+                        m.setAccessible(true);
+                        hookBefore(m, clsName + ".getString", chain -> {
+                            Object name = chain.getArg(1);
+                            if (name instanceof String && HIDE_SETTINGS.contains(name)) return "0";
+                            return SKIP;
+                        });
+                        n++;
+                    }
+                }
+            }
+        } catch (Throwable t) { Log.w(TAG, "spoof settings fail: " + t); }
+        return n;
+    }
+
+    private static int hookDebug() {
+        int n = 0;
+        try {
+            Method m = android.os.Debug.class.getMethod("isDebuggerConnected");
+            hookAfter(m, "Debug.isDebuggerConnected", (ret, chain) -> false);
+            n++;
+        } catch (Throwable t) { Log.w(TAG, "spoof debug fail: " + t); }
+        try {
+            Method m2 = android.os.Debug.class.getMethod("waitingForDebugger");
+            hookAfter(m2, "Debug.waitingForDebugger", (ret, chain) -> false);
+            n++;
+        } catch (Throwable t) { Log.w(TAG, "spoof debug2 fail: " + t); }
+        return n;
+    }
+
+    // ── 5. Runtime.exec ──
+
+    private static int hookExec() {
+        int n = 0;
+        try {
+            for (Method m : Runtime.class.getDeclaredMethods()) {
+                if (!"exec".equals(m.getName())) continue;
+                m.setAccessible(true);
+                hookBefore(m, "Runtime.exec", chain -> {
+                    Object arg = chain.getArg(0);
+                    String cmd = null;
+                    if (arg instanceof String) cmd = (String) arg;
+                    else if (arg instanceof String[]) cmd = join((String[]) arg);
+                    if (cmd != null && matchRootCmd(cmd)) {
+                        return new FakeFailedProcess(cmd);
+                    }
+                    return SKIP;
+                });
+                n++;
+            }
+        } catch (Throwable t) { Log.w(TAG, "spoof exec fail: " + t); }
+        try {
+            Method start = ProcessBuilder.class.getMethod("start");
+            start.setAccessible(true);
+            hookBefore(start, "ProcessBuilder.start", chain -> {
+                Object self = chain.getThisObject();
+                if (self instanceof ProcessBuilder) {
+                    java.util.List<String> cmd = ((ProcessBuilder) self).command();
+                    if (cmd != null && matchRootCmd(join(cmd.toArray(new String[0])))) {
+                        return new FakeFailedProcess("pb");
+                    }
+                }
+                return SKIP;
+            });
+            n++;
+        } catch (Throwable t) { Log.w(TAG, "spoof pb fail: " + t); }
+        return n;
+    }
+
+    private static String join(String[] a) {
+        StringBuilder sb = new StringBuilder();
+        for (String s : a) sb.append(s).append(' ');
+        return sb.toString().trim();
+    }
+
+    private static boolean matchRootCmd(String cmd) {
+        String c = cmd.trim();
+        for (String r : ROOT_CMDS) {
+            if (c.equals(r) || c.startsWith(r + " ") || c.contains(" " + r + " ")
+                    || c.startsWith(r + "/") || c.endsWith("/" + r)) return true;
+        }
+        return false;
+    }
+
+    /** 假的失败进程：退出码 127、无输出，给 Runtime.exec 调用方看。 */
+    private static final class FakeFailedProcess extends Process {
+        FakeFailedProcess(String cmd) {}
+        @Override public java.io.OutputStream getOutputStream() { return new java.io.ByteArrayOutputStream(); }
+        @Override public java.io.InputStream getInputStream() { return new java.io.ByteArrayInputStream(new byte[0]); }
+        @Override public java.io.InputStream getErrorStream() { return new java.io.ByteArrayInputStream(new byte[0]); }
+        @Override public int waitFor() { return 127; }
+        @Override public int exitValue() { return 127; }
+        @Override public void destroy() {}
+    }
+
+    // ── 6. Turing map pollution ──
+
+    private static int hookTuringMap() {
+        int n = 0;
+        try {
+            ClassLoader cl = sHostCl != null ? sHostCl : EnvSpoof.class.getClassLoader();
+            Class<?> tn = Class.forName("com.tencent.turingfd.sdk.xq.TNative$aa", false, cl);
+            for (Method m : tn.getDeclaredMethods()) {
+                if (!m.getName().contains("209311")) continue;
+                if (m.getParameterCount() < 1) continue;
+                // 找 Map 参数
+                Class<?>[] pt = m.getParameterTypes();
+                int mapIdx = -1;
+                for (int i = 0; i < pt.length; i++) {
+                    if (java.util.Map.class.isAssignableFrom(pt[i])) { mapIdx = i; break; }
+                }
+                if (mapIdx < 0) continue;
+                final int idx = mapIdx;
+                m.setAccessible(true);
+                hookBefore(m, "Turing." + m.getName(), chain -> {
+                    Object arg = chain.getArg(idx);
+                    if (arg instanceof java.util.Map) {
+                        @SuppressWarnings("unchecked")
+                        java.util.Map<Object, Object> map = (java.util.Map<Object, Object>) arg;
+                        polluteMap(map);
+                    }
+                    return SKIP;
+                });
+                n++;
+            }
+            if (n > 0) sTuringHooked = true;
+        } catch (Throwable t) {
+            Log.d(TAG, "Turing class not loaded yet: " + t);
+        }
+        return n;
+    }
+
+    private static void polluteMap(java.util.Map<Object, Object> map) {
+        // 数值字段改成干净值（与 QTool ENV_MAP_OVERRIDE 一致：250/251/257/269/293 为 "1"，其余为 "0"）
+        String[] keys = {"250", "251", "252", "255", "257", "259", "269", "288", "292", "293"};
+        Set<String> ones = new HashSet<>(Arrays.asList("250", "251", "257", "269", "293"));
+        for (String k : keys) {
+            map.put(k, ones.contains(k) ? "1" : "0");
+        }
+        // 205 = maps 文本：按行过滤
+        Object mapsObj = map.get("205");
+        if (mapsObj instanceof String) {
+            String[] lines = ((String) mapsObj).split("\n");
+            StringBuilder sb = new StringBuilder();
+            for (String line : lines) {
+                if (shouldHideMapsLine(line)) continue;
+                if (sb.length() > 0) sb.append('\n');
+                sb.append(line);
+            }
+            map.put("205", sb.toString());
+        }
+    }
+
+    private static boolean shouldHideMapsLine(String line) {
+        if (line == null) return false;
+        for (String k : MAPS_KEEP_MARKERS) if (line.contains(k)) return false;
+        for (String h : MAPS_HIDE_MARKERS) if (line.contains(h)) return true;
+        return false;
+    }
+}

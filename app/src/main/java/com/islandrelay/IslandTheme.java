@@ -1,0 +1,152 @@
+package com.islandrelay;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.graphics.Color;
+import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.GradientDrawable;
+import android.util.Log;
+
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.InputStreamReader;
+
+/**
+ * 从星流（AstraFlow）读取视觉参数，让我们的回复面板跟着星的风格走。
+ *
+ * 读两处：
+ *   /data/data/com.astraflow.tool/shared_prefs/island_app.xml
+ *     - feature_status_style   → 岛几何（圆角 / 挖孔 / 厚度）
+ *   /data/data/com.astraflow.tool/shared_prefs/astraflow_ui.xml
+ *     - 主题相关键
+ *
+ * 需要 root 才能跨应用读；没有 root 时全部回落默认值，功能不降级。
+ * 只读，不写、不注入星流进程。
+ */
+public final class IslandTheme {
+
+    private static final String TAG = "IslandRelay";
+    private static final String HOST_DIR = "/data/data/com.astraflow.tool/shared_prefs/";
+
+    /** 星流岛默认强调色（与 AstraIsland 深色卡匹配）。 */
+    private static final int DEFAULT_ACCENT = 0xFF0A84FF;
+
+    public final IslandGeometry geometry;
+    public final int accentColor;
+    /** 星流背景是否深色（决定我们面板用深底还是浅底）。 */
+    public final boolean dark;
+    /** 原始风格串，调试用。 */
+    public final String rawStyle;
+
+    private IslandTheme(IslandGeometry g, int accent, boolean dark, String raw) {
+        this.geometry = g;
+        this.accentColor = accent;
+        this.dark = dark;
+        this.rawStyle = raw;
+    }
+
+    /** 无 root / 读失败时的默认主题。 */
+    public static IslandTheme defaults(Context ctx) {
+        int w = ctx.getResources().getDisplayMetrics().widthPixels;
+        int h = ctx.getResources().getDisplayMetrics().heightPixels;
+        return new IslandTheme(IslandGeometry.defaults(w, h), DEFAULT_ACCENT, true, null);
+    }
+
+    public static IslandTheme load(Context ctx) {
+        int w = ctx.getResources().getDisplayMetrics().widthPixels;
+        int h = ctx.getResources().getDisplayMetrics().heightPixels;
+        try {
+            String style = readPrefKey("island_app.xml", "feature_status_style");
+            if (style == null) return defaults(ctx);
+            IslandGeometry g = IslandGeometry.parse(style, w, h);
+            return new IslandTheme(g, DEFAULT_ACCENT, true, style);
+        } catch (Throwable t) {
+            Log.w(TAG, "theme load fail", t);
+            return defaults(ctx);
+        }
+    }
+
+    /** 用 su 读单个 pref 值。读不到返回 null。 */
+    private static String readPrefKey(String file, String key) {
+        Process p = null;
+        try {
+            p = Runtime.getRuntime().exec(new String[]{
+                    "su", "-c", "cat " + HOST_DIR + file
+            });
+            BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream()));
+            StringBuilder sb = new StringBuilder();
+            String line;
+            while ((line = r.readLine()) != null) sb.append(line).append('\n');
+            r.close();
+            p.waitFor();
+            String xml = sb.toString();
+            if (xml.isEmpty()) return null;
+            // <string name="key">VALUE</string>
+            String open = "<string name=\"" + key + "\">";
+            int i = xml.indexOf(open);
+            if (i < 0) return null;
+            int s = i + open.length();
+            int e = xml.indexOf("</string>", s);
+            if (e < 0) return null;
+            return xml.substring(s, e)
+                    .replace("&amp;", "&")
+                    .replace("&lt;", "<")
+                    .replace("&gt;", ">")
+                    .replace("&quot;", "\"");
+        } catch (Throwable t) {
+            Log.w(TAG, "readPrefKey " + file + "/" + key + " fail", t);
+            return null;
+        } finally {
+            if (p != null) try { p.destroy(); } catch (Throwable ignored) {}
+        }
+    }
+
+    // ───────────────────── 绘制用 ─────────────────────
+
+    /** 面板圆角像素，跟星流岛一致。 */
+    public int radiusPx(float density) {
+        return Math.round(geometry.radiusDp * density);
+    }
+
+    /** 面板背景：与星流呼应的深/浅渐变，顶部圆角对齐岛的 radius。 */
+    public Drawable panelBackground(float density) {
+        int r = radiusPx(density);
+        int top = dark ? 0xF2161A20 : 0xF7FFFFFF;
+        int bottom = dark ? 0xF20B0E12 : 0xFFFFFFFF;
+        GradientDrawable g = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{top, bottom});
+        g.setCornerRadii(new float[]{r, r, r, r, 0f, 0f, 0f, 0f});
+        return g;
+    }
+
+    /** 主按钮底：星流强调色。 */
+    public Drawable accentBackground(float density) {
+        GradientDrawable g = new GradientDrawable();
+        g.setColor(accentColor);
+        g.setCornerRadius(radiusPx(density) * 0.75f);
+        return g;
+    }
+
+    /** 输入框底：低调内嵌。 */
+    public Drawable inputBackground(float density) {
+        GradientDrawable g = new GradientDrawable();
+        g.setColor(dark ? 0x14FFFFFF : 0x0D000000);
+        g.setCornerRadius(radiusPx(density) * 0.6f);
+        return g;
+    }
+
+    public int textPrimary() {
+        return dark ? Color.WHITE : 0xFF101216;
+    }
+
+    public int textSecondary() {
+        return dark ? 0x99FFFFFF : 0x8A000000;
+    }
+
+    /** 顶部细线，分隔岛与面板。 */
+    public Drawable hairline() {
+        return new ColorDrawable(dark ? 0x22FFFFFF : 0x11000000);
+    }
+}

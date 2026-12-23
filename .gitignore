@@ -1,0 +1,12 @@
+# Build outputs / local artifacts
+out/
+build/
+app/build/
+.gradle/
+local.properties
+*.iml
+.idea/
+.DS_Store
+Thumbs.db
+*.apk
+*.log

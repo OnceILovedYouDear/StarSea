@@ -1,0 +1,97 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="com.astraflow.tool.island.permission.PUBLISH_ACTIVITY" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- 本应用不申请 INTERNET 权限：禁止对外联网。
+         回环通信（127.0.0.1:47721 → QQ 进程内核直发）改由 root 子进程（su + nc）发起。 -->
+
+    <queries>
+        <package android:name="com.astraflow.tool" />
+    </queries>
+
+    <application
+        android:allowBackup="false"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:label="StarSea"
+        android:hasCode="true">
+
+        <service
+            android:name=".RelayListener"
+            android:exported="true"
+            android:label="StarSea"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+
+        <service
+            android:name=".KeepAlive"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="notification relay to island" />
+        </service>
+
+        <activity
+            android:name=".ReplyPanelActivity"
+            android:exported="false"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:excludeFromRecents="true"
+            android:launchMode="singleTop"
+            android:taskAffinity=""
+            android:windowSoftInputMode="adjustResize|stateVisible" />
+
+        <activity
+            android:name=".SetupActivity"
+            android:exported="true"
+            android:launchMode="singleTop"
+            android:theme="@android:style/Theme.Material.Light.NoActionBar"
+            android:label="StarSea">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!--
+            必须 exported=true：广播由 systemui 进程（uid 10158）发出，
+            exported=false 时 AMS 直接丢弃，ReplyResultReceiver 永远收不到。
+        -->
+        <receiver
+            android:name=".ReplyResultReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.islandrelay.action.REPLY_RESULT" />
+            </intent-filter>
+        </receiver>
+
+        <!-- libxposed 服务发现：LSPosed 通过 call("SendBinder") 推送 IXposedService binder -->
+        <provider
+            android:name=".XposedProvider"
+            android:authorities="com.islandrelay.XposedService"
+            android:exported="true" />
+
+        <meta-data
+            android:name="xposedmodule"
+            android:value="true" />
+        <meta-data
+            android:name="xposeddescription"
+            android:value="给微信/QQ通知补 RemoteInput，让星河岛显示内联回复行而不是浮窗回复按钮" />
+        <meta-data
+            android:name="xposedminversion"
+            android:value="82" />
+
+        <!-- LSPosed 默认 scope：只在 SystemUI 里跑补丁 -->
+        <meta-data
+            android:name="xposedscope"
+            android:resource="@array/xposed_scope" />
+
+    </application>
+
+</manifest>
