@@ -3,7 +3,7 @@
 把微信 / QQ 通知接管到星河岛（AstraFlow / `com.astraflow.tool`）上，在岛上内联回复；通过 LSPosed 模块把 SystemUI 侧的通知回复通道直接接回 QQ 内核，绕开 ColorOS 后台冻结。
 
 - 包名：`com.islandrelay`
-- 当前版本：**v2.12**（versionCode 15）
+- 当前版本：**v2.16**（versionCode 19）
 - 依赖环境：Android 15+ / ColorOS（ColorOS 专有优化）/ KernelSU + LSPosed 2.2.2
 - 不申请 `INTERNET` 权限（应用进程不联网）
 
@@ -129,6 +129,15 @@ adb shell "logcat -d | grep -a 'sysui direct'"
 - **通知无内联输入行**：确认 LSPosed 作用域包含 `com.android.systemui` 且模块已加载。
 
 ## 版本历史
+
+### v2.13 – v2.16（2026-12-24 · 安全审查整改）
+- **SystemUI 接收器 Token 缓存失步修复**：`onReceive` 校验失败时按 ≥1s 节流重读 `.islandrelay_channel` 重试；`goAsync()` + `finally finish()` 延长广播生命周期，避免后台线程被降优先级/挂起。
+- **QQ 回环服务加固**：`BuildConfig.DEBUG=false` 时剥离 SVC/KERNEL/RECENT/FRIENDS/PISTORE/TRYP 等调试自省指令，生产包仅保留 PING/TOP/REQ；鉴权阶段 SO_TIMEOUT 2s、会话 5s；4 线程 + 8 队列有界线程池，满则直接关闭 Socket。
+- **ChannelAuth 加固**：删除硬编码 UID 兜底（解析失败直接中止写入）；临时文件 + `mv -f` 原子替换；root 子进程 5s 超时 `destroyForcibly`；`manifest <queries>` 补 QQ/systemui 包可见性。
+- **ReplyResultReceiver**：修正注释，统一强制 auth_token，getSentFromUid 降级为审计信号。
+- **EnvSpoof 性能**：File/SystemProperties/包列表 Hook 加前缀快速短路与 HashSet；Turing 与 `enqueueNotificationInternal` 改动态特征匹配并记录降级日志。
+- **工程化**：`Secure.equals` 统一恒定时间比较（JDK `MessageDigest.isEqual`）；JUnit 单元测试 4 项通过；`.github/workflows/ci.yml`。
+- **功能修复**：`QQEntry` 只允许 QQ 主进程启动 CommandServer（修复 `com.tencent.ilink.ServiceProcess` 抢占端口导致 `no QQAppInterface`）；systemui 端口连接失败时自动回退遍历 47721~47724。
 
 ### v2.12（2026-12-24）
 - **systemui 动态接收器补上 auth_token 校验**：`REPLY_RESULT` / `SYSUI_SEND` 接收器注册为 EXPORTED，第三方应用可直接发广播借 systemui 的 token 代发 QQ 消息；现要求广播必须携带 `auth_token`（只有本应用与 systemui 私有文件持有），否则丢弃并记 `sysui receiver reject`。

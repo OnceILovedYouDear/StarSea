@@ -10,6 +10,9 @@
 
     <queries>
         <package android:name="com.astraflow.tool" />
+        <!-- 包可见性：ChannelAuth.detectUid 用 getPackageUid 解析 QQ / systemui 的 uid -->
+        <package android:name="com.tencent.mobileqq" />
+        <package android:name="com.android.systemui" />
     </queries>
 
     <application

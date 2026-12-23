@@ -27,8 +27,12 @@ public final class QQEntry {
             String proc = hostProcess();
             Log.e(TAG, "QQEntry proc=[" + proc + "]");
 
-            if (proc.contains(":")) {
-                Log.e(TAG, "QQEntry sub process, skip");
+            // 只允许 QQ 主进程启动 CommandServer：
+            // - 带 ":" 的是 :MSF/:video/:peak 等子进程；
+            // - com.tencent.ilink.ServiceProcess 等独立 Service 进程也不含 ":"，
+            //   若放行会抢占 47721~47724 端口，且那些进程没有 AppRuntime（no QQAppInterface）。
+            if (!"com.tencent.mobileqq".equals(proc)) {
+                Log.e(TAG, "QQEntry not main process, skip: " + proc);
                 return;
             }
             if (sBooted) {

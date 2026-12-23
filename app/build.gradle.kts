@@ -10,8 +10,8 @@ android {
         applicationId = "com.islandrelay"
         minSdk = 29
         targetSdk = 34
-        versionCode = 15
-        versionName = "2.12"
+        versionCode = 19
+        versionName = "2.16"
 
         // LSPosed 只从主 dex（classes.dex）加载模块入口类。
         // qqsend 的类必须在同一个 dex 里，否则 QQEntry 会 NoClassDefFoundError，
@@ -37,7 +37,13 @@ android {
         }
     }
 
+    // 保留宽松默认便于手工构建；CI 通过 lintDebug + testDebugUnitTest 单独校验
     lint { abortOnError = false }
+
+    buildFeatures {
+        // CommandServer 用 BuildConfig.DEBUG 在生产包剥离调试/自省指令
+        buildConfig = true
+    }
 
     packaging {
         resources.excludes += setOf("META-INF/*.kotlin_module", "kotlin/**")
@@ -46,7 +52,10 @@ android {
 
 dependencies {
     implementation(files("libs/astraisland-sdk-0.1.3.aar"))
+    // astraisland-sdk-0.1.3.aar 由 Kotlin 编译（含 $Companion / WhenMappings 字节码），
+    // 虽本项目 100% Java，但运行期必须带 kotlin-stdlib，否则 SDK 调用 NoClassDefFoundError。
     implementation("org.jetbrains.kotlin:kotlin-stdlib:2.1.20")
     compileOnly(files("libs/libxposed-api-102.jar"))
     implementation(files("libs/libxposed-interface-102.jar"))
+    testImplementation("junit:junit:4.13.2")
 }

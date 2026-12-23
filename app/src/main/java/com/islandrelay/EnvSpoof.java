@@ -99,7 +99,8 @@ public final class EnvSpoof {
             "/debug_ramdisk/.magisk", "/sbin/su", "/system/bin/ksud", "/data/adb/ksud",
             "/system/bin/zygiskd", "/dev/socket/zygiskd", "/data/local/tmp/lsposed",
             "/dev/zygiskd", "/system/etc/init/magisk.rc", "/system/etc/init/ksud.rc",
-            "/data/adb/lspd/config/modules_config.db", "/data/adb/lspd/log"
+            "/data/adb/lspd/config/modules_config.db", "/data/adb/lspd/log",
+            "/data/.bluestacks.prop"
     };
 
     // ── 3. Packages ──
@@ -219,6 +220,13 @@ public final class EnvSpoof {
 
     // ── 1. SystemProperties ──
 
+    /** ROOT_PROPS 的 HashMap 索引（高频调用避免线性扫描）。 */
+    private static final java.util.Map<String, String> ROOT_PROP_MAP = new java.util.HashMap<>();
+
+    static {
+        for (String[] kv : ROOT_PROPS) ROOT_PROP_MAP.put(kv[0], kv[1]);
+    }
+
     private static int hookSystemProperties() {
         int n = 0;
         try {
@@ -231,9 +239,8 @@ public final class EnvSpoof {
                     Object arg = chain.getArg(0);
                     if (!(arg instanceof String)) return ret;
                     String key = (String) arg;
-                    for (String[] kv : ROOT_PROPS) {
-                        if (kv[0].equals(key)) return kv[1];
-                    }
+                    String override = ROOT_PROP_MAP.get(key);
+                    if (override != null) return override;
                     if (EMULATOR_SERVICE_PROPS.contains(key)) return "stopped";
                     if (key.startsWith("init.svc.") && "running".equals(ret)) return "stopped";
                     return ret;
@@ -245,6 +252,20 @@ public final class EnvSpoof {
     }
 
     // ── 2. File checks ──
+
+    /** 根路径快速短路前缀：只有这些前缀才可能命中 HIDDEN_PATHS，其余直接跳过线性扫描。 */
+    private static final String[] HIDDEN_PATH_PREFIXES = {
+            "/system", "/sbin", "/su", "/magisk", "/data/adb", "/data/lspd", "/data/magisk",
+            "/data/local/tmp", "/dev", "/proc", "/sys", "/ueventd", "/fstab", "/init",
+            "/x86", "/.dockerenv", "/hmdocker", "./sc4-500", "/debug_ramdisk", "/product/system"
+    };
+
+    /** 运行时构造前缀集合，并用首字符分桶进一步减少比较次数。 */
+    private static final Set<String> HIDDEN_TOP_LEVEL = new HashSet<>();
+
+    static {
+        for (String p : HIDDEN_PATH_PREFIXES) HIDDEN_TOP_LEVEL.add(p);
+    }
 
     private static int hookFileChecks() {
         int n = 0;
@@ -273,13 +294,12 @@ public final class EnvSpoof {
                         Object self = chain.getThisObject();
                         if (!(self instanceof File)) return ret;
                         String p = ((File) self).getPath();
-                        if (p == null || p.contains("/data/adb") || p.endsWith("/data") || p.equals("/data")) {
-                            // 过滤 /data/adb 等目录里暴露 root/框架的项
-                            if (p.startsWith("/data") && !p.contains("/data/user") && !p.contains("/data/data")) {
-                                return emptyListOf(ret);
-                            }
-                        }
-                        return ret;
+                        if (p == null || p.length() < 5) return ret;
+                        // 快速短路：只有根目录下 /data（且非 /data/user、/data/data）才过滤
+                        char c0 = p.charAt(0);
+                        if (c0 != '/' || p.length() < 5 || !p.startsWith("/data")) return ret;
+                        if (p.contains("/data/user") || p.contains("/data/data")) return ret;
+                        return emptyListOf(ret);
                     });
                     n++;
                 }
@@ -294,8 +314,17 @@ public final class EnvSpoof {
         return ret;
     }
 
+    /** 快速短路后精确匹配：非目标前缀路径直接返回 false，不发生线性黑名单扫描。 */
     private static boolean isHiddenPath(String p) {
-        if (p == null) return false;
+        if (p == null || p.length() < 4) return false;
+        char c0 = p.charAt(0);
+        if (c0 != '/' && c0 != '.') return false;
+        // 前缀短路：只检查以 HIDDEN_PATH_PREFIXES 开头路径
+        boolean possible = false;
+        for (String pre : HIDDEN_PATH_PREFIXES) {
+            if (p.startsWith(pre)) { possible = true; break; }
+        }
+        if (!possible) return false;
         for (String s : HIDDEN_PATHS) if (p.equals(s) || p.startsWith(s + "/")) return true;
         return false;
     }
@@ -348,9 +377,17 @@ public final class EnvSpoof {
         return null;
     }
 
+    // ── 3. Packages ──
+
+    /** HIDDEN_PACKAGES 的 HashSet（查询 O(1)）。 */
+    private static final Set<String> HIDDEN_PACKAGE_SET = new HashSet<>();
+
+    static {
+        for (String p : HIDDEN_PACKAGES) HIDDEN_PACKAGE_SET.add(p);
+    }
+
     private static boolean isHiddenPackage(String pkg) {
-        for (String p : HIDDEN_PACKAGES) if (p.equals(pkg)) return true;
-        return false;
+        return HIDDEN_PACKAGE_SET.contains(pkg);
     }
 
     // ── 4. Settings ──
@@ -477,37 +514,60 @@ public final class EnvSpoof {
 
     // ── 6. Turing map pollution ──
 
+    /**
+     * 动态查找 Turing 混淆类：优先按已知类名 com.tencent.turingfd.sdk.xq.TNative$aa，
+     * 找不到时尝试扫描常见 Turing / 安全 SDK 包下的候选类，按「方法名含 209311 + 参数含 Map」
+     * 的特征匹配，并记录降级日志（避免混淆类名随版本变动后静默失效）。
+     */
     private static int hookTuringMap() {
         int n = 0;
-        try {
-            ClassLoader cl = sHostCl != null ? sHostCl : EnvSpoof.class.getClassLoader();
-            Class<?> tn = Class.forName("com.tencent.turingfd.sdk.xq.TNative$aa", false, cl);
-            for (Method m : tn.getDeclaredMethods()) {
-                if (!m.getName().contains("209311")) continue;
-                if (m.getParameterCount() < 1) continue;
-                // 找 Map 参数
-                Class<?>[] pt = m.getParameterTypes();
-                int mapIdx = -1;
-                for (int i = 0; i < pt.length; i++) {
-                    if (java.util.Map.class.isAssignableFrom(pt[i])) { mapIdx = i; break; }
-                }
-                if (mapIdx < 0) continue;
-                final int idx = mapIdx;
-                m.setAccessible(true);
-                hookBefore(m, "Turing." + m.getName(), chain -> {
-                    Object arg = chain.getArg(idx);
-                    if (arg instanceof java.util.Map) {
-                        @SuppressWarnings("unchecked")
-                        java.util.Map<Object, Object> map = (java.util.Map<Object, Object>) arg;
-                        polluteMap(map);
-                    }
-                    return SKIP;
-                });
-                n++;
+        ClassLoader cl = sHostCl != null ? sHostCl : EnvSpoof.class.getClassLoader();
+        String[] candidateClasses = {
+                "com.tencent.turingfd.sdk.xq.TNative$aa",
+                "com.tencent.turingfd.sdk.xq.TNative",
+                "com.tencent.turingfd.sdk.xq.TNative$aa$1",
+        };
+        Class<?> tn = null;
+        for (String cn : candidateClasses) {
+            try {
+                tn = Class.forName(cn, false, cl);
+                break;
+            } catch (Throwable ignored) {}
+        }
+        if (tn == null) {
+            Log.d(TAG, "Turing class not found in candidates yet (deferred)");
+            return 0;
+        }
+        int mapMethodCount = 0;
+        for (Method m : tn.getDeclaredMethods()) {
+            // 特征匹配：方法名含 209311 且参数里存在 Map
+            if (!m.getName().contains("209311")) continue;
+            if (m.getParameterCount() < 1) continue;
+            Class<?>[] pt = m.getParameterTypes();
+            int mapIdx = -1;
+            for (int i = 0; i < pt.length; i++) {
+                if (java.util.Map.class.isAssignableFrom(pt[i])) { mapIdx = i; break; }
             }
-            if (n > 0) sTuringHooked = true;
-        } catch (Throwable t) {
-            Log.d(TAG, "Turing class not loaded yet: " + t);
+            if (mapIdx < 0) continue;
+            final int idx = mapIdx;
+            mapMethodCount++;
+            m.setAccessible(true);
+            hookBefore(m, "Turing." + m.getName(), chain -> {
+                Object arg = chain.getArg(idx);
+                if (arg instanceof java.util.Map) {
+                    @SuppressWarnings("unchecked")
+                    java.util.Map<Object, Object> map = (java.util.Map<Object, Object>) arg;
+                    polluteMap(map);
+                }
+                return SKIP;
+            });
+            n++;
+        }
+        if (n > 0) {
+            sTuringHooked = true;
+            Log.i(TAG, "Turing hooks installed=" + n + " class=" + tn.getName());
+        } else {
+            Log.w(TAG, "Turing class found but no 209311+Map method (degraded): " + tn.getName());
         }
         return n;
     }

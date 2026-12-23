@@ -1,5 +1,8 @@
 package com.islandrelay.qqsend;
 
+import com.islandrelay.BuildConfig;
+import com.islandrelay.Secure;
+
 import android.util.Log;
 
 import java.io.BufferedReader;
@@ -12,24 +15,25 @@ import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * 本地 TCP 回环服务器 —— 岛中继 / SystemUI 补丁 → QQ 内核的通道。
  *
- * 安全（v2.9 加固）：
+ * 安全（v2.13 加固）：
  *   1. 每条连接第一行必须为 AUTH\t<token>，token 由 app 进程生成、经 root 写入
  *      QQ 私有目录（/data/user/0/com.tencent.mobileqq/files/.islandrelay_token，
- *      仅 QQ uid 可读）。不匹配立即断开，普通 App 无法读最近会话/拉好友/发消息。
+ *      仅 QQ uid 可读）。不匹配立即断开。
  *   2. 监听端口写入 QQ 私有目录 .islandrelay_port，客户端优先读该文件；
- *      且 accept 后校验对端是否为本机回环（InetAddress.isLoopbackAddress）。
- *   3. 端口被占用时不再静默失败：尝试下一个高位端口并更新 .islandrelay_port，
- *      客户端读端口后重连，降低被抢占劫持的风险。
- *
- * 协议：一行一条，字段用 \t 分隔
- *   AUTH\t<token>
- *   REQ\t<chatType>\t<peer>\t<base64(text)>[\t<hint>\t<uid>\t<type>]
- *   回：OK\t<msgId>   或   ERR\t<reason>
+ *      accept 后校验对端是否为本机回环（InetAddress.isLoopbackAddress）。
+ *   3. 端口被占用时顺延 47722~47724 并更新 .islandrelay_port。
+ *   4. 生产包（!BuildConfig.DEBUG）只保留功能性命令 PING / TOP / REQ，
+ *      所有探针/自省命令（SVC/KERNEL/RECENT/FRIENDS/PISTORE/TRYP/...）仅在 debug 包可用。
+ *   5. 鉴权阶段 SO_TIMEOUT=2s，认证后每行 5s；连接处理用有界线程池（4 线程 + 8 队列），
+ *      队列满直接关闭 Socket，防本机普通应用空连接耗尽线程。
  */
 public final class CommandServer {
 
@@ -43,9 +47,23 @@ public final class CommandServer {
     static final String TOKEN_FILE = "/data/user/0/com.tencent.mobileqq/files/.islandrelay_token";
     static final String PORT_FILE = "/data/user/0/com.tencent.mobileqq/files/.islandrelay_port";
 
+    private static final int AUTH_TIMEOUT_MS = 2000;
+    private static final int SESSION_TIMEOUT_MS = 5000;
+
     private static final AtomicBoolean sStarted = new AtomicBoolean(false);
     private static volatile ServerSocket sServer;
     private static volatile int sPort = PREFERRED_PORT;
+
+    /** 有界线程池：4 线程 + 8 队列；拒绝时直接关闭连接。 */
+    private static final ThreadPoolExecutor sPool = new ThreadPoolExecutor(
+            4, 4, 0L, TimeUnit.MILLISECONDS,
+            new ArrayBlockingQueue<>(8),
+            r -> {
+                Thread t = new Thread(r, "island-qqsend-conn");
+                t.setDaemon(true);
+                return t;
+            },
+            new ThreadPoolExecutor.AbortPolicy());
 
     private CommandServer() {}
 
@@ -75,9 +93,14 @@ public final class CommandServer {
         try {
             File f = new File(PORT_FILE);
             if (f.getParentFile() != null) f.getParentFile().mkdirs();
-            try (java.io.FileOutputStream out = new java.io.FileOutputStream(f)) {
+            File tmp = new File(PORT_FILE + ".tmp");
+            try (java.io.FileOutputStream out = new java.io.FileOutputStream(tmp)) {
                 out.write(String.valueOf(port).getBytes(StandardCharsets.UTF_8));
                 out.flush();
+            }
+            if (!tmp.renameTo(f)) {
+                java.nio.file.Files.move(tmp.toPath(), f.toPath(),
+                        java.nio.file.StandardCopyOption.REPLACE_EXISTING);
             }
         } catch (Throwable t) {
             Log.w(TAG, "writePortFile fail: " + t);
@@ -93,7 +116,7 @@ public final class CommandServer {
                 ServerSocket ss = new ServerSocket(port, 4, InetAddress.getByName("127.0.0.1"));
                 sPort = port;
                 writePortFile(port);
-                Log.i(TAG, "listening 127.0.0.1:" + port + " (auth=on)");
+                Log.i(TAG, "listening 127.0.0.1:" + port + " (auth=on debug=" + BuildConfig.DEBUG + ")");
                 return ss;
             } catch (Throwable t) {
                 Log.w(TAG, "bind port " + port + " fail: " + t);
@@ -124,9 +147,13 @@ public final class CommandServer {
                     Log.w(TAG, "reject non-loopback peer: " + s.getInetAddress());
                     continue;
                 }
-                Thread h = new Thread(() -> handle(s), "island-qqsend-conn");
-                h.setDaemon(true);
-                h.start();
+                try {
+                    sPool.execute(() -> handle(s));
+                } catch (Throwable reject) {
+                    // 连接数超限：直接关闭，避免耗尽线程/内存
+                    try { s.close(); } catch (Throwable ignored) {}
+                    Log.w(TAG, "reject conn: pool saturated");
+                }
             }
         } catch (Throwable t) {
             Log.e(TAG, "server loop fail: " + t);
@@ -136,7 +163,7 @@ public final class CommandServer {
 
     private static void handle(Socket s) {
         try (Socket sock = s) {
-            sock.setSoTimeout(120_000);
+            sock.setSoTimeout(AUTH_TIMEOUT_MS);
             BufferedReader in = new BufferedReader(
                     new InputStreamReader(sock.getInputStream(), StandardCharsets.UTF_8));
             OutputStream rawOut = sock.getOutputStream();
@@ -155,7 +182,7 @@ public final class CommandServer {
             boolean authed = false;
             if (authLine.startsWith("AUTH\t")) {
                 String provided = authLine.substring("AUTH\t".length()).trim();
-                authed = constantTimeEquals(expected, provided);
+                authed = Secure.equals(expected, provided);
             }
             if (!authed) {
                 out.println("ERR\tunauthorized");
@@ -163,6 +190,7 @@ public final class CommandServer {
                 return;
             }
             out.println("OK\tauthed");
+            sock.setSoTimeout(SESSION_TIMEOUT_MS);
 
             String line;
             while ((line = in.readLine()) != null) {
@@ -181,16 +209,6 @@ public final class CommandServer {
         }
     }
 
-    private static boolean constantTimeEquals(String a, String b) {
-        if (a == null || b == null) return false;
-        byte[] x = a.getBytes(StandardCharsets.UTF_8);
-        byte[] y = b.getBytes(StandardCharsets.UTF_8);
-        if (x.length != y.length) return false;
-        int diff = 0;
-        for (int i = 0; i < x.length; i++) diff |= (x[i] ^ y[i]);
-        return diff == 0;
-    }
-
     /** 解析一行命令并执行（仅在 AUTH 通过后）。 */
     private static String dispatch(String line) {
         String[] f = line.split("\t", -1);
@@ -198,6 +216,18 @@ public final class CommandServer {
 
         String op = f[0];
         if ("PING".equals(op)) return "OK\tpong";
+        if ("REQ".equals(op)) return handleReq(f);
+
+        if (BuildConfig.DEBUG) {
+            return dispatchDebug(op, f, line);
+        }
+        // 生产包仅允许 TOP 作为功能性会话解析命令
+        if ("TOP".equals(op)) return handleTop(f);
+        return "ERR\tunknown-op";
+    }
+
+    /** 调试/自省命令：仅 debug 包编译/运行可用。 */
+    private static String dispatchDebug(String op, String[] f, String line) {
         if ("READY".equals(op)) return "OK\t" + Sender.ready();
         if ("HELP".equals(op)) return "OK\tPING|READY|SVC|RECENT|FRIENDS|WHO<tab>peer|REQ<tab>chatType<tab>peer<tab>b64";
         if ("SVC".equals(op)) return oneLine(Dumper.dumpServices(Sender.app()));
@@ -217,33 +247,7 @@ public final class CommandServer {
             String r = Sender.resolveFor(f[1]);
             return "OK\t" + r;
         }
-        if ("TOP".equals(op)) {
-            if (f.length < 2) return "ERR\tneed-name";
-            long postedAt = 0;
-            if (f.length >= 3) {
-                try { postedAt = Long.parseLong(f[2]); } catch (Throwable ignored) {}
-            }
-            String text = null;
-            if (f.length >= 4 && !f[3].isEmpty()) {
-                try {
-                    text = new String(android.util.Base64.decode(f[3], android.util.Base64.NO_WRAP),
-                            StandardCharsets.UTF_8);
-                } catch (Throwable ignored) {}
-            }
-            int notifId = 0;
-            if (f.length >= 5 && !f[4].isEmpty()) {
-                try { notifId = Integer.parseInt(f[4]); } catch (Throwable ignored) {}
-            }
-            RecentProbe.TopResult r = RecentProbe.findTopEx(f[1], postedAt, text, notifId);
-            if (r == null || r.entry == null) return "ERR\tno-match";
-            RecentProbe.Entry e = r.entry;
-            String uid = (e.peerUid != null && !e.peerUid.isEmpty()) ? e.peerUid : e.contactId;
-            Log.i(TAG, "TOP nameLen=" + (f[1] == null ? 0 : f[1].length())
-                    + " postedAt=" + postedAt + " textLen=" + (text == null ? 0 : text.length())
-                    + " -> chatType=" + e.chatType + " confident=" + r.confident);
-            return "OK\t" + e.chatType + "\t" + uid + "\t" + (e.contactId == null ? "" : e.contactId)
-                    + "\t" + e.lastTime + "\t" + (r.confident ? "1" : "0");
-        }
+        if ("TOP".equals(op)) return handleTop(f);
         if ("ENTRYDUMP".equals(op)) return oneLine(RecentProbe.entryDump());
         if ("PISTORE".equals(op)) return oneLine(NotifIntentStore.dump());
         if ("PI".equals(op) && f.length >= 2) {
@@ -257,8 +261,40 @@ public final class CommandServer {
             String r = NotifIntentStore.lookup(f[1], text);
             return "OK\t" + (r == null ? "" : r);
         }
-        if (!"REQ".equals(op)) return "ERR\tunknown-op";
+        return "ERR\tunknown-op";
+    }
 
+    /** TOP：按会话名 + postedAt/正文/notifId 精确解析最近会话。 */
+    private static String handleTop(String[] f) {
+        if (f.length < 2) return "ERR\tneed-name";
+        long postedAt = 0;
+        if (f.length >= 3) {
+            try { postedAt = Long.parseLong(f[2]); } catch (Throwable ignored) {}
+        }
+        String text = null;
+        if (f.length >= 4 && !f[3].isEmpty()) {
+            try {
+                text = new String(android.util.Base64.decode(f[3], android.util.Base64.NO_WRAP),
+                        StandardCharsets.UTF_8);
+            } catch (Throwable ignored) {}
+        }
+        int notifId = 0;
+        if (f.length >= 5 && !f[4].isEmpty()) {
+            try { notifId = Integer.parseInt(f[4]); } catch (Throwable ignored) {}
+        }
+        RecentProbe.TopResult r = RecentProbe.findTopEx(f[1], postedAt, text, notifId);
+        if (r == null || r.entry == null) return "ERR\tno-match";
+        RecentProbe.Entry e = r.entry;
+        String uid = (e.peerUid != null && !e.peerUid.isEmpty()) ? e.peerUid : e.contactId;
+        Log.i(TAG, "TOP nameLen=" + (f[1] == null ? 0 : f[1].length())
+                + " postedAt=" + postedAt + " textLen=" + (text == null ? 0 : text.length())
+                + " -> chatType=" + e.chatType + " confident=" + r.confident);
+        return "OK\t" + e.chatType + "\t" + uid + "\t" + (e.contactId == null ? "" : e.contactId)
+                + "\t" + e.lastTime + "\t" + (r.confident ? "1" : "0");
+    }
+
+    /** REQ：发送消息（生产/调试均保留）。 */
+    private static String handleReq(String[] f) {
         if (f.length < 4) return "ERR\tbad-args";
         int chatType;
         try {

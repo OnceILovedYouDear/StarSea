@@ -6,12 +6,11 @@ import android.util.Base64;
 import android.util.Log;
 
 import java.io.BufferedReader;
-import java.io.File;
-import java.io.FileInputStream;
-import java.io.FileOutputStream;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.security.SecureRandom;
+import java.util.concurrent.TimeUnit;
 
 /**
  * 本地回环通道（127.0.0.1:47721）的共享鉴权凭据。
@@ -21,15 +20,17 @@ import java.security.SecureRandom;
  * 同时由 root 写入 QQ 私有目录（仅 QQ uid 可读，其他普通 App 读不到）。
  * QQ 进程内的 CommandServer 从该文件读 token，每条连接先 AUTH 再执行命令。
  * 应用侧（含 systemui 补丁）发出的请求必须携带同一 token。
+ *
+ * v2.13 加固：
+ *   - 删除硬编码 UID 兜底：UID 解析失败时中止写入，避免把含 token 的文件 chown 给错误应用。
+ *   - 写入改为同目录临时文件 + mv -f 原子替换，避免并发读取读到空文件。
+ *   - root 子进程等待加 5s 超时，超时 destroyForcibly，避免 daemon 异常卡死线程。
  */
 final class ChannelAuth {
 
     private static final String TAG = "IslandRelay";
     private static final String PREF = "channel_auth";
     private static final String KEY_TOKEN = "token";
-
-    /** systemui 侧通道文件（由私有文件承载，不再使用广播）。 */
-    private static volatile String sCachedToken;
 
     /** QQ 私有目录下的 token / 端口文件（仅 QQ uid 可读）。 */
     static final String QQ_FILES = "/data/user/0/com.tencent.mobileqq/files";
@@ -38,9 +39,10 @@ final class ChannelAuth {
     /** systemui 私有目录（token + port，仅 systemui uid 与 root 可读）。 */
     static final String SYSUI_FILES = "/data/user_de/0/com.android.systemui/files";
     static final String SYSUI_CHANNEL_FILE = SYSUI_FILES + "/.islandrelay_channel";
-    static final String SYSUI_UID = "10158";
-    static final String QQ_UID = "10375";
     static final int DEFAULT_PORT = 47721;
+
+    /** root 子进程等待上限（毫秒）。 */
+    private static final long ROOT_TIMEOUT_MS = 5000L;
 
     private ChannelAuth() {}
 
@@ -57,18 +59,10 @@ final class ChannelAuth {
     }
 
     static synchronized String get(Context ctx) {
+        if (ctx == null) return null;
         SharedPreferences sp = ctx.getApplicationContext()
                 .getSharedPreferences(PREF, Context.MODE_PRIVATE);
         return sp.getString(KEY_TOKEN, null);
-    }
-
-    /** 缓存 systemui 侧拿到的 token（通过签名权限广播下发）。 */
-    static void cacheFromSysui(String t) {
-        if (t != null && t.length() >= 32) sCachedToken = t;
-    }
-
-    static String cachedToken() {
-        return sCachedToken;
     }
 
     private static String randomToken() {
@@ -77,25 +71,25 @@ final class ChannelAuth {
         return Base64.encodeToString(b, Base64.NO_WRAP | Base64.URL_SAFE);
     }
 
-    /** 普通常量的恒定时间比较，避免按字节比较泄露时间。 */
+    /** 恒定时间比较（统一走公共工具 Secure，避免重复实现）。 */
     static boolean constantTimeEquals(String a, String b) {
-        if (a == null || b == null) return false;
-        byte[] x = a.getBytes(StandardCharsets.UTF_8);
-        byte[] y = b.getBytes(StandardCharsets.UTF_8);
-        if (x.length != y.length) return false;
-        int diff = 0;
-        for (int i = 0; i < x.length; i++) diff |= (x[i] ^ y[i]);
-        return diff == 0;
+        return Secure.equals(a, b);
     }
 
     /** 用 root 把 token 写到 QQ 私有目录并修正属主/权限（供 QQ 进程读取）。 */
     static void pushTokenToQq(Context ctx) {
         String token = getOrCreate(ctx);
         String qqUid = detectUid(ctx, "com.tencent.mobileqq");
+        if (qqUid == null) {
+            Log.w(TAG, "pushTokenToQq: cannot resolve QQ uid, abort (no hardcoded fallback)");
+            return;
+        }
+        String tmp = QQ_TOKEN_FILE + ".tmp";
         String cmd = "mkdir -p " + QQ_FILES + "; "
-                + "printf '%s' '" + token + "' > " + QQ_TOKEN_FILE + "; "
-                + "chown " + qqUid + ":" + qqUid + " " + QQ_TOKEN_FILE + "; "
-                + "chmod 600 " + QQ_TOKEN_FILE;
+                + "printf '%s' '" + token + "' > " + tmp + "; "
+                + "chown " + qqUid + ":" + qqUid + " " + tmp + "; "
+                + "chmod 600 " + tmp + "; "
+                + "mv -f " + tmp + " " + QQ_TOKEN_FILE;
         runRoot(cmd);
         pushChannelToSystemUi(ctx);
     }
@@ -106,20 +100,29 @@ final class ChannelAuth {
      */
     static void pushChannelToSystemUi(Context ctx) {
         try {
+            String sysuiUid = detectUid(ctx, "com.android.systemui");
+            if (sysuiUid == null) {
+                Log.w(TAG, "pushChannelToSystemUi: cannot resolve systemui uid, abort");
+                return;
+            }
             String token = getOrCreate(ctx);
             int port = readQqPort();
-            String sysuiUid = detectUid(ctx, "com.android.systemui");
+            String tmp = SYSUI_CHANNEL_FILE + ".tmp";
             String cmd = "mkdir -p " + SYSUI_FILES + "; "
-                    + "printf '%s\\n%s' '" + token + "' '" + port + "' > " + SYSUI_CHANNEL_FILE + "; "
-                    + "chown " + sysuiUid + ":" + sysuiUid + " " + SYSUI_CHANNEL_FILE + "; "
-                    + "chmod 600 " + SYSUI_CHANNEL_FILE;
+                    + "printf '%s\\n%s' '" + token + "' '" + port + "' > " + tmp + "; "
+                    + "chown " + sysuiUid + ":" + sysuiUid + " " + tmp + "; "
+                    + "chmod 600 " + tmp + "; "
+                    + "mv -f " + tmp + " " + SYSUI_CHANNEL_FILE;
             runRoot(cmd);
         } catch (Throwable t) {
             Log.w(TAG, "pushChannelToSystemUi fail: " + t);
         }
     }
 
-    /** 通过 PackageManager 取已安装包的真实 UID（不依赖 shell 输出解析）。 */
+    /**
+     * 通过 PackageManager 取已安装包的真实 UID。
+     * 解析失败返回 null（调用方必须中止写入，不再使用开发机硬编码 UID 兜底）。
+     */
     static String detectUid(Context ctx, String pkg) {
         try {
             int uid = ctx.getPackageManager().getPackageUid(pkg, 0);
@@ -130,8 +133,7 @@ final class ChannelAuth {
             String s = out.trim();
             if (s.matches("\\d{2,6}")) return s;
         }
-        if ("com.android.systemui".equals(pkg)) return SYSUI_UID;
-        return QQ_UID;
+        return null;
     }
 
     private static String execRoot(String cmd) {
@@ -139,10 +141,28 @@ final class ChannelAuth {
         try {
             p = new ProcessBuilder("/system/bin/su", "-c", cmd)
                     .redirectErrorStream(true).start();
-            BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream()));
-            String line = r.readLine();
-            p.waitFor();
-            return line;
+            // 用 AtomicReference 保证跨线程可见性；限时 waitFor 防 daemon 异常卡死。
+            final Process fp = p;
+            final java.util.concurrent.atomic.AtomicReference<String> holder =
+                    new java.util.concurrent.atomic.AtomicReference<>();
+            Thread reader = new Thread(() -> {
+                try {
+                    BufferedReader r = new BufferedReader(
+                            new InputStreamReader(fp.getInputStream(), StandardCharsets.UTF_8));
+                    String line = r.readLine();
+                    if (line != null) holder.set(line);
+                } catch (Throwable ignored) {}
+            }, "island-root-read");
+            reader.setDaemon(true);
+            reader.start();
+            if (p.waitFor(ROOT_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+                // 进程已退出；给 reader 正常读完输出的窗口，但不无限等
+                reader.join(1000);
+            } else {
+                p.destroyForcibly();
+                Log.w(TAG, "execRoot timeout, killed");
+            }
+            return holder.get();
         } catch (Throwable t) {
             return null;
         } finally {
@@ -152,18 +172,10 @@ final class ChannelAuth {
 
     /** 用 root 读取 QQ 进程暴露的实际监听端口（防端口被抢占时自动切换）。 */
     static int readQqPort() {
-        try {
-            Process p = new ProcessBuilder("/system/bin/su", "-c",
-                    "cat " + QQ_PORT_FILE + " 2>/dev/null").redirectErrorStream(true).start();
-            BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream()));
-            String line = r.readLine();
-            p.waitFor();
-            if (line != null) {
-                line = line.trim();
-                if (line.matches("\\d{2,5}")) return Integer.parseInt(line);
-            }
-        } catch (Throwable t) {
-            Log.w(TAG, "readQqPort fail: " + t);
+        String out = execRoot("cat " + QQ_PORT_FILE + " 2>/dev/null");
+        if (out != null) {
+            String line = out.trim();
+            if (line.matches("\\d{2,5}")) return Integer.parseInt(line);
         }
         return DEFAULT_PORT;
     }
@@ -173,7 +185,10 @@ final class ChannelAuth {
         try {
             p = new ProcessBuilder("/system/bin/su", "-c", cmd)
                     .redirectErrorStream(true).start();
-            p.waitFor();
+            if (!p.waitFor(ROOT_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+                p.destroyForcibly();
+                Log.w(TAG, "runRoot timeout, killed");
+            }
         } catch (Throwable t) {
             Log.w(TAG, "ChannelAuth root fail: " + t);
         } finally {
