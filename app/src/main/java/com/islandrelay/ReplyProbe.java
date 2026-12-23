@@ -150,6 +150,8 @@ final class ReplyProbe {
             i.setPackage("com.android.systemui");
             i.putExtra("pkg", pkg);
             i.putExtra("text", text);
+            String tok = ChannelAuth.get(ctx);
+            if (tok != null) i.putExtra("auth_token", tok);
             ctx.sendBroadcast(i);
             Log.i(TAG, "asked systemui to send pkg=" + pkg + " textLen=" + text.length());
             return true;

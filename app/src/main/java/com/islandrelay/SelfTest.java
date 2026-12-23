@@ -50,6 +50,8 @@ final class SelfTest {
         target.putExtra(ReplyKeys.EXTRA_PKG, "com.tencent.mobileqq");
         target.putExtra(ReplyKeys.EXTRA_ID, 4242);
         target.putExtra("selftest", true);
+        String tok = ChannelAuth.get(ctx);
+        if (tok != null) target.putExtra("auth_token", tok);
 
         PendingIntent pi = PendingIntent.getBroadcast(ctx, 4242, target,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_MUTABLE);
@@ -111,6 +113,8 @@ final class SelfTest {
         target.putExtra(ReplyKeys.EXTRA_PKG, "selftest");
         target.putExtra(ReplyKeys.EXTRA_ID, 4242);
         target.putExtra("selftest", true);
+        String tok = ChannelAuth.get(ctx);
+        if (tok != null) target.putExtra("auth_token", tok);
 
         PendingIntent pi = PendingIntent.getBroadcast(ctx, 4242, target,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_MUTABLE);

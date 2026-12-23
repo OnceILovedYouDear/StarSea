@@ -3,7 +3,7 @@
 把微信 / QQ 通知接管到星河岛（AstraFlow / `com.astraflow.tool`）上，在岛上内联回复；通过 LSPosed 模块把 SystemUI 侧的通知回复通道直接接回 QQ 内核，绕开 ColorOS 后台冻结。
 
 - 包名：`com.islandrelay`
-- 当前版本：**v2.11**（versionCode 14）
+- 当前版本：**v2.12**（versionCode 15）
 - 依赖环境：Android 15+ / ColorOS（ColorOS 专有优化）/ KernelSU + LSPosed 2.2.2
 - 不申请 `INTERNET` 权限（应用进程不联网）
 
@@ -129,6 +129,12 @@ adb shell "logcat -d | grep -a 'sysui direct'"
 - **通知无内联输入行**：确认 LSPosed 作用域包含 `com.android.systemui` 且模块已加载。
 
 ## 版本历史
+
+### v2.12（2026-12-24）
+- **systemui 动态接收器补上 auth_token 校验**：`REPLY_RESULT` / `SYSUI_SEND` 接收器注册为 EXPORTED，第三方应用可直接发广播借 systemui 的 token 代发 QQ 消息；现要求广播必须携带 `auth_token`（只有本应用与 systemui 私有文件持有），否则丢弃并记 `sysui receiver reject`。
+- 应用侧三处 `REPLY_RESULT` 生产者（`ReplyProbe` / `KeepAlive` / `SelfTest`）统一附带 auth_token。
+- 设备端实测：无 token 广播被拒、带 token 广播 `sysui direct: REQ resp=OK <msgId>` → `sysui direct reply handled ok=true`；`CommandServer` 侧未认证/错 token 均 `ERR unauthorized`，正确 token 返回 `OK authed` + `OK pong`。
+- 运维教训：更新 LSPosed `modules_config.db` 前必须先停 `lspd` 并删除 WAL，否则运行中的 daemon 持旧 fd 会触发 `SQLiteDiskIOException` 崩溃；崩溃后需软重启 zygote（`setprop ctl.restart zygote`）重建 Zygisk bridge。
 
 ### v2.11（2026-12-24）
 - 修复通道文件属主计算：改用 `PackageManager.getPackageUid()` 取真实 uid（此前 `dumpsys` 解析到系统用户 999 导致 chown 错误，token 文件停在 root 下 QQ 读不到）。

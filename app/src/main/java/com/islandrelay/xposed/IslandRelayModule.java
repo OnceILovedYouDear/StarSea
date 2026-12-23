@@ -927,6 +927,16 @@ public final class IslandRelayModule extends XposedModule {
     private static final String ACTION_SYSUI_TOKEN = "com.islandrelay.SYSUI_TOKEN";
     private static final String PERMISSION_SYSUI_TOKEN = "com.islandrelay.permission.SYSUI_TOKEN";
 
+    private static boolean constantTimeEquals(String a, String b) {
+        if (a == null || b == null) return false;
+        byte[] x = a.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        byte[] y = b.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        if (x.length != y.length) return false;
+        int diff = 0;
+        for (int i = 0; i < x.length; i++) diff |= (x[i] ^ y[i]);
+        return diff == 0;
+    }
+
     private void hookSendReceiver() {
         try {
             final Context ctx = sCtx;
@@ -941,6 +951,15 @@ public final class IslandRelayModule extends XposedModule {
                 @Override
                 public void onReceive(android.content.Context c, android.content.Intent intent) {
                     if (intent == null) return;
+                    // 动态接收器为 EXPORTED，任何应用都能发送本 action；
+                    // 必须校验 auth_token（仅本应用与 systemui 私有文件持有），
+                    // 否则第三方可借 systemui 的 token 代发 QQ 消息。
+                    String provided = intent.getStringExtra("auth_token");
+                    if (sChannelToken == null || provided == null
+                            || !constantTimeEquals(sChannelToken, provided)) {
+                        log(Log.WARN, TAG, "sysui receiver reject: bad/missing auth token");
+                        return;
+                    }
                     if (ReplyKeys.ACTION_REPLY_RESULT.equals(intent.getAction())) {
                         // Socket 不能在主线程，必须丢到后台线程；处理完再打日志。
                         final android.content.Context cx = c;

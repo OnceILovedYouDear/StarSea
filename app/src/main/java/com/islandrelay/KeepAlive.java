@@ -254,6 +254,8 @@ public final class KeepAlive extends Service {
         result.setPackage(getPackageName());
         result.putExtra(ReplyKeys.EXTRA_PKG, "probe.remoteinput");
         result.putExtra(ReplyKeys.EXTRA_ID, 0x7E58);
+        String tok = ChannelAuth.get(this);
+        if (tok != null) result.putExtra("auth_token", tok);
         PendingIntent pi = PendingIntent.getBroadcast(this, 0x7E58, result, flags);
 
         android.app.RemoteInput ri = new android.app.RemoteInput.Builder(ReplyKeys.RESULT_KEY)
