@@ -1,158 +1,103 @@
-# 岛中继 IslandRelay 3.1
+# StarSea（岛中继 IslandRelay）
 
-把微信 / QQ 通知接管到星河岛（AstraFlow / `com.astraflow.tool`）上，在岛上内联回复。
-单模块 `com.islandrelay`，**不注入、不 hook 微信和 QQ 进程**。
+把微信 / QQ 通知接管到星河岛（AstraFlow / `com.astraflow.tool`）上，在岛上内联回复；通过 LSPosed 模块把 SystemUI 侧的通知回复通道直接接回 QQ 内核，绕开 ColorOS 后台冻结。
 
-## 三条链路
+- 包名：`com.islandrelay`
+- 当前版本：**v2.8**（versionCode 11）
+- 依赖环境：Android 15+ / ColorOS（ColorOS 专有优化）/ KernelSU + LSPosed 2.2.2
+- 不申请 `INTERNET` 权限（应用进程不联网）
+
+## 功能特性
+
+- **通知接管**：通过 `NotificationListenerService` 捕获微信 / QQ 通知，投递为星河岛卡片，支持岛上内联回复。
+- **SystemUI 通知补丁**：在 `com.android.systemui` 进程内 hook `StatusBarNotification.getNotification()`，为无 `RemoteInput` 的 IM 通知补上回复 action，并补全消息形态标记（`category=message`、`shortcutId`），让星流渲染内联输入行而不是浮窗回复。
+- **回复直达 QQ**：岛上回复广播改由 SystemUI 动态接收，SystemUI 通过 `127.0.0.1:47721` 本地回环 Socket 直连 QQ 进程内 `CommandServer`（QQ 内核 `IKernelMsgService.sendMsg`），解决 ColorOS Hans 冻结 `com.islandrelay` 导致 `REPLY_RESULT` 广播被 `DEFER_BY_OPLUS` 无限期挂起的问题；非 QQ 包自动回落原应用链路。
+- **会话精确解析**：回复前向 QQ 内核查最近会话，优先按通知 `PendingIntent` extras 的 `key_peerUin` / `key_peerId` 精确锁定，重名会话不串人；新消息缓存未刷新时可直接用 `key_peerId` / `uin→uid` 兜底。
+- **保活与防弹前台**：root 看门狗（`/data/adb/service.d/01-islandrelay-watchdog.sh`）维持本应用与星流进程；星流被清理时通过 `PushSessionProvider` 无界面拉起并立即压回后台，不留最近任务卡片、不抢占前台。
+- **环境隐藏（EnvSpoof）**：在 QQ 进程内对抗 Root / LSPosed / KernelSU / Magisk / Frida / 模拟器 / 自动化框架等环境检测（系统属性、路径、包列表、Settings、`Runtime.exec` / `ProcessBuilder`、Turing maps 清洗等）。
+- **UI**：StarSea 引导页（果冻玻璃卡片、全屏沉浸无白边、Root 权限检测、风险须知、重启作用域、自检）、自定义图标。
+
+## 链路架构
 
 ```
-① 岛卡链路（已通）
+① 岛卡链路
 微信/QQ 通知
-  ↓ NMS（系统投递，无需注入）
-RelayListener（NotificationListenerService）
-  ↓ sweep 每 20s 补漏 + onNotificationPosted 实时
-IslandContent（排重 / 上限 3 / 淘汰最旧）
-  ↓ AstraIsland SDK 0.1.3（PUBLISH_ACTIVITY）
-星河岛卡片 —— 星流渲染，带内联回复行
-  ↓ IslandCallback.onReply(id, text)
-ReplySender：RemoteInput → 剪贴板+contentIntent → ACTION_SEND
+  ↓ NMS 系统投递（NotificationListenerService）
+RelayListener（实时回调 + 20s sweep 补漏）
+  ↓ IslandContent（排重 / 上限 3 / 淘汰最旧）
+AstraIsland SDK 0.1.3（PUBLISH_ACTIVITY）
+  ↓ 星河岛卡片（星流渲染，内联回复行）
+IslandCallback.onReply(id, text) → ReplySender
 
-② systemui 补丁链路（v3.1 新增）
-微信/QQ 通知（走星流自己的通知特性，不是我们的岛卡）
-  ↓ systemui 进程内 StatusBarNotification.getNotification()
-IslandRelayModule（libxposed api 102，scope=com.android.systemui）
-  ↓ 检测 actions 里没有 RemoteInput → 追加一个带 RemoteInput 的 action
+② SystemUI 通知补丁链路（scope: com.android.systemui）
+微信/QQ 通知
+  ↓ StatusBarNotification.getNotification() hook（libxposed api 102）
+IslandRelayModule：补 RemoteInput action + 消息形态标记
   ↓ PendingIntent 指向 com.islandrelay.action.REPLY_RESULT
-ReplyResultReceiver → IslandContent.onSubmit → ReplySender
+  ↓ 广播目标：com.android.systemui 动态接收器
+SystemUI 直接 Socket 127.0.0.1:47721 → QQ 进程内 CommandServer
+  ↓ IKernelMsgService.sendMsg（sendDirect / send）
+QQ 发出消息；失败时转发回 com.islandrelay.ReplyResultReceiver 走原链路
+
+③ QQ 发送内核（scope: com.tencent.mobileqq）
+QQEntry.boot → CommandServer（127.0.0.1:47721）
+  ├─ TOP / REQ / SNAP 等本地命令
+  ├─ NotifIntentStore：hook PendingIntent 抓取 key_peerUin / key_peerId
+  └─ Sender / RecentProbe：按通知标题、正文、peerUid 解析会话并发送
 ```
 
-## 星流的接管方式（反编译 + 运行时实证）
+## 目录结构
 
-星流不是 root 注入，也不是 NotificationListenerService，而是 LSPosed 模块：
-
-```
-META-INF/xposed/scope.list
-  com.android.systemui
-  com.android.launcher
-  com.oplus.notificationmanager
-  com.oplus.games
-  com.coloros.weather2
-  com.coloros.smartsidebar
-
-META-INF/xposed/module.prop
-  minApiVersion=102
-  targetApiVersion=102
-  staticScope=true
-```
-
-岛窗口归属 systemui：
-
-```
-Window{f8d6e69 u0 AstraIsland}
-  mOwnerUid=10158  package=com.android.systemui
-  mAttrs ty=STATUS_BAR_SUB_PANEL
-  mBaseLayer=181000  mToken=WindowToken{type=2017}
-```
-
-渲染由星流的 native 层完成（mmap 进 systemui，随后 unlink）：
-
-```
-/data/user_de/0/com.android.systemui/code_cache/astra-native-*.so (deleted)
-```
-
-星流 dex 里跟回复相关的两套分支：
-
-```
-getActions / getRemoteInputs / [Landroid/app/Notification$Action;
-com.oplus.systemui.notification.smallreply.SmallWindowReplyController
-ExtensionUiState(floatingReplyEnabled=
-floating_reply / floating_reply_apps / floating_reply_enabled
-输入回复 / 浮窗回复 / 发送 / 已读
-```
-
-即：**通知带 RemoteInput → 内联输入行；通知不带 → 退回浮窗回复按钮。**
-
-QQ / 微信通知实测 `actions=0 ri=0`，所以图里那个整宽「浮窗回复」按钮就是这条回退分支。
-
-## 为什么用 libxposed api 102 而不是 XposedBridge
-
-实测 LSPosed 2.2.2 上老式 `assets/xposed_init` + `IXposedHookLoadPackage` 的模块
-**没有被加载**（`/data/adb/lspd/log/modules_*.log` 里 0 条记录，`/proc/<systemui>/maps` 里也没有我们的 APK）。
-改成星流同款 `META-INF/xposed/{module.prop,java_init.list,scope.list}` + `XposedModule` 后：
-
-```
-(com.android.systemui)[com.islandrelay,IslandRelay,...] module loaded (libxposed api 102)
-(com.android.systemui)[com.islandrelay,IslandRelay,...] package loaded: com.android.systemui
-(com.android.systemui)[com.islandrelay,IslandRelay,...] hook installed on StatusBarNotification.getNotification
-(com.android.systemui)[com.islandrelay,IslandRelay,...] hook installed on NotificationListener.onNotificationPosted
-(com.android.systemui)[com.islandrelay,IslandRelay,...] captured systemui context
-```
-
-补丁真实执行的证据（pid 23299 = systemui）：
-
-```
-12-22 20:34:23.131 23299 23595 I IslandRelay: patched com.islandrelay/32343 actions 0 -> 1
-```
-
-## 注入点为什么选 getNotification()
-
-星流自己也 hook 了 `NotificationListener.onNotificationPosted`。同一方法上的多个 hook，
-执行先后由 LSPosed 的模块加载序决定，不可控——我们先改、星流后读，才有效。
-
-改打 `StatusBarNotification.getNotification()` 后，任何一个消费者（星流的通知特性、
-systemui 自己的渲染、我们的 NLS 回调）拿到的都是同一个已补过的 `Notification` 对象引用。
-`onNotificationPosted` 保留为兜底，覆盖不走 `getNotification()` 的路径。
+| 路径 | 职责 |
+|---|---|
+| `app/src/main/java/com/islandrelay/RelayListener.java` | NLS，通知捕获与周期 sweep |
+| `IslandContent.java` | 排重、并发上限、回复目标解析与提交 |
+| `IslandBridge.java` | 星河岛 SDK 投递与卡片构建 |
+| `IslandTheme.java` / `IslandGeometry.java` | 读取星流配色与岛几何 |
+| `ReplySender.java` / `ReplyKeys.java` | 回复投递分级与跨进程常量 |
+| `ReplyResultReceiver.java` | 接收回复结果广播 |
+| `xposed/IslandRelayModule.java` | libxposed 102 入口：SystemUI 通知补丁、回复广播直连、QQ notify/EnvSpoof 挂载 |
+| `qqsend/*` | QQ 进程内发送通道（CommandServer / Sender / RecentProbe / NotifIntentStore / EnvSpoof 支撑） |
+| `EnvSpoof.java` | QQ 进程环境伪装与风控隐藏 |
+| `KeepAlive.java` / `SetupActivity.java` | 前台保活、引导页、自检与重启作用域 |
+| `RootUi.java` / `ReplyPanelActivity.java` / `SelfTest*.java` | Root 辅助、备用面板、自检 |
 
 ## 构建
 
 ```bash
-export JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64
-export ANDROID_HOME=/opt/android-sdk
-cd /opt/islandrelay
-/opt/gradle-8.11.1/bin/gradle --no-daemon :app:assembleDebug
+export ANDROID_HOME=<Android SDK 路径>
+export JAVA_HOME=<JDK 17+>
+./gradlew :app:assembleRelease
 ```
 
-产物：`app/build/outputs/apk/debug/app-debug.apk`（约 2.67 MB）
-
-依赖（都在 `app/libs/`）：
+说明：项目使用 Gradle Kotlin DSL，依赖已放在 `app/libs/`：
 
 | 文件 | 用途 |
 |---|---|
-| `astraisland-sdk-0.1.3.aar` | 星流岛协议 SDK，打进 APK |
-| `libxposed-api-102.jar` | libxposed API，`compileOnly` |
-| `libxposed-interface-102.jar` | libxposed service 接口，`compileOnly` |
+| `astraisland-sdk-0.1.3.aar` | AstraIsland SDK，打进 APK |
+| `libxposed-api-102.jar` | libxposed API（compileOnly） |
+| `libxposed-interface-102.jar` | libxposed service 接口 |
 
-## 安装
+Release 包开启 R8 混淆与资源压缩，产物约 606 KB；默认使用 debug 签名便于覆盖安装。
 
-```bash
-adb install -r app-debug.apk
-adb shell pm grant com.islandrelay android.permission.POST_NOTIFICATIONS
-adb shell cmd notification allow_listener com.islandrelay/com.islandrelay.RelayListener
-adb shell am start -n com.islandrelay/.SetupActivity
-adb shell am start-foreground-service -n com.islandrelay/.KeepAlive
-```
+## 安装与启用
 
-## LSPosed 启用（必须）
+1. 安装 APK 并打开 StarSea 引导页，按提示授予通知使用权、后台权限。
+2. 在 LSPosed 管理器中启用「StarSea（com.islandrelay）」，作用域勾选：
+   - `com.android.systemui`
+   - `com.tencent.mobileqq`
+3. 重启 SystemUI（或在应用内点击「重启作用域」），等待 QQ 内核 47721 端口恢复。
+4. **重装 APK 后** `/data/app/...` 路径会变化，需更新 `/data/adb/lspd/config/modules_config.db` 中的 `apk_path`（或在 LSPosed 管理器中重新勾选模块），否则 LSPosed 不会加载。
 
-模块声明了 `scope.list = com.android.systemui`，但 LSPosed 仍需把模块登记进 `modules_config.db`
-并勾选 SystemUI。两种做法：
-
-**A. 用 LSPosed Manager**（推荐）—— 模块列表里找到「岛中继」→ 启用 → 勾选「系统界面」→ 重启 SystemUI。
-
-**B. 直接改数据库**（无 Manager 时）：
+LSPosed 数据库手动更新示例（root）：
 
 ```bash
 adb pull /data/adb/lspd/config/modules_config.db /tmp/mc.db
 python3 - <<'PY'
-import sqlite3
+import sqlite3, sys
+new_apk = sys.argv[1]
 c = sqlite3.connect('/tmp/mc.db'); cur = c.cursor()
-pkg = 'com.islandrelay'
-apk = '<pm path com.islandrelay 的路径>'
-cur.execute("insert or replace into modules(module_pkg_name,apk_path) values(?,?)", (pkg, apk))
-cur.execute("insert or replace into modules_state(module_pkg_name,user_id,enabled,scope_request_blocked)"
-            " values(?,0,1,0)", (pkg,))
-cur.execute("insert or replace into scope(module_pkg_name,app_pkg_name,user_id) values(?,?,0)",
-            (pkg, 'com.android.systemui'))
+cur.execute("update modules set apk_path=? where module_pkg_name='com.islandrelay'", (new_apk,))
 c.commit()
 PY
 adb push /tmp/mc.db /data/local/tmp/mc.db
@@ -161,129 +106,47 @@ adb shell su -c 'rm -f /data/adb/lspd/config/modules_config.db-wal /data/adb/lsp
 adb shell su -c 'killall com.android.systemui'
 ```
 
-重装 APK 后 `modules.apk_path` 会失效，必须重跑这一步。
-
-## 自检
-
-三个 adb 入口：
+## 自检与排障
 
 ```bash
-# 普通测试通知（走我们的岛卡链路，ri=0 也出内联回复）
-adb shell am start -n com.islandrelay/.SetupActivity --es cmd test
-
-# 带 RemoteInput 的通知（验证 RI 回投链路）
-adb shell am start -n com.islandrelay/.SetupActivity --es cmd testri
-
-# 星流分支探针：通知本身不带 RI，靠 systemui 补丁补上
-# tag=starprobe 不在中继白名单里，屏幕上只有星流自己画的那一张
-adb shell am start -n com.islandrelay/.SetupActivity --es cmd probe
-```
-
-看补丁是否真的执行：
-
-```bash
+# 补丁是否在 SystemUI 生效
 adb shell "logcat -d --pid=$(adb shell pidof com.android.systemui | tr -d '\r')" | grep IslandRelay
-# 期望：IslandRelay: patched <pkg>/<id> actions N -> N+1
+# 期望：IslandRelay: patched com.tencent.mobileqq/<id> actions 0 -> 1
+
+# QQ 内核通道是否在线
+adb shell "su -c 'printf \"PING\n\" | timeout 5 nc -w 3 127.0.0.1 47721'"
+# 期望：OK pong
+
+# 回复直连是否成功
+adb shell "logcat -d | grep -a 'sysui direct'"
+# 期望：sysui direct: REQ resp=OK <msgId> / sysui direct reply handled ok=true
 ```
 
-## 实测记录（realme RMX3800 / Android 15 / ColorOS / KernelSU + LSPosed 2.2.2）
+常见问题：
 
-**岛卡链路（v3.0 已通）**
+- **回复不到 QQ**：确认 SystemUI 的 `sysui send receiver registered` 日志存在；QQ 内核 47721 端口在线；若此前被 ColorOS Hans 冻结，确认看门狗在运行。
+- **星流被清理后无法拉起**：确认 `/data/adb/service.d/01-islandrelay-watchdog.sh` 存在且有执行权限。
+- **通知无内联输入行**：确认 LSPosed 作用域包含 `com.android.systemui` 且模块已加载。
 
-```
-IslandRelay: NLS connected
-IslandRelay: post(cb) com.tencent.mobileqq/520 text=[有人@我]歪包.:  @殇 🤔🤔🤔
-IslandRelay: ingest new relay-com_tencent_mobileqq-520
-IslandRelay: start relay-com_tencent_mobileqq-520 -> OK
+## 版本历史
 
-# 点内联回复行 → 键入 → 点发送
-IslandRelay: island native reply relay-com_islandrelay-32343 -> ...
-IslandRelay: reply clipboard+launch=true
-IslandRelay: submit relay-com_islandrelay-32343 ok=true
-```
+### v2.8（2026-12-23）
+- SystemUI 直连 QQ 内核回复通道：广播目标改为 `com.systemui` 动态接收器，使用 Java Socket 连接 `127.0.0.1:47721`，后台线程执行，无 postedAt 时跳过 TOP 轮询直接走 `REQ`（107ms 返回 `OK`）。非 QQ 包或失败时转发回 app 原链路。
+- 星流保活改为无界面拉起（provider + HOME 压回 + 清最近任务），解决后台清理后弹前台问题。
+- 回复解析新增 `key_peerId` 直锁与 `uin→uid` 兜底，修复新消息 `ERR no-match`。
+- EnvSpoof 隐藏范围扩展（属性 `native_get`、22 条 root/框架路径与目录枚举过滤、20 个框架/自动化包、Settings `getLong`/`getString`、`ProcessBuilder.start`、Turing maps 新标记、`waitingForDebugger`）。
 
-星流渲染的岛卡 UI 树：
-
-```
-EditText [129,471][969,614] hint=输入回复
-Button   [1035,471][1178,614] text=发送
-Button   [87,632][617,775]    text=取消
-Button   [647,632][1178,775]  text=打开
-Button   [367,775][898,918]   text=已读
-```
-
-**systemui 补丁链路（v3.1 已验证加载与执行）**
-
-```
-module loaded (libxposed api 102)
-hook installed on StatusBarNotification.getNotification
-hook installed on NotificationListener.onNotificationPosted
-captured systemui context
-patched com.islandrelay/32343 actions 0 -> 1
-```
-
-## 进度日志
-
-- **2026-12-23 · 诊断-回复链路 / Bug修复-DEFER_BY_OPLUS**：通知回复无法返回 QQ。
-  根因两层：① ColorOS Hans 把 `com.islandrelay` 标记 FROZEN，AMS `DEFER_BY_OPLUS SUB_REASON: FROZEN`
-  无限期挂起发往本应用的 `REPLY_RESULT` manifest 广播（`cgroup.freeze=0` 解不了这个状态位）；
-  ② `OplusAppStartupManager` 拦截 systemui 经 `PushSessionProvider` 拉起星流
-  （`prevent start com.astraflow.tool`），星流进程死后岛内回复会话断链。
-  修复：`cmd activity unfreeze --sticky` 本应用+星流（autoGrant 一次 + 看门狗每轮重申）；
-  看门狗新增星流保活（pidof 不在就 root monkey 拉起、oom -900、cgroup 解冻）；
-  `restartScope` 重启 SystemUI 后补拉星流。v2.3（versionCode 6）。
-  验证：sticky unfreeze 后广播探针立即送达 `ReplyResultReceiver`
-  （logcat `reply result: no RemoteInput results pkg=com.islandrelay/999`，探针未带 RemoteInput 属预期）；
-  内核 `PING → OK pong`、`READY → OK true`。
-  回滚：看门狗备份在 `/data/adb/service.d/01-islandrelay-watchdog.sh.bak`，
-  代码回滚 `SetupActivity.java` 的 autoGrant/restartScope 两处即可。
-
-- **2026-12-23 · 插件-岛中继 / 修复-星流静默保活与回复回程（v2.4+v2.5）**：
-  ① 星流被清后弹前台 → 看门狗改「provider 无界面拉起 + HOME 压回 + 清最近任务」；
-  ② 回复解析层 `ERR no-match` → `RecentProbe.findTopEx` 补 `key_peerId` / `uin→uid` 兜底；
-  ③ 回复回程 `REPLY_RESULT` 被 Hans 冻结挂起 → 补丁 Broadcast 改发 `com.android.systemui`，
-  systemui 动态接收后直接连 QQ 内核 47721 发送（v2.6 起改用 Java Socket，因为 systemui 无 su 权限）；
-  ④ v2.5 扩大 `EnvSpoof` 隐藏范围（属性 native_get、22 条 root/框架路径、20 个框架/自动化包、
-  Settings getLong/getString、ProcessBuilder.start、Turing maps 新标记、waitingForDebugger），实测 hooks=53。
-  ⑤ v2.8 修正 systemui Socket 回复通道：接收器主线程不能建 Socket（NetworkOnMainThreadException）→
-  丢后台线程；无 postedAt 时跳过 TOP 轮询（原本等满 3s/8s）直接走标准 `REQ` 空 uid 让 QQ 侧单次查表；
-  实测 107ms 返回 `REQ resp=OK <msgId>`、`sysui direct reply handled ok=true`；失败时转发回 app 原链路
-  （兼容微信/短信等非 QQ 包）。v2.8（versionCode 11，606,222 B，已装 41589 端口设备）。
-
-- **2026-12-24 · 运维-代码托管 / 私有仓库**：项目初始化 git（`main` 分支，提交 `4eb604b`），新建 `.gitignore`（排除 `out/`、`build/`、`.gradle/`、`*.apk` 等本地构建产物），推送到 GitHub 私有仓库 https://github.com/OnceILovedYouDear/StarSea （`--private`，已验证 `isPrivate=true`）。回滚：本地 `git reset --hard HEAD` 或删除远端仓库即可。
+### v2.3 – v2.7
+- v2.3：看门狗动态读取 UID 并重启，修复重装后解冻失效；新增 `cmd activity unfreeze --sticky`；新增星流进程保活与 `restartScope` 补拉星流。
+- v2.4–v2.7：UI 改版（白色主题 / 果冻玻璃卡片 / 全屏沉浸 / 图标）、`EnvSpoof` 初版移植、回复解析与 SystemUI 通道迭代。
 
 ## 已知限制
 
-- `ReplySender` 对真实 QQ / 微信通知仍落在第二级（剪贴板 + 拉起会话页），
-  因为原通知本身没有 RemoteInput，`viaRemoteInput` 走不到。
-  补丁只解决「星流画哪种卡」，不改变「QQ 有没有开放回投通道」这件事。
-- 重装 APK 后必须更新 `modules_config.db` 里的 `apk_path`，否则 LSPosed 不会加载。
-- `SmallWindowReplyController` 与 `浮窗回复` 字串在 SystemUI APK 里 grep 为 0，
-  说明那是星流自己的字符串资源，不是 ColorOS 注入的。
+- 部分非 QQ 通知（如微信、短信）仍依赖原应用链路，SystemUI 直连仅覆盖 QQ（`com.tencent.mobileqq`）。
+- 依赖 ColorOS 的 `cmd activity unfreeze` 与 Hans 行为特征，其他 ROM 可能表现不同。
+- 重装 APK 后必须更新 LSPosed `modules_config.db` 的 `apk_path`。
+- 模块需要 root（KernelSU / Magisk）以维护本地回环通道、看门狗与解冻。
 
-## 文件
+## 免责声明
 
-| 文件 | 职责 |
-|---|---|
-| `RelayListener.java` | NLS，实时回调 + 周期 sweep |
-| `IslandContent.java` | 排重、并发上限、动作分发 |
-| `IslandBridge.java` | SDK 投递、卡片构建、回调接入 |
-| `IslandTheme.java` | 读星流 prefs 取配色与几何 |
-| `IslandGeometry.java` | 解析星流岛几何串 |
-| `ReplySender.java` | 三级回复投递 |
-| `ReplyKeys.java` | 跨进程共用常量（RI key / action / extras） |
-| `ReplyResultReceiver.java` | 接 systemui 补丁投回的回复文字 |
-| `xposed/IslandRelayModule.java` | libxposed 102 入口，给通知补 RemoteInput |
-| `KeepAlive.java` | 前台服务 + 20s sweep + 三种自投测试 |
-| `SetupActivity.java` | 引导页 + adb 触发入口 |
-| `ReplyPanelActivity.java` | 备用底部面板（3.0 起不参与主链路） |
-
-- **2026-12-23 07:58 白色主题与区块化卡片**：`SetupActivity` 改为白色区块化卡片（系统状态 / 快捷操作 / 说明三卡）+ 50% 透明壁纸（不透明白底）；移除 `FLAG_LAYOUT_NO_LIMITS` 与全屏透明标志，`SetupActivity` 使用 `Theme.Material.Light.NoActionBar`，消除顶部黑边与通知栏重叠；全新卸载清理数据并重装 07:55 release 包（374,450 B），保持首次打开公告状态。
-
-- **2026-12-23 08:02 首版紧凑卡片 + 雾感壁纸**：`SetupActivity` 恢复首版 WynAI Signal Desk 紧凑模块化布局（顶栏品牌块 + 1×2 状态双卡 + 操作卡 + 说明卡），白色主题保持无重叠状态栏；壁纸 alpha 0.50 → 0.78，叠加白色垂直雾感渐变蒙层，卡片半透白 `#EBFFFFFF`；08:00 release 包（375,406 B）已部署并清空数据保持新用户状态。
-
-- **2026-12-23 08:54 精简操作与全屏无边**：`SetupActivity` 删除「申请作用域」「通知测试」按钮及逻辑，操作区只保留「重启作用域」；窗口改为全屏沉浸（透明状态栏/导航栏、壁纸延伸至上下边缘、ScrollView 用状态栏/导航栏高度留白），消除上下白边且不重叠；版本 2.2（versionCode 5），08:53 release 包 394,510 B 已部署。
-
-- **2026-12-23 08:56 软件图标与左上角图标**：用户上传图片生成各密度 `ic_launcher` / `ic_launcher_round` / `ic_launcher_foreground` 并在 manifest 绑定 `android:icon`、`android:roundIcon`；生成 `ic_brand.png` 替换 `SetupActivity` 顶栏左上角 `SS` 文本块为圆角 `ImageView`；08:56 release 包 596,670 B 已部署。
-
-- **2026-12-23 09:10 修复重启作用域后无法发 QQ**：`restartScope` 在 force-stop QQ 后通过 `monkey` 重新拉起 QQ 并轮询 47721 端口确认 CommandServer 恢复，随后调用 `autoGrantIfRoot()`；看门狗改为动态读取应用/QQ 当前 UID（修复重装后 UID 10035→10045 失配导致解冻失效），按精确 PID 杀掉旧看门狗并用 `setsid` 重启；09:09 release 包 597,558 B 已验证重启后端口在线且发送 `ok=true`。
+本项目仅供个人学习、研究本机系统通知与自动化机制使用。使用本软件可能违反相关应用的服务条款，请自行评估账号风险并承担全部责任；作者不对任何直接或间接损失负责。请勿将本工具用于商业用途或非法用途。
