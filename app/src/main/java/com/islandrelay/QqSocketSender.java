@@ -35,13 +35,12 @@ final class QqSocketSender {
 
     private QqSocketSender() {}
 
-    /** 应用进程初始化：缓存 token 并同步到 QQ 私有目录。 */
+    /** 应用进程初始化：缓存 token 并同步到 QQ 与 systemui 私有目录。 */
     static void init(Context ctx) {
         if (sToken != null) return;
         try {
             sToken = ChannelAuth.getOrCreate(ctx);
             ChannelAuth.pushTokenToQq(ctx);
-            ChannelAuth.broadcastTokenToSysui(ctx);
         } catch (Throwable t) {
             Log.w(TAG, "qqsend: init fail " + t);
         }

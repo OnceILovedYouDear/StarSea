@@ -3,7 +3,7 @@
 把微信 / QQ 通知接管到星河岛（AstraFlow / `com.astraflow.tool`）上，在岛上内联回复；通过 LSPosed 模块把 SystemUI 侧的通知回复通道直接接回 QQ 内核，绕开 ColorOS 后台冻结。
 
 - 包名：`com.islandrelay`
-- 当前版本：**v2.9**（versionCode 12）
+- 当前版本：**v2.11**（versionCode 14）
 - 依赖环境：Android 15+ / ColorOS（ColorOS 专有优化）/ KernelSU + LSPosed 2.2.2
 - 不申请 `INTERNET` 权限（应用进程不联网）
 
@@ -129,6 +129,12 @@ adb shell "logcat -d | grep -a 'sysui direct'"
 - **通知无内联输入行**：确认 LSPosed 作用域包含 `com.android.systemui` 且模块已加载。
 
 ## 版本历史
+
+### v2.11（2026-12-24）
+- 修复通道文件属主计算：改用 `PackageManager.getPackageUid()` 取真实 uid（此前 `dumpsys` 解析到系统用户 999 导致 chown 错误，token 文件停在 root 下 QQ 读不到）。
+- 新增 systemui 私有通道文件 `/data/user_de/0/com.android.systemui/files/.islandrelay_channel`（token + 实际端口，属主 systemui 600），systemui 每次连接前重读，摆脱不可用的 `getSentFromUid` 广播路径。
+- systemui 去掉了 token 广播接收，减少攻击面。
+- 致谢：本版加固针对公开后收到的安全审查意见（本地 Socket 无鉴权 / 端口抢占 / 导出组件保护 / 日志脱敏）。
 
 ### v2.9（2026-12-24）
 - 安全加固：本地回环通道加入 token 鉴权（AUTH 首行，未认证拒绝）、端口顺延+私有端口文件防抢占、对端回环校验。

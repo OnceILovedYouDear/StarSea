@@ -54,9 +54,8 @@ public final class KeepAlive extends Service {
         @Override public void run() {
             try {
                 RelayListener.requestSweep();
-                // 周期重申 token 到 systemui（包名限定，仅 systemui 可收），
-                // 覆盖 systemui 重启后未重新收到 token 的场景。
-                ChannelAuth.broadcastTokenToSysui(KeepAlive.this);
+                // 周期重申 token/端口到 QQ 与 systemui 私有文件，覆盖进程重启/端口顺延场景。
+                ChannelAuth.pushTokenToQq(KeepAlive.this);
             } catch (Throwable t) {
                 Log.w(TAG, "sweep tick fail", t);
             }

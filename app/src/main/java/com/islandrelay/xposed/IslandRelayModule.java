@@ -886,9 +886,42 @@ public final class IslandRelayModule extends XposedModule {
     /** 缓存 PendingIntent 里 key_peerId 的映射，用于 systemui 侧直接查会话 uid。 */
     private static final java.util.HashMap<String, String> sPeerIdCache = new java.util.HashMap<>();
 
-    /** systemui 侧持有的回环通道 token 与实际端口（由 app 经签名级权限广播下发）。 */
+    /** systemui 侧持有的回环通道 token 与实际端口（由 app 经 root 写入 systemui 私有文件）。 */
     private static volatile String sChannelToken;
     private static volatile int sChannelPort = 47721;
+    private static final String SYSUI_CHANNEL_FILE =
+            "/data/user_de/0/com.android.systemui/files/.islandrelay_channel";
+
+    /**
+     * 从 systemui 私有目录读取 app 写入的通道文件（第一行 token，第二行端口）。
+     * 文件属主为 systemui uid、权限 600，普通 App 读不到。
+     */
+    private static synchronized void loadChannelFile() {
+        try {
+            java.io.File f = new java.io.File(SYSUI_CHANNEL_FILE);
+            if (!f.exists()) return;
+            java.io.BufferedReader br = new java.io.BufferedReader(
+                    new java.io.InputStreamReader(new java.io.FileInputStream(f),
+                            java.nio.charset.StandardCharsets.UTF_8));
+            String t = br.readLine();
+            String p = br.readLine();
+            br.close();
+            if (t != null && t.trim().length() >= 32) {
+                sChannelToken = t.trim();
+            }
+            if (p != null) {
+                String ps = p.trim();
+                if (ps.matches("\\d{2,5}")) {
+                    int pv = Integer.parseInt(ps);
+                    if (pv > 1024 && pv < 65536) sChannelPort = pv;
+                }
+            }
+            Log.i(TAG, "sysui channel file loaded port=" + sChannelPort
+                    + " tokenLen=" + (sChannelToken == null ? 0 : sChannelToken.length()));
+        } catch (Throwable t) {
+            Log.w(TAG, "loadChannelFile fail: " + t);
+        }
+    }
 
     /** 缓存 token 广播 action/extra 名称（与 ChannelAuth 一致，避免 systemui 侧类加载差异）。 */
     private static final String ACTION_SYSUI_TOKEN = "com.islandrelay.SYSUI_TOKEN";
@@ -901,40 +934,9 @@ public final class IslandRelayModule extends XposedModule {
                 log(Log.WARN, TAG, "send receiver: no context yet");
                 return;
             }
-            // 接收 app 下发的通道 token（请求发送方必须持有该签名级权限）。
-            try {
-                android.content.BroadcastReceiver tokenR = new android.content.BroadcastReceiver() {
-                    @Override
-                    public void onReceive(android.content.Context c, android.content.Intent intent) {
-                        if (intent == null) return;
-                        // 校验发送方为本应用（Android 14+ getSentFromUid），防恶意应用伪造 token 覆盖。
-                        try {
-                            java.lang.reflect.Method m =
-                                    android.content.BroadcastReceiver.class.getMethod("getSentFromUid");
-                            int from = (Integer) m.invoke(this);
-                            int appUid = c.getPackageManager().getPackageUid("com.islandrelay", 0);
-                            if (from != appUid) {
-                                log(Log.WARN, TAG, "sysui token reject sender uid=" + from);
-                                return;
-                            }
-                        } catch (Throwable t) {
-                            log(Log.WARN, TAG, "sysui token sender check unavailable: " + t);
-                            return;
-                        }
-                        String t = intent.getStringExtra("token");
-                        if (t != null && t.length() >= 32) {
-                            sChannelToken = t;
-                            int p = intent.getIntExtra("port", 47721);
-                            if (p > 1024 && p < 65536) sChannelPort = p;
-                            log(Log.INFO, TAG, "sysui token received port=" + sChannelPort);
-                        }
-                    }
-                };
-                android.content.IntentFilter tf = new android.content.IntentFilter(ACTION_SYSUI_TOKEN);
-                ctx.registerReceiver(tokenR, tf, android.content.Context.RECEIVER_EXPORTED);
-            } catch (Throwable t) {
-                log(Log.WARN, TAG, "token receiver fail: " + t);
-            }
+            // 从 systemui 私有文件读取 app(root) 写入的通道 token/端口。
+            // 不再接收广播（广播可被同权限应用伪造），私有文件仅 systemui 与 root 可读。
+            loadChannelFile();
             android.content.BroadcastReceiver r = new android.content.BroadcastReceiver() {
                 @Override
                 public void onReceive(android.content.Context c, android.content.Intent intent) {
@@ -1065,6 +1067,8 @@ public final class IslandRelayModule extends XposedModule {
      */
 
     private static String sysuiKernelTalk(String request) {
+        // 每次连接前重读通道文件：端口顺延或 token 更新后可立即生效。
+        loadChannelFile();
         String token = sChannelToken;
         if (token == null) {
             Log.w(TAG, "sysuiKernelTalk: no channel token yet");
