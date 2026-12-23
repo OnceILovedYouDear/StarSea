@@ -55,7 +55,8 @@ final class SelfTestFlow {
         if (sFinished || sIngested) return;
         if (text == null || !text.contains(MARKER)) return;
         sIngested = true;
-        Log.i(TAG, "selftest stage2: fake QQ notification ingested by NLS -> " + text);
+        Log.i(TAG, "selftest stage2: fake QQ notification ingested by NLS textLen="
+                + (text == null ? 0 : text.length()));
         final Notification n = sLocalNotif;
         final String id = sCurrentId;
         main.postDelayed(() -> {
@@ -71,7 +72,7 @@ final class SelfTestFlow {
     }
 
     static synchronized void onRoundTrip(CharSequence text) {
-        Log.i(TAG, "selftest stage4: roundtrip received text=" + text);
+        Log.i(TAG, "selftest stage4: roundtrip received textLen=" + (text == null ? 0 : text.length()));
         finish(true, "伪装 QQ 请求已走通「通知 → 中继 → 回复」完整链路，自检成功。");
     }
 

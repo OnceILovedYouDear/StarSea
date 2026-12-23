@@ -121,7 +121,7 @@ final class ReplyProbe {
                     pi.send(ctx, 0, fillIn);
                     any = true;
                     Log.i(TAG, "probe   SENT action[" + i + "] semantic=" + semantic
-                            + " text=" + ReplySender.shorten(text, 40));
+                            + " textLen=" + text.length());
                 } catch (Throwable t) {
                     Log.w(TAG, "probe   send action[" + i + "] fail: " + t);
                 }
@@ -151,7 +151,7 @@ final class ReplyProbe {
             i.putExtra("pkg", pkg);
             i.putExtra("text", text);
             ctx.sendBroadcast(i);
-            Log.i(TAG, "asked systemui to send pkg=" + pkg + " text=" + text);
+            Log.i(TAG, "asked systemui to send pkg=" + pkg + " textLen=" + text.length());
             return true;
         } catch (Throwable t) {
             Log.w(TAG, "sendViaSystemUi fail: " + t);
@@ -206,7 +206,7 @@ final class ReplyProbe {
 
         try {
             best.actionIntent.send(ctx, 0, fillIn);
-            Log.i(TAG, "reply via app RemoteInput ok text=" + ReplySender.shorten(text, 40));
+            Log.i(TAG, "reply via app RemoteInput ok textLen=" + text.length());
             return true;
         } catch (Throwable t) {
             Log.w(TAG, "reply via app RemoteInput fail: " + t);

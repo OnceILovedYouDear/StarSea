@@ -145,7 +145,7 @@ public final class RelayListener extends NotificationListenerService {
         }
 
         Log.d(TAG, "post(" + via + ") " + pkg + "/" + sbn.getId()
-                + " text=" + ReplySender.shorten(text.toString(), 40)
+                + " textLen=" + text.length()
                 + " actions=" + actionCount(n) + " ri=" + remoteInputCount(n));
 
         // 去重交给 IslandContent.ingest（按 activityId 判断同文本）；这里不再用独立签名环，

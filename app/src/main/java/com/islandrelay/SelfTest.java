@@ -170,7 +170,7 @@ final class SelfTest {
         Log.i(TAG, "selftest: found own notif actions="
                 + (mine.actions == null ? 0 : mine.actions.length));
         boolean ok = ReplyProbe.sendToNotification(ctx, mine, text);
-        Log.i(TAG, "selftest: sendToNotification=" + ok + " text=" + text);
+        Log.i(TAG, "selftest: sendToNotification=" + ok + " textLen=" + (text == null ? 0 : text.length()));
         return ok;
     }
 

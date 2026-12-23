@@ -639,12 +639,29 @@ public final class SetupActivity extends Activity {
         return "未检测";
     }
 
+    /** 检测 QQ 进程内 CommandServer 是否在线（优先读 .islandrelay_port，否则检查候选端口）。 */
+    private String detectQqPort() {
+        String pf = execRoot("cat /data/user/0/com.tencent.mobileqq/files/.islandrelay_port 2>/dev/null");
+        if (pf != null) {
+            String p = pf.trim();
+            if (p.matches("\\d{2,5}")) {
+                int port = Integer.parseInt(p);
+                String hex = String.format("%04X", port);
+                String hit = execRoot("grep -i :" + hex + " /proc/net/tcp /proc/net/tcp6 2>/dev/null | head -1");
+                if (hit != null && !hit.trim().isEmpty()) return hit.trim();
+            }
+        }
+        // 兜底：扫候选端口（47721~47724）
+        String all = execRoot("grep -i -E ':BA69|:BA6A|:BA6B|:BA6C' /proc/net/tcp /proc/net/tcp6 2>/dev/null | head -1");
+        return all == null ? null : all.trim();
+    }
+
     /** 返回 {短文本, 级别(1=成功 2=待定 0=失败)} */
     private String[] detectHookQq() {
         String logHit = execRoot("grep -a 'com.tencent.mobileqq' /data/adb/lspd/log/modules_*.log 2>/dev/null | "
                 + "grep -a 'com.islandrelay' | tail -1");
         boolean inLog = logHit != null && !logHit.trim().isEmpty();
-        String port = execRoot("grep -i BA69 /proc/net/tcp /proc/net/tcp6 2>/dev/null | head -1");
+        String port = detectQqPort();
         boolean qqUp = port != null && !port.trim().isEmpty();
         String maps = execRoot("P=$(pidof com.tencent.mobileqq | awk '{print $1}'); "
                 + "[ -n \"$P\" ] && grep -a -c islandrelay /proc/$P/maps 2>/dev/null");
@@ -666,7 +683,7 @@ public final class SetupActivity extends Activity {
                 + "grep -a 'com.islandrelay' \"$L\" 2>/dev/null | grep -a -E "
                 + "'module loaded|hook installed|hookPendingIntent installed|installing notify hook|package loaded' | tail -1");
         boolean loaded = logHit != null && !logHit.trim().isEmpty();
-        String port = execRoot("grep -i BA69 /proc/net/tcp /proc/net/tcp6 2>/dev/null | head -1");
+        String port = detectQqPort();
         boolean qqSideUp = port != null && !port.trim().isEmpty();
 
         Log.i(TAG, "detectModuleState inConfig=" + inConfig + " loaded=" + loaded + " qqSideUp=" + qqSideUp);
@@ -793,17 +810,17 @@ public final class SetupActivity extends Activity {
             // 重启 QQ：force-stop 后必须重新拉起，否则 QQ 进入 stopped 状态收不到推送、CommandServer 也不会监听
             execRoot("am force-stop com.tencent.mobileqq; sleep 1; "
                     + "monkey -p com.tencent.mobileqq -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1");
-            // 等待 QQ 进程与 47721 端口恢复（最多 15 秒）
+            // 等待 QQ 进程与本地回环端口恢复（最多 15 秒）
             boolean up = false;
             for (int i = 0; i < 15; i++) {
                 sleep(1000);
-                String port = execRoot("grep -i BA69 /proc/net/tcp /proc/net/tcp6 2>/dev/null | head -1");
+                String port = detectQqPort();
                 if (port != null && !port.trim().isEmpty()) {
                     up = true;
                     break;
                 }
             }
-            Log.i(TAG, "restartScope: QQ restarted, port47721=" + up);
+            Log.i(TAG, "restartScope: QQ restarted, portUp=" + up);
             // SystemUI 重启会断开星流的 PushSessionProvider 连接；重新拉起星流，
             // 避免岛内回复会话失效（回复无法返回 QQ）。
             execRoot("monkey -p com.astraflow.tool -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1");

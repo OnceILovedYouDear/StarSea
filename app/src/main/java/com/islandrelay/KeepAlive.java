@@ -54,6 +54,9 @@ public final class KeepAlive extends Service {
         @Override public void run() {
             try {
                 RelayListener.requestSweep();
+                // 周期重申 token 到 systemui（包名限定，仅 systemui 可收），
+                // 覆盖 systemui 重启后未重新收到 token 的场景。
+                ChannelAuth.broadcastTokenToSysui(KeepAlive.this);
             } catch (Throwable t) {
                 Log.w(TAG, "sweep tick fail", t);
             }
@@ -93,6 +96,13 @@ public final class KeepAlive extends Service {
         // 预热桥，避免第一条消息时才连星河岛
         IslandBridge.get(this);
 
+        // 初始化回环通道鉴权：生成/缓存 token、写入 QQ 私有目录、以签名权限下发 systemui
+        try {
+            QqSocketSender.init(getApplicationContext());
+        } catch (Throwable t) {
+            Log.w(TAG, "channel auth init fail: " + t);
+        }
+
         ui = new Handler(Looper.getMainLooper());
         ui.postDelayed(sweepTask, SWEEP_MS);
     }
@@ -131,9 +141,9 @@ public final class KeepAlive extends Service {
                 if (cached != null) n = cached.notification;
                 if (n == null) n = findLatestFor(target);
                 boolean ok = ReplySender.sendReply(this, n, target, s, conv);
-                Log.i(TAG, "send chain target=" + target + " conv=" + conv
+                Log.i(TAG, "send chain target=" + target + " convLen=" + (conv == null ? 0 : conv.length())
                         + " src=" + (cached != null ? "island-cache" : (n != null ? "active" : "none"))
-                        + " ok=" + ok + " text=" + s);
+                        + " ok=" + ok + " textLen=" + (s == null ? 0 : s.length()));
             }, "island-send").start();
         }
         return START_STICKY;

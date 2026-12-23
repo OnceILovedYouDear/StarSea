@@ -52,6 +52,13 @@ public final class XposedProvider extends ContentProvider {
 
     @Override
     public Bundle call(String method, String arg, Bundle extras) {
+        // 调用方校验：只接受 root / system_server / LSPosed 进程（uid 0 或 1000）,
+        // 普通 App 无法向此 provider 注入伪造的 IXposedService binder。
+        int callingUid = android.os.Binder.getCallingUid();
+        if (callingUid != 0 && callingUid != 1000 && callingUid != android.os.Process.myUid()) {
+            Log.w(TAG, "XposedProvider reject caller uid=" + callingUid);
+            return null;
+        }
         if (IXposedService.SEND_BINDER.equals(method) && extras != null) {
             IBinder binder = extras.getBinder("binder");
             if (binder != null) {

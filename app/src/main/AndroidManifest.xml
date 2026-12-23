@@ -60,8 +60,9 @@
         </activity>
 
         <!--
-            必须 exported=true：广播由 systemui 进程（uid 10158）发出，
-            exported=false 时 AMS 直接丢弃，ReplyResultReceiver 永远收不到。
+            回复结果广播：exported=true（由 systemui 进程发出，systemui 不持有本应用签名，
+            无法用 signature 权限拦截）。改为运行时鉴权：onReceive 校验 auth_token
+            （仅本应用与补丁持有）或发送方 uid==systemui/本应用，普通 App 无法注入伪造回复。
         -->
         <receiver
             android:name=".ReplyResultReceiver"
@@ -71,7 +72,8 @@
             </intent-filter>
         </receiver>
 
-        <!-- libxposed 服务发现：LSPosed 通过 call("SendBinder") 推送 IXposedService binder -->
+        <!-- libxposed 服务发现：LSPosed 通过 call("SendBinder") 推送 IXposedService binder；
+             XposedProvider.call 内校验调用方 uid 仅限 root/system_server/本应用 -->
         <provider
             android:name=".XposedProvider"
             android:authorities="com.islandrelay.XposedService"

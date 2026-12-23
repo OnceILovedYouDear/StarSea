@@ -75,6 +75,7 @@ public final class IslandBridge {
 
     private IslandBridge(Context c) {
         this.ctx = c.getApplicationContext();
+        QqSocketSender.init(this.ctx);
         HandlerThread t = new HandlerThread("IslandRelay-bridge");
         t.start();
         this.bg = new Handler(t.getLooper());
@@ -121,7 +122,7 @@ public final class IslandBridge {
 
                 @Override public void onReply(String id, String text) {
                     // 当前协议宿主不触发；星流后续若补上协议，这里直接可用
-                    Log.i(TAG, "island native reply " + id + " -> " + text);
+                    Log.i(TAG, "island native reply " + id + " textLen=" + (text == null ? 0 : text.length()));
                     content().onSubmit(id, text);
                 }
 

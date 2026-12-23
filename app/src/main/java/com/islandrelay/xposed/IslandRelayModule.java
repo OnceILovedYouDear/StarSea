@@ -886,12 +886,54 @@ public final class IslandRelayModule extends XposedModule {
     /** 缓存 PendingIntent 里 key_peerId 的映射，用于 systemui 侧直接查会话 uid。 */
     private static final java.util.HashMap<String, String> sPeerIdCache = new java.util.HashMap<>();
 
+    /** systemui 侧持有的回环通道 token 与实际端口（由 app 经签名级权限广播下发）。 */
+    private static volatile String sChannelToken;
+    private static volatile int sChannelPort = 47721;
+
+    /** 缓存 token 广播 action/extra 名称（与 ChannelAuth 一致，避免 systemui 侧类加载差异）。 */
+    private static final String ACTION_SYSUI_TOKEN = "com.islandrelay.SYSUI_TOKEN";
+    private static final String PERMISSION_SYSUI_TOKEN = "com.islandrelay.permission.SYSUI_TOKEN";
+
     private void hookSendReceiver() {
         try {
             final Context ctx = sCtx;
             if (ctx == null) {
                 log(Log.WARN, TAG, "send receiver: no context yet");
                 return;
+            }
+            // 接收 app 下发的通道 token（请求发送方必须持有该签名级权限）。
+            try {
+                android.content.BroadcastReceiver tokenR = new android.content.BroadcastReceiver() {
+                    @Override
+                    public void onReceive(android.content.Context c, android.content.Intent intent) {
+                        if (intent == null) return;
+                        // 校验发送方为本应用（Android 14+ getSentFromUid），防恶意应用伪造 token 覆盖。
+                        try {
+                            java.lang.reflect.Method m =
+                                    android.content.BroadcastReceiver.class.getMethod("getSentFromUid");
+                            int from = (Integer) m.invoke(this);
+                            int appUid = c.getPackageManager().getPackageUid("com.islandrelay", 0);
+                            if (from != appUid) {
+                                log(Log.WARN, TAG, "sysui token reject sender uid=" + from);
+                                return;
+                            }
+                        } catch (Throwable t) {
+                            log(Log.WARN, TAG, "sysui token sender check unavailable: " + t);
+                            return;
+                        }
+                        String t = intent.getStringExtra("token");
+                        if (t != null && t.length() >= 32) {
+                            sChannelToken = t;
+                            int p = intent.getIntExtra("port", 47721);
+                            if (p > 1024 && p < 65536) sChannelPort = p;
+                            log(Log.INFO, TAG, "sysui token received port=" + sChannelPort);
+                        }
+                    }
+                };
+                android.content.IntentFilter tf = new android.content.IntentFilter(ACTION_SYSUI_TOKEN);
+                ctx.registerReceiver(tokenR, tf, android.content.Context.RECEIVER_EXPORTED);
+            } catch (Throwable t) {
+                log(Log.WARN, TAG, "token receiver fail: " + t);
             }
             android.content.BroadcastReceiver r = new android.content.BroadcastReceiver() {
                 @Override
@@ -910,6 +952,9 @@ public final class IslandRelayModule extends XposedModule {
                                 try {
                                     android.content.Intent fwd = new android.content.Intent(it);
                                     fwd.setPackage("com.islandrelay");
+                                    if (sChannelToken != null) {
+                                        fwd.putExtra("auth_token", sChannelToken);
+                                    }
                                     cx.sendBroadcast(fwd);
                                     log(Log.INFO, TAG, "sysui direct fallback forwarded to app");
                                 } catch (Throwable ignored) {}
@@ -921,7 +966,7 @@ public final class IslandRelayModule extends XposedModule {
                     }
                     String pkg = intent.getStringExtra("pkg");
                     String text = intent.getStringExtra("text");
-                    log(Log.INFO, TAG, "send req pkg=" + pkg + " text=" + text);
+                    log(Log.INFO, TAG, "send req pkg=" + pkg + " textLen=" + (text == null ? 0 : text.length()));
                     boolean ok = sendFromNmsCache(ctx, pkg, text);
                     if (!ok) {
                         log(Log.INFO, TAG, "nms cache miss, fallback to systemui path");
@@ -969,7 +1014,8 @@ public final class IslandRelayModule extends XposedModule {
                 }
                 String raw = intent.getStringExtra("text");
                 if (raw != null && !raw.trim().isEmpty()) {
-                    Log.i(TAG, "sysui direct: reply payload text=pkg=" + pkg + " id=" + id + " text=" + ReplySenderShorten(raw, 32));
+                    Log.i(TAG, "sysui direct: reply payload id=" + id
+                            + " textLen=" + ReplySenderShorten(raw, 10000).length());
                     return sysuiKernelSend(ctx, conv, raw.trim(), hint, id);
                 }
                 return false;
@@ -977,8 +1023,8 @@ public final class IslandRelayModule extends XposedModule {
             CharSequence text = results.getCharSequence(ReplyKeys.RESULT_KEY);
             if (text == null || text.toString().trim().isEmpty()) return false;
             String t = text.toString().trim();
-            Log.i(TAG, "sysui direct: reply payload text=conv=" + conv + " id=" + id
-                    + " text=" + ReplySenderShorten(t, 32));
+            Log.i(TAG, "sysui direct: reply payload id=" + id
+                    + " textLen=" + t.length());
             return sysuiKernelSend(ctx, conv, t, hint, id);
         } catch (Throwable t) {
             Log.w(TAG, "sysui direct reply fail: " + t);
@@ -1006,28 +1052,44 @@ public final class IslandRelayModule extends XposedModule {
                 text.getBytes(java.nio.charset.StandardCharsets.UTF_8),
                 android.util.Base64.NO_WRAP);
 
-        // 调用方（broadcast 接收器）已把本方法丢到后台线程，可直接同步走 Socket。
-        // 跳过 TOP（无 postedAt 时 TOP 会轮询等满 3s），直接走标准 REQ + 空 uid：
-        // CommandServer 会走 Sender.send → RecentProbe.find（单次查表不轮询）按标题+hint 解析并发送。
+        // 查最近会话 / 发送：命令通道要求首行 AUTH，未带 token 会被 CommandServer 拒绝。
         final String h = hint == null ? "" : hint.replace("\t", "").replace("\n", "");
         String resp = sysuiKernelTalk("REQ\t1\t" + clean + "\t" + b64 + "\t" + h + "\t\t\n");
         Log.i(TAG, "sysui direct: REQ resp=" + resp);
         return resp != null && resp.startsWith("OK");
     }
 
+    /**
+     * systemui 进程内经 Java Socket 直连 QQ 内核 127.0.0.1:<port>：
+     * 连接后先发 AUTH\t<token>\n 再发请求；端口从 app 下发的 sChannelPort 读取。
+     */
+
     private static String sysuiKernelTalk(String request) {
+        String token = sChannelToken;
+        if (token == null) {
+            Log.w(TAG, "sysuiKernelTalk: no channel token yet");
+            return "ERR\tno-token";
+        }
         java.net.Socket sock = null;
         try {
+            int port = sChannelPort > 0 ? sChannelPort : 47721;
             sock = new java.net.Socket();
-            sock.connect(new java.net.InetSocketAddress("127.0.0.1", 47721), 3000);
+            sock.connect(new java.net.InetSocketAddress("127.0.0.1", port), 3000);
             sock.setSoTimeout(8000);
             java.io.OutputStream os = sock.getOutputStream();
-            os.write(request.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            os.write(("AUTH\t" + token + "\n" + request)
+                    .getBytes(java.nio.charset.StandardCharsets.UTF_8));
             os.flush();
             java.io.BufferedReader br = new java.io.BufferedReader(
                     new java.io.InputStreamReader(sock.getInputStream(), java.nio.charset.StandardCharsets.UTF_8));
-            String line = br.readLine();
-            return line == null ? null : line.trim();
+            String first = br.readLine();
+            if (first == null) return null;
+            first = first.trim();
+            if (first.startsWith("OK\tauthed")) {
+                String second = br.readLine();
+                return second == null ? null : second.trim();
+            }
+            return first;
         } catch (Throwable e) {
             Log.w(TAG, "sysuiKernelTalk fail: " + e);
             return null;
@@ -1070,7 +1132,7 @@ public final class IslandRelayModule extends XposedModule {
                 }
                 addResultsToIntent(ris, fillIn, results);
                 sendPendingIntent(intent, ctx, fillIn);
-                log(Log.WARN, TAG, "NMS-SENT pkg=" + pkg + " text=" + text);
+                log(Log.WARN, TAG, "NMS-SENT pkg=" + pkg + " textLen=" + (text == null ? 0 : text.length()));
                 return true;
             } catch (Throwable t) {
                 log(Log.WARN, TAG, "NMS-SENT fail: " + t);
@@ -1141,7 +1203,7 @@ public final class IslandRelayModule extends XposedModule {
                 }
                 RemoteInput.addResultsToIntent(ris, fillIn, results);
                 a.actionIntent.send(ctx, 0, fillIn);
-                log(Log.INFO, TAG, "sysui SENT key=" + ris[0].getResultKey() + " text=" + text);
+                log(Log.INFO, TAG, "sysui SENT key=" + ris[0].getResultKey() + " textLen=" + text.length());
                 return true;
             } catch (Throwable t) {
                 log(Log.WARN, TAG, "sysui send fail: " + t);
@@ -1341,6 +1403,8 @@ public final class IslandRelayModule extends XposedModule {
         // 这样绕开被 ColorOS Hans 冻结的 app 进程（AMS DEFER_BY_OPLUS 会无限期挂起
         // 发给 com.islandrelay 的广播）。失败时 systemui 侧会转发回 app 的 manifest receiver。
         target.setPackage("com.android.systemui");
+        // 带上本地通道 token：fallback 转发回 app 时由其校验，防外部伪造回复注入。
+        target.putExtra("auth_token", sChannelToken);
         target.putExtra(ReplyKeys.EXTRA_PKG, pkg);
         target.putExtra(ReplyKeys.EXTRA_ID, id);
         target.putExtra(ReplyKeys.EXTRA_TAG, tag);

@@ -139,7 +139,7 @@ public final class IslandContent {
         it.chatTypeHint = p.chatTypeHint;
 
         items.put(activityId, it);
-        Log.i(TAG, "ingest new " + activityId + " body=" + shorten(it.body, 32));
+        Log.i(TAG, "ingest new " + activityId + " bodyLen=" + (it.body == null ? 0 : it.body.length()));
 
         enforceCap(activityId);
         push(it);
@@ -181,7 +181,7 @@ public final class IslandContent {
                     if (!confident) {
                         // 低置信（时间窗内无匹配、仅按历史差值兜底）：不写入锁定，
                         // 等用户提交时缓存已刷新再同步补查，避免锁到错误的人。
-                        Log.i(TAG, "resolvedTop " + titleSnap + " postedAt=" + postedAtSnap
+                        Log.i(TAG, "resolvedTop postedAt=" + postedAtSnap
                                 + " low-confidence uid=" + r[1] + ", defer to submit");
                         return;
                     }
@@ -195,8 +195,9 @@ public final class IslandContent {
                         try { cur.resolvedType = Integer.parseInt(r[0]); } catch (Throwable ignored) {}
                         cur.resolvedTitle = titleSnap;
                     }
-                    Log.i(TAG, "resolvedTop " + titleSnap + " postedAt=" + postedAtSnap
-                            + " text=" + shorten(bodySnap, 24) + " -> chatType=" + r[0] + " uid=" + r[1]);
+                    Log.i(TAG, "resolvedTop postedAt=" + postedAtSnap
+                            + " bodyLen=" + (bodySnap == null ? 0 : bodySnap.length())
+                            + " -> chatType=" + r[0] + " uid=" + r[1]);
                 }
             } catch (Throwable ignored) {}
         });
@@ -303,8 +304,9 @@ public final class IslandContent {
         final String useHint = (hint != null && !hint.trim().isEmpty()) ? hint.trim()
                 : (it.peerHint == null ? "" : it.peerHint);
         final int useChatType = chatTypeHint != 0 ? chatTypeHint : it.chatTypeHint;
-        Log.i(TAG, "submit target=" + activityId + " conv=" + useConv + " hint=" + useHint
-                + " chatType=" + useChatType + " text=" + t);
+        Log.i(TAG, "submit target=" + activityId + " convLen=" + (useConv == null ? 0 : useConv.length())
+                + " hintLen=" + (useHint == null ? 0 : useHint.length())
+                + " chatType=" + useChatType + " textLen=" + t.length());
         // 投递可能要走 root shell（多条命令，累计几秒），不能在主线程跑
         bridge.bg().post(() -> {
             boolean ok = false;
@@ -334,18 +336,18 @@ public final class IslandContent {
                             it.resolvedType = resolvedType;
                             it.resolvedTitle = useConv;
                         }
-                        Log.i(TAG, "submit resolveTop fresh " + useConv + " -> chatType="
+                        Log.i(TAG, "submit resolveTop fresh chatType="
                                 + resolvedType + " uid=" + resolvedUid);
                     } else if (resolvedUid == null && r != null && r.length >= 2) {
                         resolvedUid = r[1];
                         try { resolvedType = Integer.parseInt(r[0]); } catch (Throwable ignored) {}
-                        Log.i(TAG, "submit resolveTop low-conf " + useConv + " -> chatType="
+                        Log.i(TAG, "submit resolveTop low-conf chatType="
                                 + resolvedType + " uid=" + resolvedUid);
                     }
                 }
                 Log.i(TAG, "submit resolvedUid=" + resolvedUid + " resolvedType=" + resolvedType
-                        + " resolvedTitle=" + (resolvedUid == null ? null : it.resolvedTitle)
-                        + " useConv=" + useConv);
+                        + " resolvedTitleLen=" + (resolvedUid == null || it.resolvedTitle == null
+                                ? 0 : it.resolvedTitle.length()));
                 ok = ReplySender.sendReply(
                         bridge.context(), it.notification, it.pkg, t, useConv, useHint, useChatType,
                         resolvedUid, resolvedType);

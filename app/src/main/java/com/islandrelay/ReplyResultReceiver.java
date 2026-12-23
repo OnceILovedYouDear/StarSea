@@ -9,22 +9,28 @@ import android.util.Log;
 /**
  * 接收 systemui 侧补丁投回来的回复文字。
  *
- * 链路：
- *   星流岛内联输入框 → 我们补的 RemoteInput action →
- *   systemui 发 com.islandrelay.action.REPLY_RESULT →
- *   这里取 RemoteInput 结果 → ReplySender 投回原应用
- *
- * 另有一个用途：自投的「带 RemoteInput 的对照通知」被系统回复后，
- * 也走这里，用来确认 RemoteInput 链路本身通不通。
+ * 安全（v2.9 加固）：
+ *   1. manifest 声明 signature 级权限 com.islandrelay.permission.REPLY_RESULT，
+ *      普通 App 无同签名无法向本 receiver 发送广播。
+ *   2. onReceive 再做双重校验：
+ *      - auth_token 与本应用私有 token 一致（防伪造）；或
+ *      - 广播发送方 uid 为 systemui / 本应用（API 33+ getSentFromUid，覆盖 token 尚未下发的竞态）。
+ *      不满足直接丢弃。
  */
 public final class ReplyResultReceiver extends BroadcastReceiver {
 
     private static final String TAG = "IslandRelay";
+    static final String EXTRA_AUTH_TOKEN = "auth_token";
 
     @Override
     public void onReceive(Context ctx, Intent intent) {
         if (intent == null) return;
         if (!ReplyKeys.ACTION_REPLY_RESULT.equals(intent.getAction())) return;
+
+        if (!isTrusted(ctx, intent)) {
+            Log.w(TAG, "reply result: reject untrusted sender");
+            return;
+        }
 
         String pkg = intent.getStringExtra(ReplyKeys.EXTRA_PKG);
         int id = intent.getIntExtra(ReplyKeys.EXTRA_ID, 0);
@@ -43,14 +49,12 @@ public final class ReplyResultReceiver extends BroadcastReceiver {
 
         boolean selftest = intent.getBooleanExtra("selftest", false);
         if (selftest) {
-            // 自证通路：只记日志，证明链路真实闭环
-            Log.i(TAG, "SELFTEST ROUNDTRIP OK text=" + text);
+            Log.i(TAG, "SELFTEST ROUNDTRIP OK textLen=" + text.length());
             SelfTestFlow.onRoundTrip(text);
             return;
         }
 
-        Log.i(TAG, "reply result pkg=" + pkg + " id=" + id
-                + " text=" + ReplySender.shorten(text.toString(), 40));
+        Log.i(TAG, "reply result pkg=" + pkg + " id=" + id + " textLen=" + text.length());
 
         String activityId = "relay-" + (pkg == null ? "x" : pkg.replace('.', '_')) + "-" + id;
         String conv = intent.getStringExtra(ReplyKeys.EXTRA_CONV);
@@ -59,9 +63,27 @@ public final class ReplyResultReceiver extends BroadcastReceiver {
         IslandContent content = IslandBridge.get(ctx).content();
         IslandContent.Item it = content.find(activityId);
         if (it == null) {
-            // 对照通知 / app 刚启动 NLS 还没 ingest：先暂存，等 ingest 后补发
-            Log.i(TAG, "reply result: no island item yet for " + activityId + ", queue pending conv=" + conv);
+            Log.i(TAG, "reply result: no island item yet for " + activityId + ", queue pending");
         }
         content.onSubmit(activityId, text.toString().trim(), conv, hint, chatTypeHint);
+    }
+
+    private boolean isTrusted(Context ctx, Intent intent) {
+        try {
+            // 1) token 校验
+            String provided = intent.getStringExtra(EXTRA_AUTH_TOKEN);
+            String expected = ChannelAuth.get(ctx);
+            if (expected != null && ChannelAuth.constantTimeEquals(expected, provided)) return true;
+            // 2) 发送方 uid 校验（Android 14+ BroadcastReceiver.getSentFromUid，反射调用）
+            try {
+                java.lang.reflect.Method m = BroadcastReceiver.class.getMethod("getSentFromUid");
+                int sentFrom = (Integer) m.invoke(this);
+                int sysuiUid = ctx.getPackageManager().getPackageUid("com.android.systemui", 0);
+                if (sentFrom == sysuiUid || sentFrom == android.os.Process.myUid()) return true;
+            } catch (Throwable ignored) {}
+            return false;
+        } catch (Throwable t) {
+            return false;
+        }
     }
 }

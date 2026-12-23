@@ -3,7 +3,7 @@
 把微信 / QQ 通知接管到星河岛（AstraFlow / `com.astraflow.tool`）上，在岛上内联回复；通过 LSPosed 模块把 SystemUI 侧的通知回复通道直接接回 QQ 内核，绕开 ColorOS 后台冻结。
 
 - 包名：`com.islandrelay`
-- 当前版本：**v2.8**（versionCode 11）
+- 当前版本：**v2.9**（versionCode 12）
 - 依赖环境：Android 15+ / ColorOS（ColorOS 专有优化）/ KernelSU + LSPosed 2.2.2
 - 不申请 `INTERNET` 权限（应用进程不联网）
 
@@ -130,6 +130,12 @@ adb shell "logcat -d | grep -a 'sysui direct'"
 
 ## 版本历史
 
+### v2.9（2026-12-24）
+- 安全加固：本地回环通道加入 token 鉴权（AUTH 首行，未认证拒绝）、端口顺延+私有端口文件防抢占、对端回环校验。
+- 导出组件保护：`ReplyResultReceiver` 校验 auth_token / 发送方 uid；`XposedProvider` 限定调用方 uid。
+- 日志脱敏：正文/回复文本/会话名只记长度与 ID；token 下发 systemui 校验发送方，看门狗周期重申。
+- 修复：`SetupActivity` 端口探测兼容顺延端口；token 属主取 QQ 实际 UID。
+
 ### v2.8（2026-12-23）
 - SystemUI 直连 QQ 内核回复通道：广播目标改为 `com.systemui` 动态接收器，使用 Java Socket 连接 `127.0.0.1:47721`，后台线程执行，无 postedAt 时跳过 TOP 轮询直接走 `REQ`（107ms 返回 `OK`）。非 QQ 包或失败时转发回 app 原链路。
 - 星流保活改为无界面拉起（provider + HOME 压回 + 清最近任务），解决后台清理后弹前台问题。
@@ -140,12 +146,22 @@ adb shell "logcat -d | grep -a 'sysui direct'"
 - v2.3：看门狗动态读取 UID 并重启，修复重装后解冻失效；新增 `cmd activity unfreeze --sticky`；新增星流进程保活与 `restartScope` 补拉星流。
 - v2.4–v2.7：UI 改版（白色主题 / 果冻玻璃卡片 / 全屏沉浸 / 图标）、`EnvSpoof` 初版移植、回复解析与 SystemUI 通道迭代。
 
-## 已知限制
+## 安全模型与已知限制
 
-- 部分非 QQ 通知（如微信、短信）仍依赖原应用链路，SystemUI 直连仅覆盖 QQ（`com.tencent.mobileqq`）。
+本项目需要 root + LSPosed 并 hook SystemUI/QQ，**实际权限远高于普通联网应用**。请仅在极客副机自用，不要装在主力机或登录主号。v2.9 起做了如下加固：
+
+- **本地回环通道鉴权（127.0.0.1:47721）**：每条连接第一行必须 `AUTH\t<token>`，token 为 32 字节随机数，由 app 私有存储生成、经 root 写入 QQ 私有目录（仅 QQ uid 可读，其他普通 App 读不到）。未认证连接直接拒绝，普通 App 无法读最近会话、拉好友列表或代发消息。
+- **端口抢占防护**：QQ 侧把实际监听端口写入私有文件 `.islandrelay_port`（47721 被占用时自动顺延 47722~47724），客户端优先读该文件；同时校验对端为本机回环。
+- **导出组件保护**：`ReplyResultReceiver` 校验 `auth_token` 或发送方 uid==systemui/本应用；`XposedProvider.call` 仅接受 uid 0 / 1000 / 本应用。token 下发到 systemui 的广播也校验发送方为本应用。
+- **日志脱敏**：消息正文、回复文本、会话名只记长度/ID，不再落明文到 logcat。
+
+仍需注意的风险与限制：
+
+- 非 QQ 通知（微信、短信等）仍依赖原应用链路，SystemUI 直连仅覆盖 QQ。
 - 依赖 ColorOS 的 `cmd activity unfreeze` 与 Hans 行为特征，其他 ROM 可能表现不同。
 - 重装 APK 后必须更新 LSPosed `modules_config.db` 的 `apk_path`。
 - 模块需要 root（KernelSU / Magisk）以维护本地回环通道、看门狗与解冻。
+- 通知内容会交给星河岛（AstraFlow）渲染，且第三方 SDK 为二进制 AAR；请自行评估隐私边界。
 
 ## 免责声明
 
