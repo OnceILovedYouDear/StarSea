@@ -250,6 +250,8 @@ patched com.islandrelay/32343 actions 0 -> 1
   实测 107ms 返回 `REQ resp=OK <msgId>`、`sysui direct reply handled ok=true`；失败时转发回 app 原链路
   （兼容微信/短信等非 QQ 包）。v2.8（versionCode 11，606,222 B，已装 41589 端口设备）。
 
+- **2026-12-24 · 运维-代码托管 / 私有仓库**：项目初始化 git（`main` 分支，提交 `4eb604b`），新建 `.gitignore`（排除 `out/`、`build/`、`.gradle/`、`*.apk` 等本地构建产物），推送到 GitHub 私有仓库 https://github.com/OnceILovedYouDear/StarSea （`--private`，已验证 `isPrivate=true`）。回滚：本地 `git reset --hard HEAD` 或删除远端仓库即可。
+
 ## 已知限制
 
 - `ReplySender` 对真实 QQ / 微信通知仍落在第二级（剪贴板 + 拉起会话页），
