@@ -409,7 +409,7 @@ final class RecentProbe {
         return s.length() <= n ? s : s.substring(0, n) + "…";
     }
 
-    /** 从 key=value; 串里取指定前缀后的数字值（如 key_peerUin=3894374741;）。 */
+    /** 从 key=value; 串里取指定前缀后的数字值（如 key_peerUin=1234567890;）。 */
     static long parseLongKey(String dump, String prefix) {
         if (dump == null || prefix == null) return 0;
         int i = dump.indexOf(prefix);
