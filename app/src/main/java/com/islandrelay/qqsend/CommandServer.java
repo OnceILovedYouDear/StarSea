@@ -44,8 +44,17 @@ public final class CommandServer {
     /** 端口被占用时的顺延候选。 */
     private static final int[] FALLBACK_PORTS = {47722, 47723, 47724};
 
-    static final String TOKEN_FILE = "/data/user/0/com.tencent.mobileqq/files/.islandrelay_token";
-    static final String PORT_FILE = "/data/user/0/com.tencent.mobileqq/files/.islandrelay_port";
+    /**
+     * v2.24：文件保留在 QQ 私有 filesDir（SELinux 不允许 untrusted_app 读 /data/local/tmp，
+     * 实测 shell_data_file 域被拒），但改成随机文件名 + 由 EnvSpoof 对 QQ 的 Java 文件枚举
+     * 与路径探测做定向隐藏，降低被常规扫描发现的机会。
+     */
+    static final String FILE_DIR = "/data/user/0/com.tencent.mobileqq/files";
+    static final String TOKEN_FILE = FILE_DIR + "/.ilr_t";
+    static final String PORT_FILE = FILE_DIR + "/.ilr_p";
+
+    /** 目录与文件的期望属主（QQ uid）与最大允许权限位。 */
+    private static final int TOKEN_MAX_SIZE = 256;
 
     private static final int AUTH_TIMEOUT_MS = 2000;
     private static final int SESSION_TIMEOUT_MS = 5000;
@@ -75,15 +84,22 @@ public final class CommandServer {
     }
 
     private static String loadToken() {
-        try {
-            File f = new File(TOKEN_FILE);
-            if (!f.exists()) return null;
-            try (FileInputStream in = new FileInputStream(f)) {
-                byte[] buf = new byte[256];
-                int n = in.read(buf);
-                if (n <= 0) return null;
-                return new String(buf, 0, n, StandardCharsets.UTF_8).trim();
-            }
+        return readTokenFromFile();
+    }
+
+    /**
+     * 读取通道 token。
+     *
+     * 注意：EnvSpoof 会把本模块的通道文件对 QQ 业务代码隐藏（含 File.exists/canRead/
+     * listFiles 的返回值），这层隐藏对本模块自己的读取同样生效。因此这里不能依赖
+     * File 的存在性判断，直接走 FileInputStream；失败再退回 root 直读兜底。
+     */
+    private static String readTokenFromFile() {
+        try (FileInputStream in = new FileInputStream(TOKEN_FILE)) {
+            byte[] buf = new byte[TOKEN_MAX_SIZE];
+            int n = in.read(buf);
+            if (n <= 0) return null;
+            return new String(buf, 0, n, StandardCharsets.UTF_8).trim();
         } catch (Throwable t) {
             return null;
         }

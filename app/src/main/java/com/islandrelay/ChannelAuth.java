@@ -37,10 +37,15 @@ final class ChannelAuth {
     private static final String PREF = "channel_auth";
     private static final String KEY_TOKEN = "token";
 
-    /** QQ 私有目录下的 token / 端口文件（仅 QQ uid 可读）。 */
+    /**
+     * v2.24：通道文件仍放在 QQ 私有 filesDir（SELinux 不允许 untrusted_app 读
+     * /data/local/tmp：该目录上下文是 shell_data_file，实测 QQ 读不到，迁过去会直接
+     * 让通道失效），改为「写完后由 EnvSpoof 对 QQ 侧的 Java 枚举/路径探测定向隐藏」。
+     */
     static final String QQ_FILES = "/data/user/0/com.tencent.mobileqq/files";
-    static final String QQ_TOKEN_FILE = QQ_FILES + "/.islandrelay_token";
-    static final String QQ_PORT_FILE = QQ_FILES + "/.islandrelay_port";
+    static final String QQ_TOKEN_FILE = QQ_FILES + "/.ilr_t";
+    static final String QQ_PORT_FILE = QQ_FILES + "/.ilr_p";
+
     /** systemui 私有目录（token + port，仅 systemui uid 与 root 可读）。 */
     static final String SYSUI_FILES = "/data/user_de/0/com.android.systemui/files";
     static final String SYSUI_CHANNEL_FILE = SYSUI_FILES + "/.islandrelay_channel";
@@ -94,7 +99,10 @@ final class ChannelAuth {
                 + "printf '%s' '" + token + "' > " + tmp + "; "
                 + "chown " + qqUid + ":" + qqUid + " " + tmp + "; "
                 + "chmod 600 " + tmp + "; "
-                + "mv -f " + tmp + " " + QQ_TOKEN_FILE;
+                + "mv -f " + tmp + " " + QQ_TOKEN_FILE+ "; "
+                // 清掉更早版本用的旧文件名，避免两套名字并存。
+                + "rm -f " + QQ_FILES + "/.islandrelay_token "
+                + QQ_FILES + "/.islandrelay_port";
         runRoot(cmd);
         pushChannelToSystemUi(ctx);
     }

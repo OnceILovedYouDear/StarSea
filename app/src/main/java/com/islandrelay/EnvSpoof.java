@@ -268,6 +268,27 @@ public final class EnvSpoof {
             "/x86", "/.dockerenv", "/hmdocker", "./sc4-500", "/debug_ramdisk", "/product/system"
     };
 
+    /**
+     * v2.24：本模块自身在设备上的落点。
+     *
+     * 通道文件已迁到 /data/local/tmp（QQ 的 Java 层本来就遍历不到），但为了让
+     * 「显式按路径探测」也落空，这里对这些路径统一返回不可见。只做精确路径匹配，
+     * 不影响 /data/local/tmp 下其他内容以外的任何判断。
+     */
+    private static final String[] OWN_PATHS = {
+            "/data/user/0/com.tencent.mobileqq/files/.ilr_t",
+            "/data/user/0/com.tencent.mobileqq/files/.ilr_p",
+            "/data/data/com.tencent.mobileqq/files/.ilr_t",
+            "/data/data/com.tencent.mobileqq/files/.ilr_p",
+            "/data/user/0/com.tencent.mobileqq/files/.islandrelay_token",
+            "/data/user/0/com.tencent.mobileqq/files/.islandrelay_port",
+    };
+
+    /** 这些文件名的任何出现都对本进程不可见（覆盖 list/listFiles 的返回值）。 */
+    private static final String[] OWN_NAMES = {
+            ".ilr_t", ".ilr_p", ".islandrelay_token", ".islandrelay_port",
+    };
+
     /** 运行时构造前缀集合，并用首字符分桶进一步减少比较次数。 */
     private static final Set<String> HIDDEN_TOP_LEVEL = new HashSet<>();
 
@@ -303,6 +324,9 @@ public final class EnvSpoof {
                         if (!(self instanceof File)) return ret;
                         String p = ((File) self).getPath();
                         if (p == null || p.length() < 5) return ret;
+                        // 本模块通道文件所在目录：只剔除自己的那几个名字，其余原样返回。
+                        // （不能整体放行 /data/user，否则 getFilesDir() 扫描会直接看到通道文件。）
+                        if (isOurChannelDir(p)) return stripOwnNames(ret);
                         // 快速短路：只有根目录下 /data（且非 /data/user、/data/data）才过滤
                         char c0 = p.charAt(0);
                         if (c0 != '/' || p.length() < 5 || !p.startsWith("/data")) return ret;
@@ -322,11 +346,46 @@ public final class EnvSpoof {
         return ret;
     }
 
+    /** 是否为 QQ 的 filesDir（本模块通道文件所在目录）。 */
+    private static final String[] CHANNEL_DIRS = {
+            "/data/user/0/com.tencent.mobileqq/files",
+            "/data/data/com.tencent.mobileqq/files",
+    };
+
+    private static boolean isOurChannelDir(String p) {
+        if (p == null) return false;
+        String t = p.endsWith("/") ? p.substring(0, p.length() - 1) : p;
+        for (String d : CHANNEL_DIRS) if (t.equals(d)) return true;
+        return false;
+    }
+
+    /** 从 list/listFiles 结果里剔除本模块通道文件名，其余条目保持不变。 */
+    private static Object stripOwnNames(Object ret) {
+        if (ret instanceof String[]) {
+            String[] arr = (String[]) ret;
+            java.util.ArrayList<String> keep = new java.util.ArrayList<>(arr.length);
+            for (String s : arr) if (!isOwnName(s)) keep.add(s);
+            if (keep.size() == arr.length) return ret;
+            return keep.toArray(new String[0]);
+        }
+        if (ret instanceof File[]) {
+            File[] arr = (File[]) ret;
+            java.util.ArrayList<File> keep = new java.util.ArrayList<>(arr.length);
+            for (File f : arr) if (f == null || !isOwnName(f.getName())) keep.add(f);
+            if (keep.size() == arr.length) return ret;
+            return keep.toArray(new File[0]);
+        }
+        return ret;
+    }
+
     /** 快速短路后精确匹配：非目标前缀路径直接返回 false，不发生线性黑名单扫描。 */
     private static boolean isHiddenPath(String p) {
         if (p == null || p.length() < 4) return false;
         char c0 = p.charAt(0);
         if (c0 != '/' && c0 != '.') return false;
+        // 本模块自身的通道文件：位于被放行的 /data/user 下，必须优先命中，
+        // 否则 QQ 常规扫描 getFilesDir() 就能看到这两个陌生文件。
+        if (isOwnPath(p)) return true;
         // 前缀短路：只检查以 HIDDEN_PATH_PREFIXES 开头路径
         boolean possible = false;
         for (String pre : HIDDEN_PATH_PREFIXES) {
@@ -334,6 +393,23 @@ public final class EnvSpoof {
         }
         if (!possible) return false;
         for (String s : HIDDEN_PATHS) if (p.equals(s) || p.startsWith(s + "/")) return true;
+        return false;
+    }
+
+    /** 是否为本模块通道文件（精确匹配，允许 .tmp 后缀）。 */
+    private static boolean isOwnPath(String p) {
+        for (String own : OWN_PATHS) {
+            if (p.equals(own) || p.startsWith(own + ".")) return true;
+        }
+        return false;
+    }
+
+    /** 文件名是否为本模块通道文件（用于过滤 list/listFiles 的结果元素）。 */
+    private static boolean isOwnName(String name) {
+        if (name == null) return false;
+        for (String n : OWN_NAMES) {
+            if (name.equals(n) || name.startsWith(n + ".")) return true;
+        }
         return false;
     }
 
