@@ -3,7 +3,7 @@
 把微信 / QQ 通知接管到星河岛（AstraFlow / `com.astraflow.tool`）上，在岛上内联回复；通过 LSPosed 模块把 SystemUI 侧的通知回复通道直接接回 QQ 内核，绕开 ColorOS 后台冻结。
 
 - 包名：`com.islandrelay`
-- 当前版本：**v2.17**（versionCode 20）
+- 当前版本：**v2.18**（versionCode 21）
 - 依赖环境：Android 15+ / ColorOS（ColorOS 专有优化）/ KernelSU + LSPosed 2.2.2
 - 不申请 `INTERNET` 权限（应用进程不联网）
 
@@ -78,7 +78,7 @@ export JAVA_HOME=<JDK 17+>
 | `libxposed-api-102.jar` | libxposed API（compileOnly） |
 | `libxposed-interface-102.jar` | libxposed service 接口 |
 
-Release 包开启 R8 混淆与资源压缩，v2.17 产物 612,402 B（约 598 KiB，SHA-256 `71dadce0016bda92f254a16e1ea1e6343f61eb9e1145964cd22b4bf16a2bea03`）；默认使用 debug 签名便于覆盖安装。
+Release 包开启 R8 混淆与资源压缩，v2.18 产物 612,550 B（约 598 KiB，SHA-256 `6b98c8b5490cde136608a403db22c2cd11dbfc8d084789b85e27bdbeeae9cc8d`）；默认使用 debug 签名便于覆盖安装。
 
 ## 安装与启用
 
@@ -124,16 +124,23 @@ adb shell "logcat -d | grep -a 'sysui direct'"
 
 常见问题：
 
-- **回复不到 QQ**：确认 SystemUI 的 `sysui send receiver registered` 日志存在；QQ 内核 47721 端口在线；若此前被 ColorOS Hans 冻结，确认看门狗在运行且脚本内 `QQ_UID` / `ASTRA_UID` 是真实 app UID（v2.17 起 `SetupActivity` 用 PackageManager 解析并重写脚本，旧脚本的 0/999 会让解冻失效）。QQ 后台时 AppRuntime 可能尚未就绪，app 侧 `QqSocketSender.send` 会写 `wake_qq` 让看门狗解冻 cgroup 并重试；仍失败时把 QQ 切到前台重试。
+- **回复不到 QQ**：确认 SystemUI 的 `sysui send receiver registered` 日志存在；QQ 内核 47721 端口在线；若此前被 ColorOS Hans 冻结，确认看门狗在运行且脚本内 `QQ_UID` / `ASTRA_UID` 是真实 app UID（v2.17 起 `SetupActivity` 用 PackageManager 解析并重写脚本，旧脚本的 0/999 会让解冻失效）。ColorOS Hans 会在 QQ 切后台约 25–42s 后冻结 uid 10375（约 18s 窗口）：窗口内原始 PING/REQ 可能超时，SystemUI 直连最长等 8s，若在 8s 内解冻仍会成功（v2.18 实测 5.7s 返回 OK）；超过 8s 则由 app 侧 `QqSocketSender.send` 写 `wake_qq` 让看门狗解冻 cgroup 并重试；仍失败时把 QQ 切到前台重试。
 - **星流被清理后无法拉起**：确认 `/data/adb/service.d/01-islandrelay-watchdog.sh` 存在且有执行权限。
 - **通知无内联输入行**：确认 LSPosed 作用域包含 `com.android.systemui` 且模块已加载。
 
 ## 版本历史
 
+### v2.18（2026-12-24 · 隐藏包直查异常模式修复 + 单模块 7 分钟/6 分钟对比）
+- **关键修复（v2.17 隐藏包直查实际未生效）**：`hookPackageLookups` 在 hook 回调里抛 `NameNotFoundException`，但 libxposed 默认 `ExceptionMode.DEFAULT` 落到 `PROTECTIVE`——框架捕获并向 LSPosed 日志打印 `Exception in hooker`，然后**继续执行原方法**，调用方拿到的仍是"包已安装"。v2.17 单独运行 7 分钟实测 126 次 `Exception in hooker`（全是 QQ `Dtc.checkAppInstalled` 在查 kernelsu/magisk/shizuku 等隐藏包）。v2.18 对这批 hook 显式设置 `.setExceptionMode(ExceptionMode.PASSTHROUGH)`，标准异常原样传给调用方；单独运行 6 分钟实测 `Exception in hooker=0`、`EnvSpoof installed hooks=69`、Turing Map `changed=10`，PING/REQ 正常。
+- **单模块启用对比（设备 192.168.1.70）**：**仅 QTool 启用 7 分钟**（StarSea 禁用）→ modules log 中 StarSea 0 行，QTool 36 组 hook 安装在 main/MSF/ilink/video，Turing Map 仅 1 次清洗（3 项），`[ActionPerf]` 23 行，`CustomDevice` 0 次；**仅 StarSea 启用 6 分钟**（QTool 禁用）→ QTool 0 行，StarSea 69 组 hook 安装在 main/MSF/video，Turing Map 1 次清洗（changed=10），`Exception in hooker=0`，全时段 PING/REQ 正常（除 ColorOS Hans 冻结窗口内原始短超时探针，见下）。两轮均无强制下线/封号/风控日志，仅正常 `WtloginInitTask` 启动日志。
+- **不复制 QTool 假机型指纹**：QTool 配置里 `custom_device` 原始值为 2（同为开关的 `env_spoof` 为 1=开启），7 分钟仅 QTool 运行期间 `CustomDevice` 日志/ActionPerf 均为 0，说明该功能当前未启用也不参与其防检测；其保存值 `manufacturer=realme / device=RE5C4FL1 / model=iPhone 19 Pro Max` 与真实设备 `realme / RMX3800 / RE5C4FL1 / qcom SM8650 / fingerprint=realme/RMX3800/RE5C4FL1:17/...` 矛盾，且不存在 "iPhone 19 Pro Max"；复制半套假机型反而制造可检测不一致与陌生设备登录风险。StarSea 保持真实 Build，不修改设备指纹。
+- **后台冻结实测补充**：ColorOS Hans 在 QQ 切后台约 25–42s 后冻结 uid 10375（`freeze uid: 10375`），冻结窗口约 18s；期间原始 5s PING / 7s REQ 超时，但 SystemUI 直连 REQ 等待到 5.7s 时 QQ 解冻并返回 `OK`，`sysui direct reply handled ok=true`。说明 8s socket 超时在本次窗口内可兜住；若冻结超过 8s 会走 app fallback + `wake_qq` 解冻重试。
+- **工程验证**：7 项单测全过、`lintDebug` 0 errors / 50 warnings；APK 612,550 B。
+
 ### v2.17（2026-12-24 · 端口同步根因修复 + 防检测补强 + 工程化收尾）
 - **端口同步失效真正根因（mount namespace）**：app 运行在 zygote 分配的私有 mount namespace；普通 `su -c` 仍留在 app 挂载视图，对 QQ/systemui 私有目录写入只落在副本（KernelSU sulog 显示 `mv` retval=0，但全局 inode/mtime 不变）。`ChannelAuth` / `QqSocketSender` / `SetupActivity` 改为 `su -M -c`（KernelSU/Magisk `--mount-master`）进入全局 mount namespace；`KeepAlive` 通道同步移到单线程后台，`QqSocketSender.init` 异步 push，主线程不再卡在 `Process.waitFor`。
 - **看门狗 UID 修复**：`SetupActivity.detectUid` 改用 `PackageManager.getPackageUid`，修复脚本写成 `QQ_UID=0` / `ASTRA_UID=999` 导致 cgroup 解冻对 QQ/星流无效；删除硬编码 10375 兜底；`execRoot` 加 `-M` 与 8s 超时。
-- **EnvSpoof 防检测补强（对照 QTool 0.5.2 字节码）**：修正 Turing Map 覆盖表 `251 → "0"`（旧版误写 1；250/257/269/293 为 1，其余为 0）；maps 清洗标记新增 qtool / libxposed / EdXposed / DexKit 等；新增按包名直查隐藏（`getPackageInfo/getApplicationInfo/getPackageUid/getPackageGids` 对隐藏包抛 `NameNotFoundException`）；EnvSpoof 提前到 QQ 包加载第一步安装。
+- **EnvSpoof 防检测补强（对照 QTool 0.5.2 字节码）**：修正 Turing Map 覆盖表 `251 → "0"`（旧版误写 1；250/257/269/293 为 1，其余为 0）；maps 清洗标记新增 qtool / libxposed / EdXposed / DexKit 等；新增按包名直查隐藏（`getPackageInfo/getApplicationInfo/getPackageUid/getPackageGids` 对隐藏包抛 `NameNotFoundException`；该功能在 v2.17 因默认 PROTECTIVE 异常模式被框架吞掉未生效，v2.18 改为 PASSTHROUGH 修复）；EnvSpoof 提前到 QQ 包加载第一步安装。
 - **工程化**：`Dumper` / `ContactProbe` / `SendProbe` 与新增 `DebugOps` 移入 `src/debug`，release 包不再包含探针类（`CommandServer` 通过反射仅在 `BuildConfig.DEBUG` 调用）；`lint { abortOnError = true }`（0 errors / 50 warnings）；单测 7 项全过（`ReplyKeysTest` 4 + `IslandContentPureTest` 3）；README 安全模型措辞与 v2.13 实现对齐。
 - **设备实测（2026-12-24，192.168.1.70:41943）**：端口同步文件每 20s 刷新（mtime/inode 变化、属主/权限正确）；看门狗重写为 `QQ_UID=10375`/`ASTRA_UID=10365`；EnvSpoof `hooks=69` 在 main/MSF/ilink/video/tool 全进程安装，Turing Map hook 实测 `changed=10`（早于 QTool 的 36 hooks）；鉴权、release 调试指令剥离、SystemUI 直连回复、错端口自动回退 47721 均通过。
 

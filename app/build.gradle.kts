@@ -10,8 +10,8 @@ android {
         applicationId = "com.islandrelay"
         minSdk = 29
         targetSdk = 34
-        versionCode = 20
-        versionName = "2.17"
+        versionCode = 21
+        versionName = "2.18"
 
         // LSPosed 只从主 dex（classes.dex）加载模块入口类。
         // qqsend 的类必须在同一个 dex 里，否则 QQEntry 会 NoClassDefFoundError，

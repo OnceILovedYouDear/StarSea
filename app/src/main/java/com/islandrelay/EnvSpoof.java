@@ -418,13 +418,19 @@ public final class EnvSpoof {
                 if (pt.length < 1 || pt[0] != String.class) continue;
                 m.setAccessible(true);
                 try {
-                    sXi.hook(m).intercept(chain -> {
-                        Object a0 = chain.getArg(0);
-                        if (a0 instanceof String && isHiddenPackage((String) a0)) {
-                            throw new android.content.pm.PackageManager.NameNotFoundException((String) a0);
-                        }
-                        return chain.proceed();
-                    });
+                    // 关键（v2.18）：libxposed 默认 ExceptionMode 是 DEFAULT → PROTECTIVE，
+                    // hook 抛出的异常会被框架吞掉并继续走原方法（日志 'Exception in hooker'），
+                    // 导致 NameNotFoundException 根本传不到调用方、包直查隐藏完全失效。
+                    // 必须设为 PASSTHROUGH，让标准 NameNotFoundException 原样传给 getPackageInfo 调用方。
+                    sXi.hook(m)
+                            .setExceptionMode(io.github.libxposed.api.XposedInterface.ExceptionMode.PASSTHROUGH)
+                            .intercept(chain -> {
+                                Object a0 = chain.getArg(0);
+                                if (a0 instanceof String && isHiddenPackage((String) a0)) {
+                                    throw new android.content.pm.PackageManager.NameNotFoundException((String) a0);
+                                }
+                                return chain.proceed();
+                            });
                     n++;
                 } catch (Throwable t) {
                     Log.w(TAG, "EnvSpoof hookPackageLookup fail " + m.getName() + ": " + t);
