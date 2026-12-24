@@ -1023,7 +1023,7 @@ public final class IslandRelayModule extends XposedModule {
                             } finally {
                                 if (pending != null) pending.finish();
                             }
-                        }, "island-sysui-reply");
+                        });
                         t.setDaemon(true);
                         t.start();
                         return;
@@ -1042,7 +1042,7 @@ public final class IslandRelayModule extends XposedModule {
                         } finally {
                             if (pending != null) pending.finish();
                         }
-                    }, "island-sysui-send");
+                    });
                     t.setDaemon(true);
                     t.start();
                 }

@@ -76,7 +76,7 @@ public final class IslandBridge {
     private IslandBridge(Context c) {
         this.ctx = c.getApplicationContext();
         QqSocketSender.init(this.ctx);
-        HandlerThread t = new HandlerThread("IslandRelay-bridge");
+        HandlerThread t = new HandlerThread("bg");
         t.start();
         this.bg = new Handler(t.getLooper());
         connect();

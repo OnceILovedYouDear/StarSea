@@ -49,7 +49,7 @@ final class QqSocketSender {
         Thread t = new Thread(() -> {
             try { ChannelAuth.pushTokenToQq(app); }
             catch (Throwable e) { Log.w(TAG, "qqsend: init push fail " + e); }
-        }, "island-auth-init");
+        });
         t.setDaemon(true);
         t.start();
     }

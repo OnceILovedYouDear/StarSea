@@ -212,6 +212,11 @@ public final class Sender {
      */
     public static long sendDirect(int chatType, String peerUid, String text) {
         try {
+            if (!isValidPeerUid(chatType, peerUid)) {
+                Log.w(TAG, "sendDirect abort: invalid target chatType=" + chatType
+                        + " uidLen=" + (peerUid == null ? 0 : peerUid.length()));
+                return -1;
+            }
             Object app = peekAppRuntime();
             if (app == null) { Log.w(TAG, "no QQAppInterface"); return -1; }
             Object kernelService = getRuntimeService(app,
@@ -229,7 +234,10 @@ public final class Sender {
             ArrayList<Object> elements = new ArrayList<>();
             elements.add(element);
             long msgId = generateMsgId(msgService, chatType);
-            if (msgId <= 0) msgId = System.currentTimeMillis();
+            if (msgId <= 0) {
+                Log.w(TAG, "sendDirect abort: no valid msgId");
+                return -1;
+            }
             Object cb = makeCallback("sendMsg");
             boolean ok = callSendMsg(msgService, msgId, contact, elements, cb);
             Log.i(TAG, "sendDirect chatType=" + chatType + " uid=" + peerUid
@@ -265,7 +273,7 @@ public final class Sender {
             if (hint != null && !hint.isEmpty()) {
                 if (hint.startsWith("group_")) {
                     String groupNo = hint.substring("group_".length()).trim();
-                    if (!groupNo.isEmpty()) {
+                    if (isValidPeerUid(2, groupNo)) {
                         useChatType = 2;
                         peerUid = groupNo;
                         Log.i(TAG, "send: resolved by group hint peer=" + peer + " groupNo=" + groupNo);
@@ -274,7 +282,7 @@ public final class Sender {
                     String uin = hint.substring("private_".length()).trim();
                     if (!uin.isEmpty()) {
                         String uid = uinToUid(uin);
-                        if (uid != null && !uid.isEmpty()) {
+                        if (isValidPeerUid(1, uid)) {
                             useChatType = 1;
                             peerUid = uid;
                             Log.i(TAG, "send: resolved by private hint peer=" + peer + " uin=" + uin + " uid=" + uid);
@@ -290,12 +298,12 @@ public final class Sender {
                 if (e == null && !cleanPeer.equals(peer)) e = RecentProbe.find(peer, hint, chatTypeHint);
                 if (e != null) {
                     useChatType = e.chatType;
-                    // 好友（1）用 peerUid（u_... 真实 uid）；contactId 是数字内部 id，
-                    // 传给 Contact 内核不报错但消息落空（实测 禹的暗区号（吊毛））。
-                    // 群（2）用 peerUid（= 群号），同样可用。
-                    peerUid = (e.peerUid != null && !e.peerUid.isEmpty()) ? e.peerUid : e.contactId;
+                    // 只接受真实 peerUid；contactId 是数字内部 id，传给 Contact 内核
+                    // 不报错但消息落空（实测），无 peerUid 时按未解析 fail-closed。
+                    peerUid = e.peerUid;
                     Log.i(TAG, "send: recent hit peer=" + cleanPeer + " chatType=" + useChatType
-                            + " peerUid=" + peerUid + " contactId=" + e.contactId);
+                            + " peerUidLen=" + (peerUid == null ? 0 : peerUid.length())
+                            + " contactIdLen=" + (e.contactId == null ? 0 : e.contactId.length()));
                 } else if (chatType == 2) {
                     useChatType = 2;
                     peerUid = cleanPeer;
@@ -304,8 +312,10 @@ public final class Sender {
                     peerUid = resolvePeerUid(app, kernelService, chatType, cleanPeer);
                 }
             }
-            if (peerUid == null || peerUid.isEmpty()) {
-                Log.w(TAG, "cannot resolve peer=" + peer + " chatType=" + chatType);
+            if (!isValidPeerUid(useChatType, peerUid)) {
+                Log.w(TAG, "cannot resolve valid peerUid chatType=" + useChatType
+                        + " peerLen=" + (peer == null ? 0 : peer.length())
+                        + " uidLen=" + (peerUid == null ? 0 : peerUid.length()));
                 return -1;
             }
 
@@ -318,7 +328,10 @@ public final class Sender {
             elements.add(element);
 
             long msgId = generateMsgId(msgService, useChatType);
-            if (msgId <= 0) msgId = System.currentTimeMillis();
+            if (msgId <= 0) {
+                Log.w(TAG, "send abort: no valid msgId");
+                return -1;
+            }
 
             Object cb = makeCallback("sendMsg");
             boolean ok = callSendMsg(msgService, msgId, contact, elements, cb);
@@ -380,7 +393,8 @@ public final class Sender {
 
     private static String resolvePeerUid(Object app, Object kernelService, int chatType, String peer) {
         try {
-            if (chatType == 2) return peer;
+            if (peer == null || peer.isEmpty()) return null;
+            if (chatType == 2) return isValidPeerUid(2, peer) ? peer : null;
 
             boolean numeric = peer.matches("\\d{5,}");
             if (numeric) {
@@ -392,7 +406,7 @@ public final class Sender {
                         try {
                             Method m = rel.getClass().getMethod(mn, String.class);
                             Object r = m.invoke(rel, peer);
-                            if (r instanceof String && !((String) r).isEmpty()) {
+                            if (r instanceof String && isValidPeerUid(1, (String) r)) {
                                 Log.i(TAG, "uin->uid " + peer + " -> " + r);
                                 return (String) r;
                             }
@@ -400,12 +414,13 @@ public final class Sender {
                         }
                     }
                 }
-                return peer;
+                Log.w(TAG, "uin->uid unresolved for numeric peer, fail-closed");
+                return null;
             }
 
             // 1) 从 KernelServiceImpl.recentContactService 查（「我的电脑」在这里）
             String byRecent = resolveFromRecent(kernelService, peer);
-            if (byRecent != null) return byRecent;
+            if (isValidPeerUid(1, byRecent)) return byRecent;
 
             // 2) 好友列表（QRoute.api 拿 IMsgUtilApi/IFriendsInfoService 的方式）
             Object friends = qrouteApi("com.tencent.qqnt.ntrelation.friendsinfo.api.IFriendsInfoService");
@@ -420,7 +435,7 @@ public final class Sender {
                             String nick = str(fi, "getNick");
                             String remark = str(fi, "getRemark");
                             if (uid == null) continue;
-                            if (peer.equals(remark) || peer.equals(nick)) {
+                            if ((peer.equals(remark) || peer.equals(nick)) && isValidPeerUid(1, uid)) {
                                 Log.i(TAG, "friend match " + peer + " -> " + uid);
                                 return uid;
                             }
@@ -431,11 +446,11 @@ public final class Sender {
                 }
             }
 
-            Log.w(TAG, "not resolved, fallback raw: " + peer);
-            return peer;
+            Log.w(TAG, "not resolved, fail-closed (no raw peer fallback) peerLen=" + peer.length());
+            return null;
         } catch (Throwable t) {
-            Log.w(TAG, "resolvePeerUid fail: " + t);
-            return peer;
+            Log.w(TAG, "resolvePeerUid fail, fail-closed: " + t);
+            return null;
         }
     }
 
@@ -446,18 +461,34 @@ public final class Sender {
             if (rel == null) return null;
             for (String mn : new String[]{"getUidFromUin", "getUidByUin"}) {
                 try {
-                    Method m = rel.getClass().getMethod(mn, String.class);
-                    Object r = m.invoke(rel, uin);
-                    if (r instanceof String && !((String) r).isEmpty()) {
-                        Log.i(TAG, "uin->uid " + uin + " -> " + r);
-                        return (String) r;
-                    }
+                            Method m = rel.getClass().getMethod(mn, String.class);
+                            Object r = m.invoke(rel, uin);
+                            if (r instanceof String && isValidPeerUid(1, (String) r)) {
+                                Log.i(TAG, "uin->uid " + uin + " -> " + r);
+                                return (String) r;
+                            }
                 } catch (Throwable ignored) {}
             }
         } catch (Throwable t) {
             Log.w(TAG, "uinToUid fail: " + t);
         }
         return null;
+    }
+
+    /**
+     * 目标 peerUid 合法性校验（fail-closed）。
+     *
+     * 实测约定：
+     *   - 好友 / 私聊 (chatType=1)：QQ NT 内核 uid，形如 u_xxx；中文标题、裸数字 uin、
+     *     contactId 内部 id 都不是合法 peerUid（传给 Contact 可能不报错但消息落空）。
+     *   - 群聊 (chatType=2)：群号，5~15 位数字。
+     * 空值、控制字符、非 ASCII、空白一律拒绝。调用方必须在 makeContact/sendMsg 前校验。
+     */
+    static boolean isValidPeerUid(int chatType, String uid) {
+        if (uid == null || uid.isEmpty() || uid.length() > 128) return false;
+        if (chatType == 1) return uid.matches("u_[A-Za-z0-9_=+/\\-]{4,127}");
+        if (chatType == 2) return uid.matches("\\d{5,15}");
+        return false;
     }
 
     /** 去掉 QQ 通知标题里的未读计数后缀：「穆远星(2条新消息)」→「穆远星」。 */

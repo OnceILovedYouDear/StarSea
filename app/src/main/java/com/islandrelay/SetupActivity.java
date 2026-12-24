@@ -137,7 +137,7 @@ public final class SetupActivity extends Activity {
                     }
                 }
             });
-        }, "island-root-gate").start();
+        }).start();
     }
 
     private void showRootDialog(boolean granted) {
@@ -595,7 +595,7 @@ public final class SetupActivity extends Activity {
                             island ? OK : (isIslandInstalled() ? WARN : DANGER));
                     setVal(verVal, "v" + ver, ACCENT_DARK);
                 });
-            }, "island-refresh").start();
+            }).start();
         });
     }
 
@@ -782,7 +782,7 @@ public final class SetupActivity extends Activity {
                 granting = false;
                 ui.post(this::refresh);
             }
-        }, "island-autogrant").start();
+            }).start();
     }
 
     /**
@@ -813,8 +813,10 @@ public final class SetupActivity extends Activity {
             // 先重启 SystemUI（ColorOS 会自动拉起）
             execRoot("P=$(pidof com.android.systemui); [ -n \"$P\" ] && kill $P");
             // 重启 QQ：force-stop 后必须重新拉起，否则 QQ 进入 stopped 状态收不到推送、CommandServer 也不会监听
+            // ColorOS 上 am start -a MAIN -c LAUNCHER -p <pkg> 解析失败（unable to
+            // resolve Intent，实测 2026-12-24），必须用显式组件。
             execRoot("am force-stop com.tencent.mobileqq; sleep 1; "
-                    + "monkey -p com.tencent.mobileqq -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1");
+                    + "am start -n com.tencent.mobileqq/.activity.SplashActivity >/dev/null 2>&1");
             // 等待 QQ 进程与本地回环端口恢复（最多 15 秒）
             boolean up = false;
             for (int i = 0; i < 15; i++) {
@@ -828,7 +830,7 @@ public final class SetupActivity extends Activity {
             Log.i(TAG, "restartScope: QQ restarted, portUp=" + up);
             // SystemUI 重启会断开星流的 PushSessionProvider 连接；重新拉起星流，
             // 避免岛内回复会话失效（回复无法返回 QQ）。
-            execRoot("monkey -p com.astraflow.tool -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1");
+            execRoot("am start -n com.astraflow.tool/.LauncherBlueLight >/dev/null 2>&1");
             autoGrantIfRoot();
             final boolean fup = up;
             ui.postDelayed(() -> {
@@ -838,7 +840,7 @@ public final class SetupActivity extends Activity {
                         : "作用域已重启，QQ 服务加载中，请稍候或打开 QQ 后重试");
                 refresh();
             }, 1200);
-        }, "island-restart-scope").start();
+        }).start();
     }
 
     private void sleep(long ms) {
@@ -873,7 +875,7 @@ public final class SetupActivity extends Activity {
                         String line;
                         while ((line = r.readLine()) != null) sb.append(line).append('\n');
                     } catch (Throwable ignored) {}
-                }, "island-setup-root-read");
+                });
                 reader.setDaemon(true);
                 reader.start();
                 boolean done = p.waitFor(8, java.util.concurrent.TimeUnit.SECONDS);

@@ -2,28 +2,18 @@ package com.islandrelay;
 
 import android.app.Notification;
 import android.app.PendingIntent;
-import android.app.RemoteInput;
-import android.content.ClipData;
-import android.content.ClipboardManager;
 import android.content.Context;
-import android.content.Intent;
-import android.os.Bundle;
 import android.util.Log;
 
-import java.lang.reflect.Method;
-import java.util.ArrayList;
-import java.util.List;
-
 /**
- * 回复投递。不 hook 微信 / QQ，不靠无障碍。
+ * 回复投递。不靠无障碍、不自动点击 UI、不要求用户切到目标 App 手动发送。
  *
- * 缓徐层级（清楚谁负责什么）：
- *   一级  通知自带 RemoteInput → 直接 addResults + send
- *         零 UI，文字真进入目标应用。
- *   二级  root 自动回复 → 打开对应会话 + 填字 + 点发送
- *         全程无需人工。QQ 聚合通知 / 微信走这条。
- *   三级  剪贴板 + contentIntent 拉起会话页
- *         root 不可用时的降级。
+ * 投递层级：
+ *   1. QQ：岛内发送必须全自动，走 QQ 内核通道；失败返回 false，由岛内提示重试。
+ *      不保留剪贴板、拉起 QQ 会话页、无障碍点击等任何人工兜底。
+ *   2. 其他包：先交给 SystemUI 进程代发通知自带 RemoteInput；再试本进程持有的
+ *      通知 RemoteInput。全部失败返回 false，不写剪贴板/不拉起会话页。
+ *   3. openOnly() 仅用于用户主动点「打开会话」。
  */
 final class ReplySender {
 
@@ -48,17 +38,22 @@ final class ReplySender {
                              String peerHint, int chatTypeHint, String resolvedUid, int resolvedType) {
         if (text == null || text.isEmpty()) return false;
 
-        // 0) QQ 内核直发（最高优先级，零 UI，不 hook）
-        //    只在目标包是 QQ 时走这条。会话名用通知标题，内核自己解析。
-        if ("com.tencent.mobileqq".equals(pkg) && convTitle != null) {
+        // 0) QQ 内核直发（全自动，无人工中间步骤）
+        //    只在目标包是 QQ 时走这条。会话名用通知标题，内核侧做严格解析与校验。
+        if ("com.tencent.mobileqq".equals(pkg)) {
+            if (convTitle == null || convTitle.trim().isEmpty()) {
+                Log.w(TAG, "reply QQ rejected: empty conversation title");
+                return false;
+            }
             if (QqSocketSender.send(convTitle, text, peerHint, chatTypeHint, resolvedUid, resolvedType)) {
-                Log.i(TAG, "reply via QQ kernel ok conv=" + convTitle + " hint=" + peerHint
-                        + " resolvedUid=" + resolvedUid);
+                Log.i(TAG, "reply via QQ kernel ok convLen=" + convTitle.length()
+                        + " hintLen=" + (peerHint == null ? 0 : peerHint.length())
+                        + " resolvedUidLen=" + (resolvedUid == null ? 0 : resolvedUid.length()));
                 return true;
             }
-            // 不再交给 systemui：systemui 的 NMS 缓存里最前面是补丁注入的假 RemoteInput
-            // （指向我们自己 REPLY_RESULT），会把文字绕回本进程形成回环重复发送/串字。
-            Log.w(TAG, "reply via QQ kernel failed, no systemui fallback for QQ");
+            // 不回落到剪贴板/打开 QQ/无障碍输入：岛内回复必须由模块自行完成，
+            // 失败交给岛内 UI 提示用户重试。
+            Log.w(TAG, "reply via QQ kernel failed, no manual fallback");
             return false;
         }
 
@@ -74,24 +69,10 @@ final class ReplySender {
             return true;
         }
 
-        // 2) root 全自动：打开对应会话 + 填字 + 点发送
-        if (RootUi.available()) {
-            if (RootUi.send(ctx, pkg, text, convTitle)) {
-                Log.i(TAG, "reply sent via root ui pkg=" + pkg + " conv=" + convTitle);
-                return true;
-            }
-            Log.w(TAG, "root auto-send failed pkg=" + pkg);
-        }
-
-        // 3) 兜底：剪贴板 + 拉起会话页
-        putClipboard(ctx, text);
-        boolean launched = n != null && launchContent(ctx, n);
-        Log.i(TAG, "reply clipboard+launch=" + launched + " pkg=" + pkg);
-        if (!launched) {
-            launched = viaSend(ctx, pkg, text);
-            Log.i(TAG, "reply ACTION_SEND=" + launched + " pkg=" + pkg);
-        }
-        return launched;
+        // 全部自动通道失败：不回落到剪贴板/拉起目标 App 手动发送，
+        // 返回 false 让岛内卡片显示失败并由用户重试。
+        Log.w(TAG, "reply failed, no manual fallback pkg=" + pkg);
+        return false;
     }
 
     static void openOnly(Context ctx, Notification n) {
@@ -108,15 +89,6 @@ final class ReplySender {
         }
     }
 
-    private static void putClipboard(Context ctx, String text) {
-        try {
-            ClipboardManager cm = (ClipboardManager) ctx.getSystemService(Context.CLIPBOARD_SERVICE);
-            if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("island-reply", text));
-        } catch (Throwable t) {
-            Log.w(TAG, "clipboard fail", t);
-        }
-    }
-
     private static boolean launchContent(Context ctx, Notification n) {
         PendingIntent pi = n.contentIntent;
         if (pi == null) return false;
@@ -125,21 +97,6 @@ final class ReplySender {
             return true;
         } catch (Throwable t) {
             Log.w(TAG, "contentIntent fail", t);
-            return false;
-        }
-    }
-
-    private static boolean viaSend(Context ctx, String pkg, String text) {
-        try {
-            Intent i = new Intent(Intent.ACTION_SEND);
-            i.setType("text/plain");
-            i.putExtra(Intent.EXTRA_TEXT, text);
-            i.setPackage(pkg);
-            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            ctx.startActivity(i);
-            return true;
-        } catch (Throwable t) {
-            Log.w(TAG, "ACTION_SEND fail", t);
             return false;
         }
     }

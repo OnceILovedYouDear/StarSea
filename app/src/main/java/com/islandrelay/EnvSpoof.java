@@ -177,7 +177,7 @@ public final class EnvSpoof {
                     return;
                 }
             }
-        }, "island-envspoof-turing");
+        });
         t.setDaemon(true);
         t.start();
     }

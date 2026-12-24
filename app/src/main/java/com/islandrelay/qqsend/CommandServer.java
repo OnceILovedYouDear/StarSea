@@ -59,7 +59,7 @@ public final class CommandServer {
             4, 4, 0L, TimeUnit.MILLISECONDS,
             new ArrayBlockingQueue<>(8),
             r -> {
-                Thread t = new Thread(r, "island-qqsend-conn");
+                Thread t = new Thread(r);
                 t.setDaemon(true);
                 return t;
             },
@@ -69,7 +69,7 @@ public final class CommandServer {
 
     public static void start() {
         if (!sStarted.compareAndSet(false, true)) return;
-        Thread t = new Thread(CommandServer::loop, "island-qqsend-srv");
+        Thread t = new Thread(CommandServer::loop);
         t.setDaemon(true);
         t.start();
     }

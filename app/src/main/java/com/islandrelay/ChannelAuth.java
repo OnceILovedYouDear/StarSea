@@ -159,7 +159,7 @@ final class ChannelAuth {
                     String line = r.readLine();
                     if (line != null) holder.set(line);
                 } catch (Throwable ignored) {}
-            }, "island-root-read");
+            });
             reader.setDaemon(true);
             reader.start();
             if (p.waitFor(ROOT_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {

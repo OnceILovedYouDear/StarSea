@@ -118,7 +118,7 @@ public final class KeepAlive extends Service {
         }
 
         channelSync = Executors.newSingleThreadExecutor(r -> {
-            Thread t = new Thread(r, "island-channel-sync");
+            Thread t = new Thread(r);
             t.setDaemon(true);
             return t;
         });
@@ -142,7 +142,7 @@ public final class KeepAlive extends Service {
             new Thread(() -> {
                 boolean ok = SelfTest.runRoundTrip(this, s == null ? "roundtrip-1" : s);
                 Log.i(TAG, "selftest done ok=" + ok);
-            }, "island-selftest").start();
+            }).start();
         } else if (ACTION_DUMP.equals(a)) {
             String t = intent.getStringExtra("target");
             String s = intent.getStringExtra("text");
@@ -163,7 +163,7 @@ public final class KeepAlive extends Service {
                 Log.i(TAG, "send chain target=" + target + " convLen=" + (conv == null ? 0 : conv.length())
                         + " src=" + (cached != null ? "island-cache" : (n != null ? "active" : "none"))
                         + " ok=" + ok + " textLen=" + (s == null ? 0 : s.length()));
-            }, "island-send").start();
+            }).start();
         }
         return START_STICKY;
     }
