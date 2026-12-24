@@ -2,7 +2,6 @@ package com.islandrelay;
 
 import android.util.Log;
 
-import com.islandrelay.qqsend.NotifIntentStore;
 
 import java.io.File;
 import java.io.FileInputStream;
@@ -269,11 +268,11 @@ public final class EnvSpoof {
     };
 
     /**
-     * v2.24：本模块自身在设备上的落点。
+     * 本模块自身在设备上的落点（v2.26 修正注释）。
      *
-     * 通道文件已迁到 /data/local/tmp（QQ 的 Java 层本来就遍历不到），但为了让
-     * 「显式按路径探测」也落空，这里对这些路径统一返回不可见。只做精确路径匹配，
-     * 不影响 /data/local/tmp 下其他内容以外的任何判断。
+     * 实际位置是 QQ 私有 filesDir 下的 .ilr_t / .ilr_p。曾尝试迁到 /data/local/tmp，
+     * 但该目录 SELinux 上下文是 shell_data_file，QQ 的 untrusted_app_34 域读不到，
+     * 迁过去会让内核通道直接失效，因此保留在 filesDir，改为在这里对精确路径隐身。
      */
     private static final String[] OWN_PATHS = {
             "/data/user/0/com.tencent.mobileqq/files/.ilr_t",
@@ -327,10 +326,14 @@ public final class EnvSpoof {
                         // 本模块通道文件所在目录：只剔除自己的那几个名字，其余原样返回。
                         // （不能整体放行 /data/user，否则 getFilesDir() 扫描会直接看到通道文件。）
                         if (isOurChannelDir(p)) return stripOwnNames(ret);
-                        // 快速短路：只有根目录下 /data（且非 /data/user、/data/data）才过滤
+                        // v2.26：只清空真正敏感的顶层目录。
+                        // 旧实现把 /data 下除 /data/user、/data/data 外全部返回 []，
+                        // 连 QQ 自己的 /data/app/... 与 /data/media/... 都被清空，
+                        // 属于明显的异常信号，反而更容易被注意到。
                         char c0 = p.charAt(0);
                         if (c0 != '/' || p.length() < 5 || !p.startsWith("/data")) return ret;
                         if (p.contains("/data/user") || p.contains("/data/data")) return ret;
+                        if (!isSensitiveDataDir(p)) return ret;
                         return emptyListOf(ret);
                     });
                     n++;
@@ -344,6 +347,18 @@ public final class EnvSpoof {
         if (ret instanceof String[]) return new String[0];
         if (ret instanceof File[]) return new File[0];
         return ret;
+    }
+
+    /** 只对这些顶层目录做「看起来什么都没有」的处理，避免波及 /data/app 等正常目录。 */
+    private static final String[] SENSITIVE_DATA_DIRS = {
+            "/data", "/data/adb", "/data/local", "/data/local/tmp", "/data/magisk", "/data/lspd",
+    };
+
+    private static boolean isSensitiveDataDir(String p) {
+        if (p == null) return false;
+        String t = p.endsWith("/") ? p.substring(0, p.length() - 1) : p;
+        for (String d : SENSITIVE_DATA_DIRS) if (t.equals(d)) return true;
+        return false;
     }
 
     /** 是否为 QQ 的 filesDir（本模块通道文件所在目录）。 */

@@ -3,14 +3,12 @@
 -keepnames class com.islandrelay.xposed.**
 -keepclassmembers class com.islandrelay.xposed.** { *; }
 
-# QQ 进程内本地通道（QQEntry 由 IslandRelayModule 直接调用，CommandServer/Sender 全部反射调用 QQ 侧 API）。
-# v2.22：不再整包 keep。只保住「必须按真实名字被找到/被调用」的成员：
-#   - QQEntry.boot：IslandRelayModule 跨 ClassLoader 调用，必须可解析
-#   - CommandServer：QQEntry 直接调用，同包可内联，但保持对外方法名以便诊断
-#   - DebugOps：debug 源集，release 不存在，按名反射失败即返回 debug-unavailable
--keep class com.islandrelay.qqsend.QQEntry { public static void boot(java.lang.String, java.lang.ClassLoader); }
--keepclassmembers class com.islandrelay.qqsend.QQEntry { *; }
--keep class com.islandrelay.qqsend.CommandServer { public static void start(); }
+# QQ 进程内本地通道。
+# v2.26：删掉 QQEntry / CommandServer 的 keep。
+# 依据：IslandRelayModule 调 QQEntry.boot() 与 QQEntry 调 CommandServer.start() 都是
+# 同一 APK/DEX 内的直接静态调用，不是 Class.forName 反射，R8 能正确重命名并解析。
+# 保留它们只会让这两个类名明文出现在 QQ 侧 sendMsg 线程栈里。
+# DebugOps 属 debug 源集，release 不存在，按名反射失败即返回 debug-unavailable（预期）。
 
 # 星河岛 SDK（Kotlin 编写，含 Parcelable/反射调用）
 -keep class com.astraisland.sdk.** { *; }
@@ -29,3 +27,16 @@
 # QQ 侧线程栈 / StackTraceElement 里（QSec 栈回溯能直接读到未混淆的类名）。
 -allowaccessmodification
 -repackageclasses 'a'
+
+# v2.26：Release 包彻底去掉 android.util.Log 调用。
+# 仅改 TAG 不够——应用无需任何权限即可读取自己 UID 的 logcat 缓冲区，
+# QQ 在自己的进程里调 logcat -d 就能读到我们打印的会话名/正文/peerUin。
+-assumenosideeffects class android.util.Log {
+    public static int v(...);
+    public static int d(...);
+    public static int i(...);
+    public static int w(...);
+    public static int e(...);
+    public static int wtf(...);
+    public static boolean isLoggable(...);
+}

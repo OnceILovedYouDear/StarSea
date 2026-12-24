@@ -964,6 +964,15 @@ public final class IslandRelayModule extends XposedModule {
     private static volatile long sLastChannelReload;
     private static final long CHANNEL_RELOAD_MIN_MS = 1000L;
 
+    /**
+     * 需要 token 之前调用：为空就立刻读一次（不受节流限制）。
+     * 用在构建 PendingIntent 和回执广播这些「一旦缺 token 就永久失效」的位置。
+     */
+    private static void ensureChannelToken() {
+        if (sChannelToken != null && !sChannelToken.isEmpty()) return;
+        loadChannelFile();
+    }
+
     /** 带节流的 loadChannelFile：token 为空或校验失败时触发重读。 */
     private static synchronized boolean reloadChannelIfStale() {
         long now = System.currentTimeMillis();
@@ -1039,7 +1048,7 @@ public final class IslandRelayModule extends XposedModule {
                                     if (sendNativeForNotification(cx, pkg, nid, tag, body)) {
                                         status = ReplyKeys.STATUS_OK_NATIVE;
                                     } else if ("com.tencent.mobileqq".equals(pkg)
-                                            && sysuiKernelSend(cx, conv, body, hint, nid)) {
+                                            && sysuiKernelSend(cx, conv, body, hint, nid, chatType)) {
                                         status = ReplyKeys.STATUS_OK_KERNEL;
                                     } else {
                                         reason = "no-native-and-kernel";
@@ -1148,7 +1157,7 @@ public final class IslandRelayModule extends XposedModule {
                     Log.i(TAG, "sysui direct: reply payload id=" + id
                             + " textLen=" + ReplySenderShorten(raw, 10000).length());
                     return sysuiReplyNativeFirst(ctx, pkg, id, intent.getStringExtra(ReplyKeys.EXTRA_TAG),
-                            conv, hint, raw.trim());
+                            conv, hint, raw.trim(), intent.getIntExtra(ReplyKeys.EXTRA_CHAT_TYPE, 0));
                 }
                 return false;
             }
@@ -1158,7 +1167,7 @@ public final class IslandRelayModule extends XposedModule {
             Log.i(TAG, "sysui direct: reply payload id=" + id
                     + " textLen=" + t.length());
             return sysuiReplyNativeFirst(ctx, pkg, id, intent.getStringExtra(ReplyKeys.EXTRA_TAG),
-                    conv, hint, t);
+                    conv, hint, t, intent.getIntExtra(ReplyKeys.EXTRA_CHAT_TYPE, 0));
         } catch (Throwable t) {
             Log.w(TAG, "sysui direct reply fail: " + t);
             return false;
@@ -1172,14 +1181,14 @@ public final class IslandRelayModule extends XposedModule {
      * 那种与无头协议机器人重叠的行为特征。
      */
     private boolean sysuiReplyNativeFirst(Context ctx, String pkg, int notifId, String tag,
-                                          String conv, String hint, String text) {
+                                          String conv, String hint, String text, int chatType) {
         if (sendNativeForNotification(ctx, pkg, notifId, tag, text)) {
             Log.i(TAG, "sysui direct: delivered via native RemoteInput");
             return true;
         }
         if (!"com.tencent.mobileqq".equals(pkg)) return false;
         Log.i(TAG, "sysui direct: native miss, falling back to QQ kernel");
-        return sysuiKernelSend(ctx, conv, text, hint, notifId);
+        return sysuiKernelSend(ctx, conv, text, hint, notifId, chatType);
     }
 
     private static String ReplySenderShorten(String s, int n) {
@@ -1196,12 +1205,21 @@ public final class IslandRelayModule extends XposedModule {
      */
     private boolean sendNativeForNotification(Context ctx, String pkg, int notifId, String tag, String text) {
         if (pkg == null || text == null || text.isEmpty()) return false;
+        // 精确 key 优先。IM 包（QQ/微信）严禁回退 pkg + "/latest"：
+        // 那份缓存是「最近一条带 RemoteInput 的通知」，多会话并发时会直接把给 A 的
+        // 回复发到 B 的会话（v2.26 修复）。取不到精确 key 就返回 false，交给内核兜底。
         Notification.Action[] cached = recallActions(pkg + "/" + notifId + "/" + tag);
-        if (cached == null || cached.length == 0) cached = recallActions(pkg + "/latest");
         if (cached == null || cached.length == 0) {
-            refreshFromActive(pkg);
+            refreshFromActive(pkg, notifId, tag);
             cached = recallActions(pkg + "/" + notifId + "/" + tag);
-            if (cached == null || cached.length == 0) cached = recallActions(pkg + "/latest");
+        }
+        if (cached == null || cached.length == 0) {
+            if (isImPackage(pkg)) {
+                log(Log.WARN, TAG, "native reply: no exact-key action for " + pkg + "/" + notifId
+                        + ", refusing latest fallback (IM)");
+                return false;
+            }
+            cached = recallActions(pkg + "/latest");
         }
         if (cached == null || cached.length == 0) {
             log(Log.WARN, TAG, "native reply: no actions pkg=" + pkg);
@@ -1237,6 +1255,9 @@ public final class IslandRelayModule extends XposedModule {
     /** 回执给 app（ReplyResultReceiver 之外的独立结果通道，避免与入站回复混淆）。 */
     private static void replyDone(Context ctx, String requestId, String status, String reason) {
         try {
+            // v2.26：SystemUI 刚启动时可能还没读到通道文件。不回执就会被 ReplyResultReceiver
+            // 以「缺 token」丢弃，App 侧白等 12s 超时后又重复发一次内核请求。
+            ensureChannelToken();
             android.content.Intent i = new android.content.Intent(ReplyKeys.ACTION_REPLY_DONE);
             i.setPackage("com.islandrelay");
             i.putExtra(ReplyKeys.EXTRA_REQUEST_ID, requestId);
@@ -1257,10 +1278,22 @@ public final class IslandRelayModule extends XposedModule {
      * 1) 先 TOP 按 conv/notifId 查 peerUid；2) 再 REQ 发送。
      */
     private boolean sysuiKernelSend(Context ctx, String conv, String text, String hint, int notifId) {
+        return sysuiKernelSend(ctx, conv, text, hint, notifId, 0);
+    }
+
+    /**
+     * 经内核 socket 发送。
+     *
+     * v2.26：chatType 不再写死为 1（私聊）。群聊通知如果不带出去，内核会拿私聊
+     * Contact 去发，落空或发错目标；由调用方从通知的 EXTRA_CHAT_TYPE 取。
+     */
+    private boolean sysuiKernelSend(Context ctx, String conv, String text, String hint,
+                                    int notifId, int chatType) {
         if (conv == null || conv.trim().isEmpty()) {
             Log.w(TAG, "sysui direct: empty conv, skip");
             return false;
         }
+        int ct = (chatType == 1 || chatType == 2) ? chatType : 1;
         String clean = conv.trim().replace("\t", "").replace("\n", "");
         String b64 = android.util.Base64.encodeToString(
                 text.getBytes(java.nio.charset.StandardCharsets.UTF_8),
@@ -1268,7 +1301,8 @@ public final class IslandRelayModule extends XposedModule {
 
         // 查最近会话 / 发送：命令通道要求首行 AUTH，未带 token 会被 CommandServer 拒绝。
         final String h = hint == null ? "" : hint.replace("\t", "").replace("\n", "");
-        String resp = sysuiKernelTalk("REQ\t1\t" + clean + "\t" + b64 + "\t" + h + "\t\t\n");
+        String resp = sysuiKernelTalk("REQ\t" + ct + "\t" + clean + "\t" + b64
+                + "\t" + h + "\t\t" + ct + "\n");
         Log.i(TAG, "sysui direct: REQ resp=" + resp);
         return resp != null && resp.startsWith("OK");
     }
@@ -1415,6 +1449,10 @@ public final class IslandRelayModule extends XposedModule {
             cached = recallActions(pkg + "/latest");
         }
         if (cached == null || cached.length == 0) {
+            log(Log.WARN, TAG, "sysui send: still no actions for " + pkg);
+            return false;
+        }
+        if (cached == null || cached.length == 0) {
             log(Log.WARN, TAG, "sysui send: no actions for " + pkg + " even after refresh");
             return false;
         }
@@ -1463,6 +1501,20 @@ public final class IslandRelayModule extends XposedModule {
      * 缓存会是空的。这时直接从 NLS 宿主取一份——那份对象带真 PendingIntent。
      */
     private void refreshFromActive(String pkg) {
+        refreshFromActive(pkg, 0, null);
+    }
+
+    /**
+     * 从 NLS 宿主枚举活动通知补缓存。
+     *
+     * v2.26：按「每条通知各自的 pkg/id/tag」建索引，而不是抓到第一条就写 pkg + "/latest"。
+     * 旧实现多会话并发时会把别的会话的 PendingIntent 覆盖进 latest，
+     * 再被回退路径取走，导致回复发错人。
+     *
+     * @param wantId  非 0 时表示只需要这一条（精确补缓存）；0 表示全部索引
+     * @param wantTag 配合 wantId 使用，可为 null
+     */
+    private void refreshFromActive(String pkg, int wantId, String wantTag) {
         Object inst = sListenerRef;
         if (inst == null) {
             log(Log.WARN, TAG, "refreshFromActive: no listener ref");
@@ -1479,26 +1531,36 @@ public final class IslandRelayModule extends XposedModule {
             }
             Object[] arr = (Object[]) r;
             log(Log.INFO, TAG, "refreshFromActive: " + arr.length + " active");
+            int indexed = 0;
             for (Object sbn : arr) {
                 if (sbn == null) continue;
                 Class<?> c = sbn.getClass();
                 String p = (String) c.getMethod("getPackageName").invoke(sbn);
+                if (!pkg.equals(p)) continue;
                 Notification n = (Notification) c.getMethod("getNotification").invoke(sbn);
+                int id = (Integer) c.getMethod("getId").invoke(sbn);
+                String tag = (String) c.getMethod("getTag").invoke(sbn);
                 int act = (n == null || n.actions == null) ? 0 : n.actions.length;
                 boolean ri = n != null && hasRemoteInput(n);
-                log(Log.INFO, TAG, "refreshFromActive: item " + p + " actions=" + act + " ri=" + ri);
-                if (!pkg.equals(p)) continue;
-                if (n == null || n.actions == null) continue;
-                if (!ri) continue;
-                rememberActions(pkg + "/latest", n.actions);
-                log(Log.INFO, TAG, "refreshFromActive: cached " + pkg
-                        + " actions=" + n.actions.length);
-                return;
+                log(Log.INFO, TAG, "refreshFromActive: item " + p + "/" + id
+                        + " actions=" + act + " ri=" + ri);
+                if (n == null || n.actions == null || !ri) continue;
+                rememberActions(pkg + "/" + id + "/" + tag, n.actions);
+                indexed++;
+                if (wantId != 0 && id == wantId && (wantTag == null || wantTag.equals(tag))) {
+                    log(Log.INFO, TAG, "refreshFromActive: hit exact " + pkg + "/" + id);
+                    return;
+                }
             }
-            log(Log.WARN, TAG, "refreshFromActive: no ri-notification for " + pkg);
+            log(Log.INFO, TAG, "refreshFromActive: indexed " + indexed + " for " + pkg);
         } catch (Throwable t) {
             log(Log.WARN, TAG, "refreshFromActive fail: " + t);
         }
+    }
+
+    /** IM 包：原生通道必须精确匹配，不能用 pkg + "/latest" 兜底。 */
+    private static boolean isImPackage(String pkg) {
+        return "com.tencent.mobileqq".equals(pkg) || "com.tencent.mm".equals(pkg);
     }
 
     // ───────────────────── action 缓存 ─────────────────────
@@ -1662,6 +1724,9 @@ public final class IslandRelayModule extends XposedModule {
         // 这样绕开被 ColorOS Hans 冻结的 app 进程（AMS DEFER_BY_OPLUS 会无限期挂起
         // 发给 com.islandrelay 的广播）。失败时 systemui 侧会转发回 app 的 manifest receiver。
         target.setPackage("com.android.systemui");
+        // v2.26：首波通知可能在通道文件读到之前就打补丁，空 token 会被固化进
+        // PendingIntent（FLAG_UPDATE_CURRENT 之后才刷新），导致回复一律被拒。
+        ensureChannelToken();
         // 带上本地通道 token：fallback 转发回 app 时由其校验，防外部伪造回复注入。
         target.putExtra("auth_token", sChannelToken);
         target.putExtra(ReplyKeys.EXTRA_PKG, pkg);

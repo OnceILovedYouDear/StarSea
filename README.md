@@ -5,7 +5,7 @@
 把微信 / QQ 通知接管到星河岛（AstraFlow / `com.astraflow.tool`）上，在岛上内联回复；通过 LSPosed 模块把 SystemUI 侧的通知回复通道直接接回 QQ 内核，绕开 ColorOS 后台冻结。
 
 - 包名：`com.islandrelay`
-- 当前版本：**v2.18**（versionCode 21）
+- 当前版本：**v2.26**（versionCode 29）
 - 依赖环境：Android 15+ / ColorOS（ColorOS 专有优化）/ KernelSU + LSPosed 2.2.2
 - 不申请 `INTERNET` 权限（应用进程不联网）
 

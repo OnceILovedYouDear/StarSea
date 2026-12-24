@@ -68,6 +68,11 @@ final class QqSocketSender {
 
     static boolean send(String conv, String text, String hint, int chatTypeHint,
                         String resolvedUid, int resolvedType) {
+        return send(conv, text, hint, chatTypeHint, resolvedUid, resolvedType, 0);
+    }
+
+    static boolean send(String conv, String text, String hint, int chatTypeHint,
+                        String resolvedUid, int resolvedType, int notifId) {
         if (conv == null || conv.trim().isEmpty()) {
             Log.w(TAG, "qqsend: empty conv");
             return false;
@@ -84,7 +89,13 @@ final class QqSocketSender {
         String h = (hint == null ? "" : hint.replace("\t", "").replace("\n", ""));
         String ru = (resolvedUid == null ? "" : resolvedUid.replace("\t", "").replace("\n", ""));
         String rt = (resolvedType > 0 ? String.valueOf(resolvedType) : "");
-        String req = "REQ\t1\t" + c + "\t" + b64 + "\t" + h + "\t" + ru + "\t" + rt + "\n";
+        // v2.26：chatType 与 notifId 都要带出去。
+        // chatType 写死 1 会让群聊通知被当作私聊发；notifId 用于查 NotifIntentStore
+        // 里的 key_peerId，是备注名/重名/新会话场景下最可靠的标识。
+        int ctOut = (resolvedType == 1 || resolvedType == 2) ? resolvedType
+                : ((chatTypeHint == 1 || chatTypeHint == 2) ? chatTypeHint : 1);
+        String req = "REQ\t" + ctOut + "\t" + c + "\t" + b64 + "\t" + h + "\t"
+                + ru + "\t" + rt + "\t" + notifId + "\n";
 
         if (!alive()) {
             Log.i(TAG, "qqsend: QQ kernel not alive, requesting unfreeze");

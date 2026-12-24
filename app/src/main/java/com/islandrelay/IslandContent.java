@@ -288,7 +288,7 @@ public final class IslandContent {
                         + " hintLen=" + (useHint == null ? 0 : useHint.length()));
                 ok = ReplySender.sendReply(
                         bridge.context(), it.notification, it.pkg, t, useConv, useHint, useChatType,
-                        resolvedUid, resolvedType);
+                        resolvedUid, resolvedType, it.notifId, it.notifTag);
             } finally {
                 Log.i(TAG, "submit " + activityId + " ok=" + ok);
                 bridge.showResult(it, ok, t);

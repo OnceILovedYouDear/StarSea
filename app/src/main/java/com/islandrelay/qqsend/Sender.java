@@ -253,6 +253,18 @@ public final class Sender {
      * 发送消息，支持通知自带的 peer hint（shortcutId：group_<群号> / private_<uin>）区分重名会话。
      */
     public static long send(int chatType, String peer, String text, String hint, int chatTypeHint) {
+        return send(chatType, peer, text, hint, chatTypeHint, 0);
+    }
+
+    /**
+     * 带通知 id 的发送：先用 NotifIntentStore 里该通知的 key_peerId / key_peerUin 直锁目标。
+     *
+     * v2.26：v2.21 删掉 TOP 预取后，NotifIntentStore 变成只写不读的死代码。
+     * 通知 PendingIntent extras 里有 QQ 自己写的 key_peerId（u_xxx）与 key_peerUin，
+     * 这是比「按标题猜最近会话」更可靠的标识——备注名、重名、刚来的新会话都靠它。
+     */
+    public static long send(int chatType, String peer, String text, String hint,
+                            int chatTypeHint, int notifId) {
         try {
             Object app = peekAppRuntime();
             if (app == null) { Log.w(TAG, "no QQAppInterface"); return -1; }
@@ -268,6 +280,28 @@ public final class Sender {
 
             String peerUid = null;
             int useChatType = chatType;
+
+            // ⓪-0 通知 PendingIntent extras 里的 key_peerId / key_peerUin 最可靠（v2.26）。
+            if (notifId > 0) {
+                String ex = NotifIntentStore.lookup(notifId, peer, null);
+                if (ex != null && !ex.isEmpty()) {
+                    String piUid = extractKey(ex, "key_peerId=");
+                    long piUin = parseLongKey(ex, "key_peerUin=");
+                    long piType = parseLongKey(ex, "key_chat_type=");
+                    if (piUid != null && isValidPeerUid(1, piUid)) {
+                        useChatType = (piType == 2) ? 2 : 1;
+                        peerUid = piUid;
+                        Log.i(TAG, "send: resolved by PI key_peerId chatType=" + useChatType);
+                    } else if (piUin > 0) {
+                        String uid = uinToUid(String.valueOf(piUin));
+                        if (isValidPeerUid(1, uid)) {
+                            useChatType = 1;
+                            peerUid = uid;
+                            Log.i(TAG, "send: resolved by PI key_peerUin");
+                        }
+                    }
+                }
+            }
 
             // ⓪ 通知 hint 最可靠：group_<群号> / private_<uin>
             if (hint != null && !hint.isEmpty()) {
@@ -433,6 +467,29 @@ public final class Sender {
     }
 
     /** uin → uid（IRelationNTUinAndUidApi，走 QRoute）。 */
+    /** 从 key=value; 串里取字符串值（NotifIntentStore extras 用）。 */
+    private static String extractKey(String src, String prefix) {
+        if (src == null) return null;
+        int i = src.indexOf(prefix);
+        if (i < 0) return null;
+        int start = i + prefix.length();
+        int end = start;
+        while (end < src.length()) {
+            char c = src.charAt(end);
+            if (c == ';' || c == '\n' || c == '\r') break;
+            end++;
+        }
+        if (end <= start) return null;
+        return src.substring(start, end).trim();
+    }
+
+    /** 从 key=value; 串里取数字值。 */
+    private static long parseLongKey(String src, String prefix) {
+        String v = extractKey(src, prefix);
+        if (v == null || v.isEmpty()) return 0;
+        try { return Long.parseLong(v); } catch (Throwable t) { return 0; }
+    }
+
     private static String uinToUid(String uin) {
         try {
             Object rel = qrouteApi("com.tencent.relation.common.api.IRelationNTUinAndUidApi");

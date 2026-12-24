@@ -39,6 +39,20 @@ final class ReplySender {
 
     static boolean sendReply(Context ctx, Notification n, String pkg, String text, String convTitle,
                              String peerHint, int chatTypeHint, String resolvedUid, int resolvedType) {
+        return sendReply(ctx, n, pkg, text, convTitle, peerHint, chatTypeHint,
+                resolvedUid, resolvedType, 0, null);
+    }
+
+    /**
+     * 带通知标识的完整入口。
+     *
+     * notifId / notifTag 必须与收到通知时一致：SystemUI 侧按键 pkg + "/" + id + "/" + tag
+     * 精确取原生 RemoteInput。传 0/null 会迫使对端回退到 pkg + "/latest"，
+     * 多会话并发时会把给 A 的回复发到 B 上（v2.26 修复）。
+     */
+    static boolean sendReply(Context ctx, Notification n, String pkg, String text, String convTitle,
+                             String peerHint, int chatTypeHint, String resolvedUid, int resolvedType,
+                             int notifId, String notifTag) {
         if (text == null || text.isEmpty()) return false;
 
         // 0) QQ：官方 RemoteInput 优先，失败自动降级内核直发（仍全自动，无人工步骤）
@@ -48,7 +62,7 @@ final class ReplySender {
                 Log.w(TAG, "reply QQ rejected: empty conversation title");
                 return false;
             }
-            String st = ReplyProbe.requestSysuiReply(ctx, pkg, 0, null, convTitle, peerHint,
+            String st = ReplyProbe.requestSysuiReply(ctx, pkg, notifId, notifTag, convTitle, peerHint,
                     chatTypeHint, text, REPLY_WAIT_MS);
             if (ReplyKeys.STATUS_OK_NATIVE.equals(st)) {
                 Log.i(TAG, "reply via native RemoteInput ok");
@@ -59,7 +73,7 @@ final class ReplySender {
                 return true;
             }
             // SystemUI 两条通道都不可用：本进程再试一次内核直发。
-            if (QqSocketSender.send(convTitle, text, peerHint, chatTypeHint, resolvedUid, resolvedType)) {
+            if (QqSocketSender.send(convTitle, text, peerHint, chatTypeHint, resolvedUid, resolvedType, notifId)) {
                 Log.i(TAG, "reply via app-side QQ kernel ok convLen=" + convTitle.length()
                         + " hintLen=" + (peerHint == null ? 0 : peerHint.length()));
                 return true;

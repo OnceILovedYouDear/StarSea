@@ -32,3 +32,9 @@ jobs:
 
       - name: Lint
         run: bash ./gradlew :app:lintDebug --no-daemon --stacktrace
+
+      # v2.26：R8 混淆期的问题只在 assembleRelease 暴露（-repackageclasses /
+      # -allowaccessmodification 与反射入口冲突时会在这里报错）。缺这一步，
+      # 混淆相关的破坏只能等装机后才发现。
+      - name: Assemble release (R8 gate)
+        run: bash ./gradlew :app:assembleRelease --no-daemon --stacktrace

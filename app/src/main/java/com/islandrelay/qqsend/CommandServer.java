@@ -305,6 +305,11 @@ public final class CommandServer {
         String hint = f.length >= 5 ? f[4] : null;
         String resolvedUid = f.length >= 6 ? f[5] : null;
         String resolvedType = f.length >= 7 ? f[6] : null;
+        // v2.26：可选 notifId（第 8 字段），用于查 NotifIntentStore 里的 key_peerId。
+        int notifId = 0;
+        if (f.length >= 8 && !f[7].isEmpty()) {
+            try { notifId = Integer.parseInt(f[7]); } catch (Throwable ignored) {}
+        }
         if (peer.isEmpty()) return "ERR\tempty-peer";
         if (text.isEmpty()) return "ERR\tempty-text";
 
@@ -317,8 +322,9 @@ public final class CommandServer {
             msgId = Sender.sendDirect(ct, resolvedUid, text);
             Log.i(TAG, "REQ direct chatType=" + ct + " textLen=" + text.length());
         } else {
-            msgId = Sender.send(chatType, peer, text, hint, chatType);
-            Log.i(TAG, "REQ name chatType=" + chatType + " textLen=" + text.length());
+            msgId = Sender.send(chatType, peer, text, hint, chatType, notifId);
+            Log.i(TAG, "REQ name chatType=" + chatType + " textLen=" + text.length()
+                    + " notifId=" + notifId);
         }
         if (msgId <= 0) return "ERR\tsend-failed";
         return "OK\t" + msgId;

@@ -147,7 +147,11 @@ final class RecentProbe {
         if (title == null) return null;
         List<Entry> matches = new ArrayList<>();
         for (Entry e : fetch()) {
-            if (title.equals(e.peerName)) matches.add(e);
+            // v2.26：通知标题可能是「备注名」而不是 QQ 昵称。v2.19 删掉 getAllFriend
+            // 兜底后，只比 peerName 会让设了备注的好友直接 cannot resolve valid peerUid。
+            if (title.equals(e.peerName) || (e.remark != null && title.equals(e.remark))) {
+                matches.add(e);
+            }
         }
         if (matches.isEmpty()) return null;
         if (matches.size() == 1) return matches.get(0);

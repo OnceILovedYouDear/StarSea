@@ -639,9 +639,9 @@ public final class SetupActivity extends Activity {
         return "未检测";
     }
 
-    /** 检测 QQ 进程内 CommandServer 是否在线（优先读 .islandrelay_port，否则检查候选端口）。 */
+    /** 检测 QQ 进程内 CommandServer 是否在线（优先读 .ilr_p，否则检查候选端口）。 */
     private String detectQqPort() {
-        String pf = execRoot("cat /data/user/0/com.tencent.mobileqq/files/.islandrelay_port 2>/dev/null");
+        String pf = execRoot("cat /data/user/0/com.tencent.mobileqq/files/.ilr_p 2>/dev/null");
         if (pf != null) {
             String p = pf.trim();
             if (p.matches("\\d{2,5}")) {
@@ -735,6 +735,9 @@ public final class SetupActivity extends Activity {
                         + "while true; do\n"
                         // 每轮重申 sticky unfreeze：Hans 可能随进程状态变化重新冻结，
                         // 不重申的话 REPLY_RESULT 广播又会被 DEFER_BY_OPLUS 挂起。
+                        // v2.26：开机早期 sys.boot_completed 还没置位，此时调 unfreeze 没有意义
+                        // （AMS 尚未就绪），还会拖慢开机。等置位后再进主循环。
+                        + "  while [ \"$(getprop sys.boot_completed 2>/dev/null)\" != \"1\" ]; do sleep 2; done\n"
                         + "  cmd activity unfreeze --sticky " + pkg + " >/dev/null 2>&1\n"
                         + "  cmd activity unfreeze --sticky " + astra + " >/dev/null 2>&1\n"
                         + "  P=$(pidof " + pkg + " 2>/dev/null)\n"
@@ -904,6 +907,10 @@ public final class SetupActivity extends Activity {
     }
 
     private void handleExtra(Intent it) {
+        // 安全：SetupActivity 是 exported=true，本机任意第三方应用都能 startActivity 传 cmd。
+        // 这些命令（send/dump/test）会借用本应用 Token 驱动 QQ 内核发消息，属越权通道。
+        // release 包一律不处理，只在 debug 构建保留自测能力。
+        if (!BuildConfig.DEBUG) return;
         String cmd = it == null ? null : it.getStringExtra("cmd");
         if (cmd == null) return;
         if ("test".equals(cmd)) send(KeepAlive.ACTION_TEST, true);
