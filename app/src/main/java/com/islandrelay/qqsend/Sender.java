@@ -282,16 +282,28 @@ public final class Sender {
             int useChatType = chatType;
 
             // ⓪-0 通知 PendingIntent extras 里的 key_peerId / key_peerUin 最可靠（v2.26）。
+            //      v2.27：群聊的 key_peerId 是群号（纯数字），必须按 chatType=2 校验，
+            //      否则会被私聊的 u_xxx 规则拒掉、退回按标题猜。
             if (notifId > 0) {
                 String ex = NotifIntentStore.lookup(notifId, peer, null);
                 if (ex != null && !ex.isEmpty()) {
                     String piUid = extractKey(ex, "key_peerId=");
                     long piUin = parseLongKey(ex, "key_peerUin=");
                     long piType = parseLongKey(ex, "key_chat_type=");
-                    if (piUid != null && isValidPeerUid(1, piUid)) {
-                        useChatType = (piType == 2) ? 2 : 1;
+                    if (piType == 2 || chatType == 2) {
+                        // 群聊：群号可能出现在 key_peerId、key_peerUin 或 troop_uin
+                        String grp = (piUid != null && isValidPeerUid(2, piUid)) ? piUid
+                                : (piUin > 0 ? String.valueOf(piUin) : null);
+                        if (!isValidPeerUid(2, grp)) grp = extractKey(ex, "troop_uin=");
+                        if (isValidPeerUid(2, grp)) {
+                            useChatType = 2;
+                            peerUid = grp;
+                            Log.i(TAG, "send: resolved by PI group id");
+                        }
+                    } else if (piUid != null && isValidPeerUid(1, piUid)) {
+                        useChatType = 1;
                         peerUid = piUid;
-                        Log.i(TAG, "send: resolved by PI key_peerId chatType=" + useChatType);
+                        Log.i(TAG, "send: resolved by PI key_peerId");
                     } else if (piUin > 0) {
                         String uid = uinToUid(String.valueOf(piUin));
                         if (isValidPeerUid(1, uid)) {
@@ -707,8 +719,7 @@ public final class Sender {
             if (m.getParameterCount() != 5) continue;
             try {
                 m.setAccessible(true);
-                m.invoke(msgService, msgId, contact, elements,
-                        new HashMap<Integer, Object>(), callback);
+                invokeSendMsg(m, msgService, msgId, contact, elements, callback);
                 Log.i(TAG, "sendMsg OK via sig=(" + sig + ")");
                 return true;
             } catch (java.lang.reflect.InvocationTargetException e) {
@@ -719,5 +730,45 @@ public final class Sender {
         }
         Log.e(TAG, "sendMsg not called; candidates=" + tried);
         return false;
+    }
+
+    /**
+     * 执行 sendMsg 反射调用。
+     *
+     * v2.27：默认仍在当前后台线程执行（保持 v2.26 已验证的行为）。
+     * 若把 SEND_ON_MAIN 置 true，会切到 QQ 主线程 Looper 执行，让 FEKit / QSec 采样到
+     * 的栈顶落在 ActivityThread.main / Looper.loop，而不是 ThreadPoolExecutor$Worker。
+     *
+     * 之所以默认关闭：真实 QQ 的发包也不一定在主线程（设备上可见 QQ_DISPATCHER /
+     * NtStartup_pool_ 等），且 msgService 内部可能做 Binder 同步，硬塞主线程有 ANR 风险。
+     * 需要时再打开并实测。
+     */
+    private static final boolean SEND_ON_MAIN = false;
+
+    private static void invokeSendMsg(final Method m, final Object msgService, final long msgId,
+                                      final Object contact, final ArrayList<Object> elements,
+                                      final Object callback) throws Throwable {
+        final HashMap<Integer, Object> extra = new HashMap<Integer, Object>();
+        if (!SEND_ON_MAIN || android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            m.invoke(msgService, msgId, contact, elements, extra, callback);
+            return;
+        }
+        final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
+        final java.util.concurrent.atomic.AtomicReference<Throwable> err =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> {
+            try {
+                m.invoke(msgService, msgId, contact, elements, extra, callback);
+            } catch (Throwable t) {
+                err.set(t);
+            } finally {
+                latch.countDown();
+            }
+        });
+        if (!latch.await(2500, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+            throw new IllegalStateException("sendMsg main-thread wait timeout");
+        }
+        Throwable t = err.get();
+        if (t != null) throw t;
     }
 }

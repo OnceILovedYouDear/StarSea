@@ -143,6 +143,11 @@ final class ReplyProbe {
      *   PendingIntent 只存在于 systemui 进程内的那份对象上。
      *   所以发广播让 systemui 侧的补丁去 send。
      */
+    /**
+     * @deprecated v2.27 起改用 {@link #requestSysuiReply}（带 notifId/notifTag 与真实回执）。
+     *             这里保留仅为自检代码兼容，正式回复路径不再调用它。
+     */
+    @Deprecated
     static boolean sendViaSystemUi(Context ctx, String pkg, String text) {
         if (pkg == null || text == null || text.isEmpty()) return false;
         try {

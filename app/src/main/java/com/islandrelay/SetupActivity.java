@@ -732,43 +732,46 @@ public final class SetupActivity extends Activity {
                         + "APP_UID=" + appUid + "\n"
                         + "QQ_UID=" + qqUid + "\n"
                         + "ASTRA_UID=" + astraUid + "\n"
+                        // v2.27：boot 等待必须在 while 之外。放在循环体内等于每秒 fork 一次
+                        // getprop（开机阶段 AMS 未就绪，unfreeze 也没意义）。
+                        + "while [ \"$(getprop sys.boot_completed 2>/dev/null)\" != \"1\" ]; do sleep 2; done\n"
+                        // 快检（1s）：wake_qq 需要秒级响应，cgroup 解冻只是写文件。
+                        // 慢检（10s）：cmd activity unfreeze 与保活巡检会 fork 多个进程。
+                        + "TICK=0\n"
                         + "while true; do\n"
-                        // 每轮重申 sticky unfreeze：Hans 可能随进程状态变化重新冻结，
-                        // 不重申的话 REPLY_RESULT 广播又会被 DEFER_BY_OPLUS 挂起。
-                        // v2.26：开机早期 sys.boot_completed 还没置位，此时调 unfreeze 没有意义
-                        // （AMS 尚未就绪），还会拖慢开机。等置位后再进主循环。
-                        + "  while [ \"$(getprop sys.boot_completed 2>/dev/null)\" != \"1\" ]; do sleep 2; done\n"
-                        + "  cmd activity unfreeze --sticky " + pkg + " >/dev/null 2>&1\n"
-                        + "  cmd activity unfreeze --sticky " + astra + " >/dev/null 2>&1\n"
-                        + "  P=$(pidof " + pkg + " 2>/dev/null)\n"
-                        + "  if [ -z \"$P\" ]; then am start-foreground-service -n " + pkg + "/.KeepAlive >/dev/null 2>&1; "
-                        + "else echo -900 > /proc/$P/oom_score_adj 2>/dev/null; chmod 444 /proc/$P/oom_score_adj 2>/dev/null; fi\n"
                         + "  for f in /sys/fs/cgroup/apps/uid_${APP_UID}/pid_*/cgroup.freeze; do [ -f \"$f\" ] && echo 0 > \"$f\" 2>/dev/null; done\n"
                         + "  if [ -f \"$WAKE\" ]; then rm -f \"$WAKE\" 2>/dev/null; "
                         + "for f in /sys/fs/cgroup/apps/uid_${QQ_UID}/pid_*/cgroup.freeze; do [ -f \"$f\" ] && echo 0 > \"$f\" 2>/dev/null; done; fi\n"
-                        // 星流保活：进程不在就用 provider 无界面拉起（root 发起，绕过 ColorOS
-                        // 关联启动拦截）。星流冷启动会自弹主界面，立刻按 HOME 压回并清掉
-                        // 最近任务卡片；用户正在前台用星流时不动。
-                        + "  AP=$(pidof " + astra + " 2>/dev/null)\n"
-                        + "  if [ -z \"$AP\" ]; then\n"
-                        + "    FOCUS=$(dumpsys window 2>/dev/null | grep mCurrentFocus)\n"
-                        + "    case \"$FOCUS\" in\n"
-                        + "      *com.astraflow.tool*) ;;\n"
-                        + "      *)\n"
-                        + "        content query --uri content://com.astraflow.tool.proxy >/dev/null 2>&1\n"
-                        + "        sleep 1\n"
-                        + "        FOCUS2=$(dumpsys window 2>/dev/null | grep mCurrentFocus)\n"
-                        + "        case \"$FOCUS2\" in\n"
-                        + "          *com.astraflow.tool*)\n"
-                        + "            input keyevent KEYCODE_HOME\n"
-                        + "            TID=$(am stack list 2>/dev/null | grep com.astraflow.tool | grep -o 'taskId=[0-9]*' | head -1 | cut -d= -f2)\n"
-                        + "            [ -n \"$TID\" ] && am stack remove $TID >/dev/null 2>&1\n"
-                        + "            ;;\n"
-                        + "        esac\n"
-                        + "        ;;\n"
-                        + "    esac\n"
-                        + "  else echo -900 > /proc/$AP/oom_score_adj 2>/dev/null; "
+                        + "  if [ $((TICK % 10)) -eq 0 ]; then\n"
+                        // 每轮重申 sticky unfreeze：Hans 会随进程状态重新冻结，不重申广播会被挂起。
+                        + "    cmd activity unfreeze --sticky " + pkg + " >/dev/null 2>&1\n"
+                        + "    cmd activity unfreeze --sticky " + astra + " >/dev/null 2>&1\n"
+                        + "    P=$(pidof " + pkg + " 2>/dev/null)\n"
+                        + "    if [ -z \"$P\" ]; then am start-foreground-service -n " + pkg + "/.KeepAlive >/dev/null 2>&1; "
+                        + "else echo -900 > /proc/$P/oom_score_adj 2>/dev/null; fi\n"
+                        // 星流保活：进程不在就用 provider 无界面拉起，再按 HOME 压回并清最近任务。
+                        + "    AP=$(pidof " + astra + " 2>/dev/null)\n"
+                        + "    if [ -z \"$AP\" ]; then\n"
+                        + "      FOCUS=$(dumpsys window 2>/dev/null | grep mCurrentFocus)\n"
+                        + "      case \"$FOCUS\" in\n"
+                        + "        *com.astraflow.tool*) ;;\n"
+                        + "        *)\n"
+                        + "          content query --uri content://com.astraflow.tool.proxy >/dev/null 2>&1\n"
+                        + "          sleep 1\n"
+                        + "          FOCUS2=$(dumpsys window 2>/dev/null | grep mCurrentFocus)\n"
+                        + "          case \"$FOCUS2\" in\n"
+                        + "            *com.astraflow.tool*)\n"
+                        + "              input keyevent KEYCODE_HOME\n"
+                        + "              TID=$(am stack list 2>/dev/null | grep com.astraflow.tool | grep -o 'taskId=[0-9]*' | head -1 | cut -d= -f2)\n"
+                        + "              [ -n \"$TID\" ] && am stack remove $TID >/dev/null 2>&1\n"
+                        + "              ;;\n"
+                        + "          esac\n"
+                        + "          ;;\n"
+                        + "      esac\n"
+                        + "    else echo -900 > /proc/$AP/oom_score_adj 2>/dev/null; "
                         + "for f in /sys/fs/cgroup/apps/uid_${ASTRA_UID}/pid_*/cgroup.freeze; do [ -f \"$f\" ] && echo 0 > \"$f\" 2>/dev/null; done; fi\n"
+                        + "  fi\n"
+                        + "  TICK=$(( (TICK + 1) % 10 ))\n"
                         + "  sleep 1\ndone\n";
                 String b64 = android.util.Base64.encodeToString(
                         script.getBytes(java.nio.charset.StandardCharsets.UTF_8),

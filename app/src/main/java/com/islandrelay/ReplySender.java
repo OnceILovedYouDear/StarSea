@@ -82,13 +82,17 @@ final class ReplySender {
             return false;
         }
 
-        // 1) 一级：交给 systemui 进程去 send（真正的 PendingIntent 在那边）
-        if (ReplyProbe.sendViaSystemUi(ctx, pkg, text)) {
-            Log.i(TAG, "reply delegated to systemui pkg=" + pkg);
+        // 1) 非 QQ（微信等）：同样走 ACTION_REPLY_EXEC，带 notifId / notifTag 精确匹配，
+        //    并等 SystemUI 的真实回执。v2.27 起不再用无回执的 SYSUI_SEND。
+        //    SystemUI 侧对非 QQ 只走原生 RemoteInput，失败即返回 ERR，不会落内核。
+        String st = ReplyProbe.requestSysuiReply(ctx, pkg, notifId, notifTag, convTitle, peerHint,
+                chatTypeHint, text, REPLY_WAIT_MS);
+        if (ReplyKeys.STATUS_OK_NATIVE.equals(st)) {
+            Log.i(TAG, "reply via native RemoteInput ok pkg=" + pkg);
             return true;
         }
 
-        // 2) 本进程直投（仅在本进程真持有 PendingIntent 时才会命中）
+        // 2) 本进程直投（仅在本进程真持有 PendingIntent 时才会命中，SystemUI 不可用时的兜底）
         if (n != null && ReplyProbe.sendToNotification(ctx, n, text)) {
             Log.i(TAG, "reply via local RemoteInput pkg=" + pkg);
             return true;

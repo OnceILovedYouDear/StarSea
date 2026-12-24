@@ -86,7 +86,13 @@ final class ChannelAuth {
         return Secure.equals(a, b);
     }
 
-    /** 用 root 把 token 写到 QQ 私有目录并修正属主/权限（供 QQ 进程读取）。 */
+    /**
+     * 用 root 把 token 写到 QQ 私有目录并修正属主/权限（供 QQ 进程读取）。
+     *
+     * v2.27：KeepAlive 每 20s 调一次，原来的 mkdir/printf/chown/chmod/mv/rm 每次都跑，
+     * 等于每 20s 无谓 fork 一条 su 链。这里先做「内容未变且文件仍在」的短路：
+     * 用一条 su 读回真实状态（文件非空 + 端口文件内容），仅在必要时才重写。
+     */
     static void pushTokenToQq(Context ctx) {
         String token = getOrCreate(ctx);
         String qqUid = detectUid(ctx, "com.tencent.mobileqq");
@@ -94,17 +100,35 @@ final class ChannelAuth {
             Log.w(TAG, "pushTokenToQq: cannot resolve QQ uid, abort (no hardcoded fallback)");
             return;
         }
+        if (qqChannelHealthy(token)) {
+            pushChannelToSystemUi(ctx);
+            return;
+        }
         String tmp = QQ_TOKEN_FILE + ".tmp";
         String cmd = "mkdir -p " + QQ_FILES + "; "
                 + "printf '%s' '" + token + "' > " + tmp + "; "
                 + "chown " + qqUid + ":" + qqUid + " " + tmp + "; "
                 + "chmod 600 " + tmp + "; "
-                + "mv -f " + tmp + " " + QQ_TOKEN_FILE+ "; "
+                + "mv -f " + tmp + " " + QQ_TOKEN_FILE + "; "
                 // 清掉更早版本用的旧文件名，避免两套名字并存。
                 + "rm -f " + QQ_FILES + "/.islandrelay_token "
                 + QQ_FILES + "/.islandrelay_port";
         runRoot(cmd);
+        sLastSyncedToken = token;
         pushChannelToSystemUi(ctx);
+    }
+
+    /** 上次成功写入的 token（进程内缓存，用于短路判断）。 */
+    private static volatile String sLastSyncedToken;
+
+    /**
+     * 通道是否仍然有效：token 文件非空且内容与预期一致。
+     * 只读一次、不写盘，代价远小于整套 mkdir/chown/mv。
+     */
+    private static boolean qqChannelHealthy(String token) {
+        if (token == null || !token.equals(sLastSyncedToken)) return false;
+        String out = execRoot("cat " + QQ_TOKEN_FILE + " 2>/dev/null");
+        return out != null && out.trim().equals(token);
     }
 
     /**

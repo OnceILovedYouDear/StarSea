@@ -21,6 +21,14 @@ public final class NotifIntentStore {
     /** key = title + "|" + text 或 notifyId → extras 文本。 */
     private static final LinkedHashMap<String, String> sByNotif = new LinkedHashMap<>();
     private static final LinkedHashMap<Integer, String> sById = new LinkedHashMap<>();
+    /**
+     * id -> 绑定时归一化后的会话标题（v2.27）。
+     *
+     * QQ 会复用 512 / 515 / 516 这类通知 id：同一个 id 先后属于不同会话时，
+     * 单看 sById 会把「上一个会话的 key_peerId」当成当前会话的目标，导致发错人。
+     * 这里记住绑定时的标题，lookup 时先核对标题一致才采用。
+     */
+    private static final LinkedHashMap<Integer, String> sTitleById = new LinkedHashMap<>();
 
     private NotifIntentStore() {}
 
@@ -33,6 +41,7 @@ public final class NotifIntentStore {
         if (nid > 0 && nid < Integer.MAX_VALUE) {
             int id = (int) nid;
             sById.remove(id);
+            sTitleById.remove(id);
             sById.put(id, extras);
             if (sById.size() > MAX) {
                 java.util.Iterator<Integer> it = sById.keySet().iterator();
@@ -74,6 +83,8 @@ public final class NotifIntentStore {
         if (id > 0) {
             sById.remove(id);
             sById.put(id, ex);
+            sTitleById.remove(id);
+            if (!t.isEmpty()) sTitleById.put(id, t);
             if (sById.size() > MAX) {
                 java.util.Iterator<Integer> it = sById.keySet().iterator();
                 while (it.hasNext() && sById.size() > MAX) { it.next(); it.remove(); }
@@ -85,11 +96,20 @@ public final class NotifIntentStore {
         }
     }
 
-    /** 按通知 id 优先，其次按标题+正文取最近一次绑定的 extras。 */
+    /**
+     * 按通知 id 优先，其次按标题+正文取最近一次绑定的 extras。
+     *
+     * v2.27：id 命中还要求「绑定时记录的标题」与本次一致，否则视为通知 id 已被
+     * 另一个会话复用，跳过 id 分支走标题匹配。bound==null 或 want 为空时保守采用。
+     */
     public static synchronized String lookup(int id, String title, String text) {
+        String want = com.islandrelay.ReplyKeys.normalizeTitle(title == null ? "" : title);
         if (id > 0) {
-            String v = sById.get(id);
-            if (v != null) return v;
+            String bound = sTitleById.get(id);
+            if (bound == null || want.isEmpty() || bound.equals(want)) {
+                String v = sById.get(id);
+                if (v != null) return v;
+            }
         }
         return lookup(title, text);
     }

@@ -749,8 +749,10 @@ public final class IslandRelayModule extends XposedModule {
                 try {
                     Object self = chain.getThisObject();
                     String pkg = (String) getPkg.invoke(self);
-                    // 诊断：所有 IM 包读到就记一行，确认星流是否走这条读路径。
-                    if (pkg != null && pkg.startsWith("com.tencent")) {
+                    // 诊断：只在 debug 包里跑。release 下 describeActions 会为每个 action
+                    // 调 getCreatorPackage()（Binder 往返），每条通知读一次纯属浪费，
+                    // 而且日志内容（peerUin/会话名）不该出现在 release。
+                    if (com.islandrelay.BuildConfig.DEBUG && pkg != null && pkg.startsWith("com.tencent")) {
                         Notification diag = (Notification) ret;
                         Log.i(TAG, "READ " + pkg + "/" + getId.invoke(self)
                                 + " tag=" + getTag.invoke(self)
@@ -1142,14 +1144,18 @@ public final class IslandRelayModule extends XposedModule {
         try {
             if (intent == null) return false;
             String pkg = intent.getStringExtra(ReplyKeys.EXTRA_PKG);
-            if (!"com.tencent.mobileqq".equals(pkg)) return false;
+            // v2.27：不再限定 QQ。微信等 IM 也让 SystemUI 走原生 RemoteInput 精确发送，
+            // 不绕回被 Hans 冻结的宿主 App；非 QQ 不会落入内核分支（见 sysuiReplyNativeFirst）。
+            if (pkg == null || pkg.isEmpty()) return false;
             int id = intent.getIntExtra(ReplyKeys.EXTRA_ID, 0);
             String conv = intent.getStringExtra(ReplyKeys.EXTRA_CONV);
             String hint = intent.getStringExtra(ReplyKeys.EXTRA_HINT);
             android.os.Bundle results = android.app.RemoteInput.getResultsFromIntent(intent);
             if (results == null) {
                 String act = intent.getAction();
-                if (act != null && act.equals(ReplyKeys.ACTION_REPLY_RESULT) && !"com.tencent.mobileqq".equals(intent.getStringExtra("pkg"))) {
+                if (act != null && act.equals(ReplyKeys.ACTION_REPLY_RESULT)
+                        && (intent.getStringExtra("pkg") == null
+                            || intent.getStringExtra("pkg").isEmpty())) {
                     return false;
                 }
             String raw = intent.getStringExtra("text");
@@ -1301,8 +1307,10 @@ public final class IslandRelayModule extends XposedModule {
 
         // 查最近会话 / 发送：命令通道要求首行 AUTH，未带 token 会被 CommandServer 拒绝。
         final String h = hint == null ? "" : hint.replace("\t", "").replace("\n", "");
+        // 8 字段格式与 QqSocketSender 对齐：op / chatType / peer / b64 / hint / uid / resolvedType / notifId。
+        // 第 8 字段 notifId 让 QQ 侧能查 NotifIntentStore 的 key_peerId，不必靠标题猜会话。
         String resp = sysuiKernelTalk("REQ\t" + ct + "\t" + clean + "\t" + b64
-                + "\t" + h + "\t\t" + ct + "\n");
+                + "\t" + h + "\t\t" + ct + "\t" + notifId + "\n");
         Log.i(TAG, "sysui direct: REQ resp=" + resp);
         return resp != null && resp.startsWith("OK");
     }
