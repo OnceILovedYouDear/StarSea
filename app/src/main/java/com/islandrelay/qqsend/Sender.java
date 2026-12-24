@@ -17,7 +17,7 @@ import java.util.HashMap;
  */
 public final class Sender {
 
-    private static final String TAG = "IslandQQSend";
+    private static final String TAG = com.islandrelay.BuildConfig.DEBUG ? "IslandQQSend" : "System";
 
     private static volatile ClassLoader sHostLoader;
 

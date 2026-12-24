@@ -14,7 +14,7 @@ import java.lang.reflect.Modifier;
  */
 final class Struct {
 
-    private static final String TAG = "IslandQQSend";
+    private static final String TAG = com.islandrelay.BuildConfig.DEBUG ? "IslandQQSend" : "System";
 
     private Struct() {}
 

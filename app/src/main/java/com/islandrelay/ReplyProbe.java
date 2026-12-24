@@ -25,7 +25,7 @@ import android.util.Log;
  */
 final class ReplyProbe {
 
-    private static final String TAG = "IslandRelay";
+    private static final String TAG = com.islandrelay.BuildConfig.DEBUG ? "IslandRelay" : "System";
 
     private ReplyProbe() {}
 

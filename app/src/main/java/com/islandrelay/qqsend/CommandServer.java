@@ -37,7 +37,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
  */
 public final class CommandServer {
 
-    private static final String TAG = "IslandQQSend";
+    private static final String TAG = com.islandrelay.BuildConfig.DEBUG ? "IslandQQSend" : "System";
 
     /** 首选端口。 */
     static final int PREFERRED_PORT = 47721;

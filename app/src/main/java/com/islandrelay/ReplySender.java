@@ -17,7 +17,7 @@ import android.util.Log;
  */
 final class ReplySender {
 
-    private static final String TAG = "IslandRelay";
+    private static final String TAG = com.islandrelay.BuildConfig.DEBUG ? "IslandRelay" : "System";
 
     /** 等 SystemUI 回执的上限：原生发送通常 <1s，内核在 Hans 冻结窗口内最长到 8s。 */
     private static final long REPLY_WAIT_MS = 12_000L;

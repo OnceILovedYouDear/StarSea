@@ -33,7 +33,7 @@ import java.util.concurrent.TimeUnit;
  */
 final class ChannelAuth {
 
-    private static final String TAG = "IslandRelay";
+    private static final String TAG = com.islandrelay.BuildConfig.DEBUG ? "IslandRelay" : "System";
     private static final String PREF = "channel_auth";
     private static final String KEY_TOKEN = "token";
 

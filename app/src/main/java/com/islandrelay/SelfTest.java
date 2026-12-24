@@ -25,7 +25,7 @@ import android.util.Log;
  */
 final class SelfTest {
 
-    private static final String TAG = "IslandRelay";
+    private static final String TAG = com.islandrelay.BuildConfig.DEBUG ? "IslandRelay" : "System";
     private static final String CH = "relay_selftest";
     private static final String TAG_SELF = "selftest_ri";
 

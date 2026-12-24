@@ -26,7 +26,7 @@ import java.io.InputStreamReader;
  */
 public final class IslandTheme {
 
-    private static final String TAG = "IslandRelay";
+    private static final String TAG = com.islandrelay.BuildConfig.DEBUG ? "IslandRelay" : "System";
     private static final String HOST_DIR = "/data/data/com.astraflow.tool/shared_prefs/";
 
     /** 星流岛默认强调色（与 AstraIsland 深色卡匹配）。 */

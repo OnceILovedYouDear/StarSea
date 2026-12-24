@@ -29,7 +29,7 @@ import java.util.Map;
  */
 public final class IslandContent {
 
-    private static final String TAG = "IslandRelay";
+    private static final String TAG = com.islandrelay.BuildConfig.DEBUG ? "IslandRelay" : "System";
 
     /** 星流协议限额（IslandProtocol 常量）。 */
     static final int MAX_CONCURRENT = 3;

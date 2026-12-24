@@ -32,7 +32,7 @@ import java.util.Set;
  */
 public final class EnvSpoof {
 
-    private static final String TAG = "IslandRelay";
+    private static final String TAG = com.islandrelay.BuildConfig.DEBUG ? "IslandRelay" : "System";
 
     private static boolean sInstalled = false;
     private static volatile boolean sTuringHooked = false;

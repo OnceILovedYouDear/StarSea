@@ -23,7 +23,7 @@ import java.nio.charset.StandardCharsets;
  */
 final class QqSocketSender {
 
-    private static final String TAG = "IslandRelay";
+    private static final String TAG = com.islandrelay.BuildConfig.DEBUG ? "IslandRelay" : "System";
 
     /** 默认端口（实际端口读 QQ 私有目录 .islandrelay_port，防端口被抢占）。 */
     static final int PORT = 47721;

@@ -19,7 +19,7 @@ import android.util.Log;
  */
 public final class ReplyResultReceiver extends BroadcastReceiver {
 
-    private static final String TAG = "IslandRelay";
+    private static final String TAG = com.islandrelay.BuildConfig.DEBUG ? "IslandRelay" : "System";
     static final String EXTRA_AUTH_TOKEN = "auth_token";
 
     @Override

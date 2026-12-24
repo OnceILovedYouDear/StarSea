@@ -20,7 +20,7 @@ import java.util.List;
  */
 final class RecentProbe {
 
-    private static final String TAG = "IslandQQSend";
+    private static final String TAG = com.islandrelay.BuildConfig.DEBUG ? "IslandQQSend" : "System";
 
     private RecentProbe() {}
 

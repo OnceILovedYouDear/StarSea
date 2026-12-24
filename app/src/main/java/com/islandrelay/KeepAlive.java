@@ -24,7 +24,7 @@ import java.util.concurrent.Executors;
  */
 public final class KeepAlive extends Service {
 
-    private static final String TAG = "IslandRelay";
+    private static final String TAG = com.islandrelay.BuildConfig.DEBUG ? "IslandRelay" : "System";
     private static final String CH = "relay_alive_silent";
     private static final String OLD_CH = "relay_alive";
     private static final int ID = 0x524C;

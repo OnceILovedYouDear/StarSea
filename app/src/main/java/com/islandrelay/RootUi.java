@@ -11,7 +11,7 @@ import android.util.Log;
  */
 final class RootUi {
 
-    private static final String TAG = "IslandRelay";
+    private static final String TAG = com.islandrelay.BuildConfig.DEBUG ? "IslandRelay" : "System";
 
     private RootUi() {}
 

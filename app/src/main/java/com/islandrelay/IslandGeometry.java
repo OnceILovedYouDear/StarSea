@@ -25,7 +25,7 @@ import android.util.Log;
  */
 public final class IslandGeometry {
 
-    private static final String TAG = "IslandRelay";
+    private static final String TAG = com.islandrelay.BuildConfig.DEBUG ? "IslandRelay" : "System";
 
     /** 实测星流岛窗口高度（1264x2780 屏）。 */
     public static final int OBSERVED_BAND_PX = 164;

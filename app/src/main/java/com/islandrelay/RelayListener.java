@@ -22,7 +22,7 @@ import android.util.Log;
  */
 public final class RelayListener extends NotificationListenerService {
 
-    private static final String TAG = "IslandRelay";
+    private static final String TAG = com.islandrelay.BuildConfig.DEBUG ? "IslandRelay" : "System";
 
     /** 自投测试通知的 tag；只放行该 tag，避免保活通知被当成消息上岛。 */
     static final String SELF_PKG = "com.islandrelay";

@@ -17,7 +17,7 @@ import java.lang.reflect.Method;
  */
 final class Lazy {
 
-    private static final String TAG = "IslandQQSend";
+    private static final String TAG = com.islandrelay.BuildConfig.DEBUG ? "IslandQQSend" : "System";
 
     private Lazy() {}
 

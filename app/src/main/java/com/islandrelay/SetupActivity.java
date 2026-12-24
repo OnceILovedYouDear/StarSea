@@ -39,7 +39,7 @@ import java.io.InputStreamReader;
  */
 public final class SetupActivity extends Activity {
 
-    private static final String TAG = "IslandRelay";
+    private static final String TAG = com.islandrelay.BuildConfig.DEBUG ? "IslandRelay" : "System";
     private static final String PREFS = "islandrelay_ui";
     private static final String KEY_ACK = "risk_ack";
 

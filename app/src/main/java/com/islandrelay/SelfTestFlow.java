@@ -16,7 +16,7 @@ import android.util.Log;
  */
 final class SelfTestFlow {
 
-    private static final String TAG = "IslandRelay";
+    private static final String TAG = com.islandrelay.BuildConfig.DEBUG ? "IslandRelay" : "System";
     static final String MARKER = "StarSea自检请求";
 
     interface Callback {

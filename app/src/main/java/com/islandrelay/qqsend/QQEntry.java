@@ -13,7 +13,7 @@ import android.util.Log;
  */
 public final class QQEntry {
 
-    private static final String TAG = "IslandQQSend";
+    private static final String TAG = com.islandrelay.BuildConfig.DEBUG ? "IslandQQSend" : "System";
     private static volatile boolean sBooted = false;
 
     private QQEntry() {}

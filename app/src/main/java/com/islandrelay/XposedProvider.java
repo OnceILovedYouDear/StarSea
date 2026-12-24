@@ -17,7 +17,7 @@ import io.github.libxposed.service.IXposedService;
  */
 public final class XposedProvider extends ContentProvider {
 
-    private static final String TAG = "IslandRelay";
+    private static final String TAG = com.islandrelay.BuildConfig.DEBUG ? "IslandRelay" : "System";
 
     @Override
     public boolean onCreate() {

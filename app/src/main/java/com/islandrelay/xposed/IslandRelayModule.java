@@ -30,7 +30,7 @@ import io.github.libxposed.api.XposedModuleInterface;
  */
 public final class IslandRelayModule extends XposedModule {
 
-    private static final String TAG = "IslandRelay";
+    private static final String TAG = com.islandrelay.BuildConfig.DEBUG ? "IslandRelay" : "System";
 
     /**
      * 需要补 RemoteInput 的包。

@@ -37,7 +37,7 @@ import com.astraisland.sdk.TextButton;
  */
 public final class IslandBridge {
 
-    private static final String TAG = "IslandRelay";
+    private static final String TAG = com.islandrelay.BuildConfig.DEBUG ? "IslandRelay" : "System";
     private static final int ACCENT = 0xFF0A84FF;
 
     /**

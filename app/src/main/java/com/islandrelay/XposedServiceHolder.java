@@ -14,7 +14,7 @@ import io.github.libxposed.service.IXposedService;
  */
 final class XposedServiceHolder {
 
-    private static final String TAG = "IslandRelay";
+    private static final String TAG = com.islandrelay.BuildConfig.DEBUG ? "IslandRelay" : "System";
     private static volatile IXposedService sService;
 
     private XposedServiceHolder() {}

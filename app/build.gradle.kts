@@ -10,8 +10,8 @@ android {
         applicationId = "com.islandrelay"
         minSdk = 29
         targetSdk = 34
-        versionCode = 24
-        versionName = "2.21"
+        versionCode = 26
+        versionName = "2.23"
 
         // LSPosed 只从主 dex（classes.dex）加载模块入口类。
         // qqsend 的类必须在同一个 dex 里，否则 QQEntry 会 NoClassDefFoundError，
@@ -28,6 +28,8 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
+            // v2.22：关闭 R8 的「按需保留」提示噪音，保留 mapping 以便线上崩溃栈还原
+            isDebuggable = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
