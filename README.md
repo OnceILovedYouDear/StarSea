@@ -2,7 +2,7 @@
 
 把 QQ 通知接管到星河岛（AstraFlow / `com.astraflow.tool`）上，在岛上内联回复；通过 LSPosed 模块把 SystemUI 侧的通知回复通道直接接回 QQ 内核，绕开 ColorOS 后台冻结。
 
-> **仓库可公开访问、可下载安装包，但源码闭源。** 这不是开源项目：未授予任何开源许可，禁止再分发、修改、二次打包或商业使用（见 LICENSE）。 你可以自行克隆、构建，并**用你自己的签名**生成 APK 自用。
+> **源码公开可读，但仅限阅读参考，不是开源项目。** 本项目**不允许第三方构建或重新签名**：唯一授权安装的产物是作者在 Releases 页面发布的官方 APK。你可以阅读代码、下载并使用官方成品，但不得自行编译、签名、再分发、修改或二次打包（见 LICENSE）。
 
 | 项 | 值 |
 |---|---|
@@ -93,11 +93,14 @@ ColorOS 自己的「浮窗回复」action 的 creator 也是 `com.android.system
 | `app/proguard-rules.pro` | R8：去整包 keep、包扁平化、release 日志抑制 |
 | `.github/workflows/ci.yml` | CI：单测 + Lint + R8 release 构建门 |
 
-依赖（`app/libs/`，需自行准备）：`astraisland-sdk-0.1.3.aar`、`libxposed-api-102.jar`、`libxposed-interface-102.jar`。
+依赖（`app/libs/`，随仓库提供）：`astraisland-sdk-0.1.3.aar`、`libxposed-api-102.jar`、`libxposed-interface-102.jar`。
 
-> 这三个是**闭源第三方二进制**，随仓库提供以便任何人能直接构建；它们**不受本项目 LICENSE 覆盖**，各自的权利仍归其所有者，本项目不对其授予任何再分发许可。
+> 这三个是**闭源第三方二进制**，随仓库提供仅供作者构建使用；它们**不受本项目 LICENSE 覆盖**，各自的权利仍归其所有者。第三方不得使用它们构建或分发本项目。
 
-## 构建
+## 构建（仅限作者）
+
+> 本节仅供本项目作者维护使用。**第三方不得据此构建本项目**，见 [LICENSE](LICENSE)。
+> 普通使用者请直接从 [Releases](../../releases) 下载官方 APK，不需要构建。
 
 要求 **JDK 17+** 与 **Android SDK**（Platform 35 / Build-Tools 35.0.0 / Platform-Tools）。Gradle 8.11.1 由 wrapper 下载。
 
@@ -113,68 +116,11 @@ sdkmanager --install "platform-tools" "platforms;android-35" "build-tools;35.0.0
 
 ### 构建注意事项
 
+- **签名固定**：`release` 构建一律使用项目内置签名配置，**不提供任何自签名或外部密钥入口**。
 - **`assembleRelease` 是必需步骤**，不是可选项。`-repackageclasses` 与 `-allowaccessmodification` 引发的反射入口冲突只在 R8 阶段暴露，缺这一步只能等装机后才发现。CI 已把它设为门禁。
 - **依赖源顺序**：官方源（`google` / `mavenCentral` / `gradlePluginPortal`）在前，aliyun 镜像只作加速兜底。Gradle 对某仓库返回硬错误时会**整个禁用该仓库**，若镜像排在首位，一次 502 就会让构建死掉且后面的可用源根本不会被尝试。
 - **release 包日志全静默**（`-assumenosideeffects android.util.Log`）。排障只能用 debug 包，或凭 `mapping-release.txt` 还原崩溃栈。这是换取「QQ 读不到我们日志」的代价——应用无需任何权限即可读自己 UID 的 logcat。
 
-## 自行构建与签名（用你自己的密钥）
-
-本仓库允许任何人克隆并自行构建 APK。构建产物默认用 **debug 签名**，方便直接覆盖安装；
-若你想用自己的发布密钥签名，在仓库根目录放一个 `keystore.properties` 即可，构建脚本会自动识别。
-
-### 1. 生成你自己的密钥库
-
-```bash
-keytool -genkeypair -v \
-  -keystore my-release.jks \
-  -alias mykey \
-  -keyalg RSA -keysize 2048 -validity 10000 \
-  -storepass <你的库口令> -keypass <你的密钥口令> \
-  -dname "CN=你的名字, O=YourOrg, C=CN"
-```
-
-### 2. 写 keystore.properties
-
-放在**仓库根目录**（与 `settings.gradle.kts` 同级）：
-
-```properties
-storeFile=my-release.jks
-storePassword=你的库口令
-keyAlias=mykey
-keyPassword=你的密钥口令
-```
-
-`storeFile` 用相对仓库根目录的路径；也可以写绝对路径。
-
-### 3. 构建
-
-```bash
-./gradlew :app:assembleRelease
-# 产物：app/build/outputs/apk/release/app-release.apk
-```
-
-### 签名行为说明
-
-| 情况 | 签名结果 |
-|---|---|
-| 根目录**有** `keystore.properties` | 用你的 release 密钥签名 |
-| 根目录**没有** `keystore.properties` | 回落 **debug 签名**，`assembleRelease` 照样成功 |
-
-两种情况都已实测通过（v2.28 源码）：有密钥时证书为 `CN=StarSea Rebuild Test`，无密钥时为 `CN=Android Debug`，APK 均为 580,326 B。
-
-### 校验签名
-
-```bash
-# 用 build-tools 里的 apksigner
-$ANDROID_HOME/build-tools/<版本>/apksigner verify --print-certs \
-  app/build/outputs/apk/release/app-release.apk
-```
-
-### 重要提醒
-
-- **`keystore.properties` 与 `*.jks` / `*.keystore` 已在 `.gitignore` 中排除**，不会误提交。请自己另行备份密钥，丢失后无法覆盖升级。
-- **换签名后无法覆盖安装旧版**（Android 要求同包名同签名），必须先卸载再装。
-- 若你只想要官方构建的现成 APK，直接到 Releases 页面下载，不需要自己构建。
 ## 安装与启用
 
 1. 安装 APK，打开 StarSea 引导页，按提示授予通知使用权与后台权限。
@@ -255,9 +201,24 @@ adb shell "logcat -d | grep -acE 'IslandQQSend|IslandRelay|com.islandrelay.qqsen
 
 ## 许可
 
-**闭源专有软件。保留所有权利（All Rights Reserved）。**
+**闭源专有软件。保留所有权利（All Rights Reserved）。** 详见 [LICENSE](LICENSE)。
 
-未经作者书面许可，不得复制、分发、修改、反向工程、二次打包或用于任何商业用途。本仓库不授予任何开源许可。
+**允许**：
+
+- 阅读本仓库源码（仅供阅读参考与透明度）；
+- 从 [Releases](../../releases) 下载官方 APK，并在你自己的设备上个人非商业使用。
+
+**不允许**（未经作者书面许可）：
+
+- **构建、编译或从源码产出任何二进制**；
+- **用任何密钥为本软件签名**；
+- 再分发、镜像、转传本软件或其任何构建产物；
+- 发布修改版、fork 或重新打包、重新签名的版本；
+- 商业使用、出租、转授权；
+- 换标、去除署名或许可声明；
+- 剥离、禁用或绕过许可、签名、署名机制。
+
+> 只有作者在 Releases 页面发布的官方 APK 是授权安装的产物。任何其他来源的构建均属未授权。
 
 ## 免责声明
 

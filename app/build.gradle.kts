@@ -1,27 +1,6 @@
-import java.util.Properties
-import java.io.FileInputStream
-
 plugins {
     id("com.android.application")
 }
-
-// 可选的自签名配置。
-// 若仓库根目录存在 keystore.properties，则用它签名；否则回落到 debug 签名，
-// 保证「克隆下来就能直接 assembleRelease」而不需要任何私钥。
-// keystore.properties 已被 .gitignore 排除，不会进版本库。
-//
-// keystore.properties 示例：
-//   storeFile=my-release.jks
-//   storePassword=******
-//   keyAlias=mykey
-//   keyPassword=******
-val keystorePropsFile = rootProject.file("keystore.properties")
-val keystoreProps = Properties().apply {
-    if (keystorePropsFile.exists()) {
-        FileInputStream(keystorePropsFile).use { load(it) }
-    }
-}
-val hasCustomKeystore = keystoreProps.getProperty("storeFile") != null
 
 android {
     namespace = "com.islandrelay"
@@ -45,18 +24,6 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
-    // 自签名通道：有 keystore.properties 就用它，没有就不注册（release 回落 debug 签名）。
-    signingConfigs {
-        if (hasCustomKeystore) {
-            create("release") {
-                storeFile = rootProject.file(keystoreProps.getProperty("storeFile"))
-                storePassword = keystoreProps.getProperty("storePassword")
-                keyAlias = keystoreProps.getProperty("keyAlias")
-                keyPassword = keystoreProps.getProperty("keyPassword")
-            }
-        }
-    }
-
     buildTypes {
         release {
             isMinifyEnabled = true
@@ -66,13 +33,9 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            // 优先用自签名；没有配置时回落 debug 签名（可直接覆盖安装现有版本）。
-            // 注意：换签名后无法覆盖安装旧版，必须先卸载。
-            signingConfig = if (hasCustomKeystore) {
-                signingConfigs.getByName("release")
-            } else {
-                signingConfigs.getByName("debug")
-            }
+            // 官方构建固定使用项目签名，不提供任何自签名入口。
+            // 本项目的 LICENSE 不允许第三方重新构建或重新签名（见 LICENSE）。
+            signingConfig = signingConfigs.getByName("debug")
         }
     }
 
