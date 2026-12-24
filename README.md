@@ -1,5 +1,7 @@
 # StarSea（岛中继 IslandRelay）
 
+[![CI](https://github.com/OnceILovedYouDear/StarSea/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/OnceILovedYouDear/StarSea/actions/workflows/ci.yml)
+
 把微信 / QQ 通知接管到星河岛（AstraFlow / `com.astraflow.tool`）上，在岛上内联回复；通过 LSPosed 模块把 SystemUI 侧的通知回复通道直接接回 QQ 内核，绕开 ColorOS 后台冻结。
 
 - 包名：`com.islandrelay`
@@ -61,16 +63,28 @@ QQEntry.boot → CommandServer（127.0.0.1:47721）
 | `EnvSpoof.java` | QQ 进程环境伪装与风控隐藏 |
 | `KeepAlive.java` / `SetupActivity.java` | 前台保活、引导页、自检与重启作用域 |
 | `RootUi.java` / `ReplyPanelActivity.java` / `SelfTest*.java` | Root 辅助、备用面板、自检 |
+| `gradlew` / `gradlew.bat` / `gradle/wrapper/` | Gradle 8.11.1 wrapper（本地与 CI 统一构建入口） |
+| `.github/workflows/ci.yml` | GitHub Actions CI（单测 + Lint，Node 24 actions） |
 
 ## 构建
 
+要求：**JDK 17+**、**Android SDK**（Platform 35 / Build-Tools 35.0.0 / Platform-Tools）。Gradle 8.11.1 由仓库自带 wrapper 自动下载（首次运行需联网）。
+
 ```bash
-export ANDROID_HOME=<Android SDK 路径>
-export JAVA_HOME=<JDK 17+>
+export ANDROID_HOME=/path/to/Android/Sdk
+export JAVA_HOME=/path/to/jdk-17
+
+# 首次或缺少 SDK 组件时安装（sdkmanager 需在 PATH 中）
+sdkmanager --install "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+
+# 单测 + Lint
+./gradlew :app:testDebugUnitTest :app:lintDebug
+
+# Release APK（输出：app/build/outputs/apk/release/app-release.apk）
 ./gradlew :app:assembleRelease
 ```
 
-说明：项目使用 Gradle Kotlin DSL，依赖已放在 `app/libs/`：
+说明：项目使用 Gradle Kotlin DSL（AGP 8.9.3 / Gradle 8.11.1），依赖已放在 `app/libs/`：
 
 | 文件 | 用途 |
 |---|---|
@@ -79,6 +93,24 @@ export JAVA_HOME=<JDK 17+>
 | `libxposed-interface-102.jar` | libxposed service 接口 |
 
 Release 包开启 R8 混淆与资源压缩，v2.18 产物 612,550 B（约 598 KiB，SHA-256 `6b98c8b5490cde136608a403db22c2cd11dbfc8d084789b85e27bdbeeae9cc8d`）；默认使用 debug 签名便于覆盖安装。
+
+## 持续集成（CI）
+
+工作流：[`.github/workflows/ci.yml`](.github/workflows/ci.yml)，`push` 到 `main` 或 Pull Request 触发，运行于 `ubuntu-latest`：
+
+| 步骤 | 配置 |
+|---|---|
+| Checkout | `actions/checkout@v7`（Node 24） |
+| JDK | `actions/setup-java@v6`（Node 24），Temurin 17 |
+| Android SDK | `android-actions/setup-android@v4`（Node 24），`packages: 'platform-tools'`；随后独立一步 `sdkmanager --install "platforms;android-35" "build-tools;35.0.0"` |
+| 单元测试 | `bash ./gradlew :app:testDebugUnitTest --no-daemon --stacktrace` |
+| Lint | `bash ./gradlew :app:lintDebug --no-daemon --stacktrace` |
+
+注意点：
+
+- **不要请求旧版 `tools` 包**：`android-actions/setup-android@v3` 默认 `packages: tools platform-tools`，新版 Android SDK 仓库已移除旧的 `tools` 包，会在 SDK 设置阶段报 `Warning: Failed to find package 'tools'` 并 `sdkmanager` 退出码 1（v2.16–v2.18 连续三次 CI 失败均因此；之后已固定为 `@v4` + 显式安装 Platform 35 / Build-Tools 35.0.0）。
+- 仓库已提交 Gradle wrapper（`gradlew` 索引权限 100755、`gradlew.bat`、`gradle/wrapper/gradle-wrapper.jar`、`gradle/wrapper/gradle-wrapper.properties`），CI 首次运行自动下载 Gradle 8.11.1；用 `bash ./gradlew` 调用，不依赖 checkout 后的文件可执行位。
+- 2026-12-24 验证：run [51487852097](https://github.com/OnceILovedYouDear/StarSea/actions/runs/51487852097)（commit `38565a9`，修复 SDK 安装 + 补 wrapper）与 run [51488940923](https://github.com/OnceILovedYouDear/StarSea/actions/runs/51488940923)（commit `ca2b3f5`，升级 actions 到 Node 24 主版本）均为 **success**；最新 run 2m38s，`Unit tests` / `Lint` 全过，日志中 `Node.js 20 is deprecated` 警告 **0 次**。
 
 ## 安装与启用
 
@@ -136,6 +168,7 @@ adb shell "logcat -d | grep -a 'sysui direct'"
 - **不复制 QTool 假机型指纹**：QTool 配置里 `custom_device` 原始值为 2（同为开关的 `env_spoof` 为 1=开启），7 分钟仅 QTool 运行期间 `CustomDevice` 日志/ActionPerf 均为 0，说明该功能当前未启用也不参与其防检测；其保存值 `manufacturer=realme / device=RE5C4FL1 / model=iPhone 19 Pro Max` 与真实设备 `realme / RMX3800 / RE5C4FL1 / qcom SM8650 / fingerprint=realme/RMX3800/RE5C4FL1:17/...` 矛盾，且不存在 "iPhone 19 Pro Max"；复制半套假机型反而制造可检测不一致与陌生设备登录风险。StarSea 保持真实 Build，不修改设备指纹。
 - **后台冻结实测补充**：ColorOS Hans 在 QQ 切后台约 25–42s 后冻结 uid 10375（`freeze uid: 10375`），冻结窗口约 18s；期间原始 5s PING / 7s REQ 超时，但 SystemUI 直连 REQ 等待到 5.7s 时 QQ 解冻并返回 `OK`，`sysui direct reply handled ok=true`。说明 8s socket 超时在本次窗口内可兜住；若冻结超过 8s 会走 app fallback + `wake_qq` 解冻重试。
 - **工程验证**：7 项单测全过、`lintDebug` 0 errors / 50 warnings；APK 612,550 B。
+- **工程化 / CI**：补齐 Gradle 8.11.1 wrapper（`gradlew` / `gradlew.bat` / `gradle/wrapper/`）；修 CI 的 `setup-android` 默认 `tools` 包失效问题并显式安装 `platforms;android-35` 与 `build-tools;35.0.0`；三个 action 升级到 Node 24 主版本（`checkout@v7` / `setup-java@v6` / `setup-android@v4`）。CI run [51488940923](https://github.com/OnceILovedYouDear/StarSea/actions/runs/51488940923)（commit `ca2b3f5`）全步骤 success，`Node.js 20 is deprecated` 警告 0 次。
 
 ### v2.17（2026-12-24 · 端口同步根因修复 + 防检测补强 + 工程化收尾）
 - **端口同步失效真正根因（mount namespace）**：app 运行在 zygote 分配的私有 mount namespace；普通 `su -c` 仍留在 app 挂载视图，对 QQ/systemui 私有目录写入只落在副本（KernelSU sulog 显示 `mv` retval=0，但全局 inode/mtime 不变）。`ChannelAuth` / `QqSocketSender` / `SetupActivity` 改为 `su -M -c`（KernelSU/Magisk `--mount-master`）进入全局 mount namespace；`KeepAlive` 通道同步移到单线程后台，`QqSocketSender.init` 异步 push，主线程不再卡在 `Process.waitFor`。
