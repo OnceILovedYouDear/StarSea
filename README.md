@@ -7,7 +7,7 @@
 | 项 | 值 |
 |---|---|
 | 包名 | `com.islandrelay` |
-| 当前版本 | **v2.28**（versionCode 31） |
+| 当前版本 | **v2.29**（versionCode 32） |
 | 运行环境 | Android 15+ / ColorOS（依赖 Hans 冻结行为）/ KernelSU + LSPosed 2.2.2 |
 | 网络权限 | **不申请** `INTERNET`（应用进程不联网） |
 | 支持范围 | **仅 QQ**；微信原生不带 `RemoteInput` 且无内核通道，暂不支持（见「已知限制」） |
@@ -169,7 +169,8 @@ adb shell "logcat -d | grep -acE 'IslandQQSend|IslandRelay|com.islandrelay.qqsen
 
 | 版本 | 版本码 | 关键变更 | APK | SHA-256 前缀 |
 |---|---|---|---|---|
-| **v2.28** | 31 | 回执丢失判为 UNKNOWN，不再补发内核（修复重复发送） | 580,326 B | `1295faff` |
+| **v2.29** | 32 | 许可收紧：明确禁止第三方构建与重新签名；签名固定为项目密钥，移除自签名入口 | 580,326 B | `82ef9f43` |
+| v2.28 | 31 | 回执丢失判为 UNKNOWN，不再补发内核（修复重复发送） | 580,326 B | `1295faff` |
 | v2.27 | 30 | REQ 补第 8 字段 notifId；通知 id 复用加标题校验；非 QQ 接入精确通道；看门狗 boot 等待移出循环 | 580,290 B | `b30ea828` |
 | v2.26 | 29 | 修复跨会话发错人（notifId 透传 + IM 禁 latest 回退）；恢复 peer 身份解析；封堵导出组件后门；release 日志抑制 | 579,826 B | `a047831d` |
 | v2.25 | 28 | 通道文件改名 `.ilr_t`/`.ilr_p` + EnvSpoof 定向隐藏（`/data/local/tmp` 方案被 SELinux 否决后回滚） | 600,730 B | `96456834` |
