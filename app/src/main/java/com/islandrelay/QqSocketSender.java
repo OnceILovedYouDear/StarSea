@@ -35,15 +35,23 @@ final class QqSocketSender {
 
     private QqSocketSender() {}
 
-    /** 应用进程初始化：缓存 token 并同步到 QQ 与 systemui 私有目录。 */
+    /** 应用进程初始化：同步缓存 token（不发 su），再后台把 token/端口同步到 QQ 与 systemui。 */
     static void init(Context ctx) {
         if (sToken != null) return;
         try {
             sToken = ChannelAuth.getOrCreate(ctx);
-            ChannelAuth.pushTokenToQq(ctx);
         } catch (Throwable t) {
             Log.w(TAG, "qqsend: init fail " + t);
+            return;
         }
+        // pushTokenToQq 会起 su 子进程并 waitFor，不能阻塞 Service.onCreate 主线程。
+        final Context app = ctx.getApplicationContext();
+        Thread t = new Thread(() -> {
+            try { ChannelAuth.pushTokenToQq(app); }
+            catch (Throwable e) { Log.w(TAG, "qqsend: init push fail " + e); }
+        }, "island-auth-init");
+        t.setDaemon(true);
+        t.start();
     }
 
     private static String token() {
@@ -194,7 +202,9 @@ final class QqSocketSender {
             int port = ChannelAuth.readQqPort();
             String cmd = "printf '%s' '" + b64 + "' | base64 -d | timeout " + timeoutSec
                     + " nc -w " + ncWaitSec + " 127.0.0.1 " + port;
-            p = new ProcessBuilder("/system/bin/su", "-c", cmd)
+            // -M：root 子进程切到全局 mount namespace（KernelSU/Magisk 均支持）；
+            // 普通 su -c 留在 app 私有 mount ns，读写 QQ/systemui 私有目录可能命中副本。
+            p = new ProcessBuilder("/system/bin/su", "-M", "-c", cmd)
                     .redirectErrorStream(true).start();
             BufferedReader r = new BufferedReader(
                     new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8));

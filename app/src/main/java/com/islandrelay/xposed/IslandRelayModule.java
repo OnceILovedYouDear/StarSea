@@ -142,12 +142,8 @@ public final class IslandRelayModule extends XposedModule {
             // QQ 发送通道：等 AppRuntime 就绪后起本地 socket 服务。
             // 只在该包真正 loaded 时启动；主进程过滤在 QQEntry 里做。
             if ("com.tencent.mobileqq".equals(pkg)) {
-                try {
-                    com.islandrelay.qqsend.QQEntry.boot(pkg, param.getDefaultClassLoader());
-                } catch (Throwable t) {
-                    log(Log.ERROR, TAG, "QQEntry.boot fail: " + t);
-                }
-                hookPendingIntent(pkg, param.getDefaultClassLoader());
+                // v2.17：先装环境伪装，再启动 QQEntry / 通知 hook。QQ 启动早期就会做环境探测，
+                // EnvSpoof 越早生效越好；实测原先比 QTool 早约 0.7s，这里再提前到包加载第一步。
                 try {
                     com.islandrelay.EnvSpoof.setXposedInterface(this);
                     com.islandrelay.EnvSpoof.setHostClassLoader(param.getDefaultClassLoader());
@@ -155,6 +151,12 @@ public final class IslandRelayModule extends XposedModule {
                 } catch (Throwable t) {
                     log(Log.ERROR, TAG, "EnvSpoof install fail: " + t);
                 }
+                try {
+                    com.islandrelay.qqsend.QQEntry.boot(pkg, param.getDefaultClassLoader());
+                } catch (Throwable t) {
+                    log(Log.ERROR, TAG, "QQEntry.boot fail: " + t);
+                }
+                hookPendingIntent(pkg, param.getDefaultClassLoader());
             }
 
             hookNotifyTopLevel(pkg, param.getDefaultClassLoader());

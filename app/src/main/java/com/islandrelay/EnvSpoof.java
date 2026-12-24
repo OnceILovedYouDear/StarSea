@@ -25,6 +25,10 @@ import java.util.Set;
  *   5. Runtime.exec → 含 su/magisk/ksu/supolicy/resetprop/which su 的命令返回 FakeFailedProcess（退出码 127）
  *   6. com.tencent.turingfd.sdk.xq.TNative$aa 名称含 209311 的方法 → 清洗环境 Map 的 250/251/252/255/257/259/269/288/292/293 字段，
  *      并对 205（maps 文本）按行过滤（删 frida/xposed/lsposed/magisk/zygisk/riru 等行，保留腾讯自家 so 行）
+ *
+ * v2.17：按 QTool 字节码复核 ENV_MAP_OVERRIDE（251 应为 "0"），补按包名直查隐藏
+ * （getPackageInfo/getApplicationInfo/getPackageUid 等对隐藏包抛 NameNotFoundException），
+ * 并扩展 maps 清洗标记（qtool/libxposed/EdXposed/DexKit 等）。
  */
 public final class EnvSpoof {
 
@@ -136,7 +140,10 @@ public final class EnvSpoof {
             "wekit", "WeKit", "libdexkit", "liblsposed", "liblspd", "magisk", "zygisk", "riru",
             "Riru", "riruloader", "/memfd:", "libriruloader", "kernelsu", "kernelsu-next", "ksud",
             "apatch", "susfs", "shamiko", "libksu", "zygisk_next", "zygisk-next", "magiskd",
-            "lspatch", "liblspatch", "islandrelay", "astraflow", "libastraisland"
+            "lspatch", "liblspatch", "islandrelay", "IslandRelay", "com.islandrelay", "astraflow", "libastraisland",
+            // v2.17：把 QTool 自身与其他常见注入痕迹也纳入清洗（libxposed/EdXposed/DexKit/qtool）
+            "qtool", "QTool", "com.qtool", "libxposed", "EdXposed", "edxposed", "dexkit", "DexKit",
+            "magiskpolicy", "resetprop", "lspd"
     };
     private static final String[] MAPS_KEEP_MARKERS = {
             "libbeacon", "libunitedconfig.so", "libturingxq.so", "libQSec.so", "libfekit.so",
@@ -153,6 +160,7 @@ public final class EnvSpoof {
         total += hookSystemProperties();
         total += hookFileChecks();
         total += hookPackageVisibility();
+        total += hookPackageLookups();
         total += hookSettings();
         total += hookDebug();
         total += hookExec();
@@ -390,6 +398,42 @@ public final class EnvSpoof {
         return HIDDEN_PACKAGE_SET.contains(pkg);
     }
 
+    /**
+     * v2.17：除枚举列表外，直接按包名查询也要隐藏。
+     * QTool EnvSpoof 只过滤 getInstalledPackages/queryIntent* 等列表；QQ 若直接用
+     * getPackageInfo("com.qtool.app")/getApplicationInfo/getPackageUid 点名探测模块包，
+     * 仍可能命中。这里让隐藏包的按名查询抛出标准 NameNotFoundException（等价于未安装）。
+     * 仅在 QQ 进程生效，不影响本应用自身解析 QQ/systemui UID。
+     */
+    private static int hookPackageLookups() {
+        int n = 0;
+        Set<String> names = new HashSet<>(Arrays.asList(
+                "getPackageInfo", "getPackageInfoAsUser", "getApplicationInfo", "getApplicationInfoAsUser",
+                "getPackageUid", "getPackageUidAsUser", "getPackageGids", "getPackageGidsAsUser"));
+        try {
+            Class<?> pm = Class.forName("android.app.ApplicationPackageManager");
+            for (Method m : pm.getDeclaredMethods()) {
+                if (!names.contains(m.getName())) continue;
+                Class<?>[] pt = m.getParameterTypes();
+                if (pt.length < 1 || pt[0] != String.class) continue;
+                m.setAccessible(true);
+                try {
+                    sXi.hook(m).intercept(chain -> {
+                        Object a0 = chain.getArg(0);
+                        if (a0 instanceof String && isHiddenPackage((String) a0)) {
+                            throw new android.content.pm.PackageManager.NameNotFoundException((String) a0);
+                        }
+                        return chain.proceed();
+                    });
+                    n++;
+                } catch (Throwable t) {
+                    Log.w(TAG, "EnvSpoof hookPackageLookup fail " + m.getName() + ": " + t);
+                }
+            }
+        } catch (Throwable t) { Log.w(TAG, "spoof pkg lookup fail: " + t); }
+        return n;
+    }
+
     // ── 4. Settings ──
 
     private static int hookSettings() {
@@ -572,25 +616,50 @@ public final class EnvSpoof {
         return n;
     }
 
-    private static void polluteMap(java.util.Map<Object, Object> map) {
-        // 数值字段改成干净值（与 QTool ENV_MAP_OVERRIDE 一致：250/251/257/269/293 为 "1"，其余为 "0"）
-        String[] keys = {"250", "251", "252", "255", "257", "259", "269", "288", "292", "293"};
-        Set<String> ones = new HashSet<>(Arrays.asList("250", "251", "257", "269", "293"));
-        for (String k : keys) {
-            map.put(k, ones.contains(k) ? "1" : "0");
+    /**
+     * 与 QTool EnvSpoof.ENV_MAP_OVERRIDE 逐字节码核对后的覆盖表（v2.17 修正）：
+     *   250=1, 251=0, 288=0, 252=0, 255=0, 257=1, 259=0, 269=1, 292=0, 293=1
+     * 旧实现把 251 也写成了 "1"，与 QTool 不一致；251 可能是"检测到异常"标志位，必须为 "0"。
+     */
+    private static final String[][] ENV_MAP_OVERRIDE = {
+            {"250", "1"}, {"251", "0"}, {"288", "0"}, {"252", "0"}, {"255", "0"},
+            {"257", "1"}, {"259", "0"}, {"269", "1"}, {"292", "0"}, {"293", "1"}
+    };
+    /** 首次命中 Turing Map hook 时记录一条日志（无论是否需要改值，用于验证 hook 确实被调用）。 */
+    private static volatile boolean sMapHookLogged = false;
+
+    private static int polluteMap(java.util.Map<Object, Object> map) {
+        int changed = 0;
+        for (String[] kv : ENV_MAP_OVERRIDE) {
+            Object old = map.get(kv[0]);
+            if (old == null || !kv[1].equals(String.valueOf(old))) {
+                map.put(kv[0], kv[1]);
+                changed++;
+            }
         }
-        // 205 = maps 文本：按行过滤
+        // 205 = maps 文本：按行过滤；空行与隐藏标记行丢弃（与 QTool 的 split/filter/join 行为一致）
         Object mapsObj = map.get("205");
         if (mapsObj instanceof String) {
             String[] lines = ((String) mapsObj).split("\n");
             StringBuilder sb = new StringBuilder();
             for (String line : lines) {
+                if (line == null || line.isEmpty()) continue;
                 if (shouldHideMapsLine(line)) continue;
                 if (sb.length() > 0) sb.append('\n');
                 sb.append(line);
             }
-            map.put("205", sb.toString());
+            String cleaned = sb.toString();
+            if (!cleaned.equals(mapsObj)) {
+                map.put("205", cleaned);
+                changed++;
+            }
         }
+        if (!sMapHookLogged) {
+            sMapHookLogged = true;
+            // QTool 同时开启时它可能先清洗，此处 changed 可能为 0；日志只证明 StarSea 的 hook 确实被调用。
+            Log.i(TAG, "EnvSpoof Turing map hook invoked changed=" + changed + " (250,257,269,293=1; 251/252/255/259/288/292=0)");
+        }
+        return changed;
     }
 
     private static boolean shouldHideMapsLine(String line) {

@@ -785,18 +785,23 @@ public final class SetupActivity extends Activity {
         }, "island-autogrant").start();
     }
 
+    /**
+     * v2.17：改用 PackageManager 取真实 app UID。旧实现用 root stat /data/data/<pkg>，
+     * 在 app 私有 mount namespace 下解析成 0（QQ）/ 999（星流系统用户号），导致看门狗
+     * 拿 uid_0 / uid_999 去解冻 cgroup，对 QQ 与星流完全无效。同时删除硬编码 10375 兜底。
+     */
     private String detectUid(String pkg) {
+        try {
+            int uid = getPackageManager().getPackageUid(pkg, 0);
+            if (uid > 0) return String.valueOf(uid);
+        } catch (Throwable ignored) {}
         String out = execRoot("stat -c %u /data/data/" + pkg + " 2>/dev/null");
         if (out != null) {
             String s = out.trim();
-            if (!s.isEmpty() && s.matches("[0-9]+")) return s;
+            if (s.matches("\\d{2,6}")) return s;
         }
-        String d = execRoot("dumpsys package " + pkg + " 2>/dev/null | grep -o 'userId=[0-9]*' | head -1");
-        if (d != null) {
-            String s = d.trim();
-            if (s.startsWith("userId=")) return s.substring("userId=".length());
-        }
-        return "10375";
+        Log.w(TAG, "detectUid fail pkg=" + pkg);
+        return "";
     }
 
     // ───────────────────── 重启作用域 ─────────────────────
@@ -846,21 +851,37 @@ public final class SetupActivity extends Activity {
         return Math.round(v * getResources().getDisplayMetrics().density);
     }
 
+    /**
+     * v2.17：优先 su -M -c（全局 mount namespace；看门狗写 /data/adb、app 读 QQ/systemui 文件都在真实视图），
+     * 并对子进程加 8s 超时 + destroyForcibly，避免 root daemon 异常时永久阻塞后台线程。
+     */
     private String execRoot(String cmd) {
         String[][] cands = {
+                {"/system/bin/su", "-M", "-c", cmd},
                 {"/system/bin/su", "-c", cmd},
+                {"su", "-M", "-c", cmd},
                 {"su", "-c", cmd},
         };
         for (String[] c : cands) {
             Process p = null;
             try {
                 p = new ProcessBuilder(c).redirectErrorStream(true).start();
-                StringBuilder sb = new StringBuilder();
-                try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
-                    String line;
-                    while ((line = r.readLine()) != null) sb.append(line).append('\n');
+                final Process fp = p;
+                final StringBuilder sb = new StringBuilder();
+                Thread reader = new Thread(() -> {
+                    try (BufferedReader r = new BufferedReader(new InputStreamReader(fp.getInputStream()))) {
+                        String line;
+                        while ((line = r.readLine()) != null) sb.append(line).append('\n');
+                    } catch (Throwable ignored) {}
+                }, "island-setup-root-read");
+                reader.setDaemon(true);
+                reader.start();
+                boolean done = p.waitFor(8, java.util.concurrent.TimeUnit.SECONDS);
+                if (!done) {
+                    p.destroyForcibly();
+                    Log.w(TAG, "execRoot timeout, killed");
                 }
-                p.waitFor();
+                reader.join(600);
                 return sb.toString();
             } catch (Throwable t) {
                 // try next candidate

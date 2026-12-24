@@ -473,13 +473,40 @@ final class RecentProbe {
             if ((pn != null && pn.equals("导演")) || (rm != null && !rm.isEmpty())) {
                 sb.append("--- RAW #").append(shown++).append(" peerName=").append(pn)
                   .append(" remark=").append(rm).append(" ---\n");
-                sb.append(Dumper.getters(raw));
+                sb.append(rawGetters(raw));
             }
         }
         Object complete = sLastComplete;
         if (complete != null) {
             sb.append("--- COMPLETE ").append(complete.getClass().getName()).append(" ---\n");
-            sb.append(Dumper.getters(complete));
+            sb.append(rawGetters(complete));
+        }
+        return sb.toString();
+    }
+
+    /** 列出对象所有无参、非 void 的公开 getter（v2.17：从 Dumper 内联，debug-only 的 Dumper 移出 main 后仍可供 ENTRYDUMP 使用）。 */
+    private static String rawGetters(Object o) {
+        StringBuilder sb = new StringBuilder();
+        Class<?> c = o.getClass();
+        int n = 0;
+        for (Method m : c.getMethods()) {
+            if (m.getParameterCount() != 0) continue;
+            if (m.getReturnType() == void.class) continue;
+            if (m.getDeclaringClass() == Object.class) continue;
+            String name = m.getName();
+            if (!(name.startsWith("get") || name.startsWith("is"))) continue;
+            try {
+                Object v = m.invoke(o);
+                String s = String.valueOf(v);
+                if (s.length() > 120) s = s.substring(0, 120) + "…";
+                sb.append("    ").append(name).append("() = ").append(s)
+                  .append("  [").append(m.getReturnType().getSimpleName()).append("]\n");
+                n++;
+            } catch (Throwable t) {
+                sb.append("    ").append(name).append("() !! ")
+                  .append(t.getClass().getSimpleName()).append('\n');
+            }
+            if (n > 40) { sb.append("    ... more getters\n"); break; }
         }
         return sb.toString();
     }

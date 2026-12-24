@@ -3,7 +3,7 @@
 把微信 / QQ 通知接管到星河岛（AstraFlow / `com.astraflow.tool`）上，在岛上内联回复；通过 LSPosed 模块把 SystemUI 侧的通知回复通道直接接回 QQ 内核，绕开 ColorOS 后台冻结。
 
 - 包名：`com.islandrelay`
-- 当前版本：**v2.16**（versionCode 19）
+- 当前版本：**v2.17**（versionCode 20）
 - 依赖环境：Android 15+ / ColorOS（ColorOS 专有优化）/ KernelSU + LSPosed 2.2.2
 - 不申请 `INTERNET` 权限（应用进程不联网）
 
@@ -14,7 +14,7 @@
 - **回复直达 QQ**：岛上回复广播改由 SystemUI 动态接收，SystemUI 通过 `127.0.0.1:47721` 本地回环 Socket 直连 QQ 进程内 `CommandServer`（QQ 内核 `IKernelMsgService.sendMsg`），解决 ColorOS Hans 冻结 `com.islandrelay` 导致 `REPLY_RESULT` 广播被 `DEFER_BY_OPLUS` 无限期挂起的问题；非 QQ 包自动回落原应用链路。
 - **会话精确解析**：回复前向 QQ 内核查最近会话，优先按通知 `PendingIntent` extras 的 `key_peerUin` / `key_peerId` 精确锁定，重名会话不串人；新消息缓存未刷新时可直接用 `key_peerId` / `uin→uid` 兜底。
 - **保活与防弹前台**：root 看门狗（`/data/adb/service.d/01-islandrelay-watchdog.sh`）维持本应用与星流进程；星流被清理时通过 `PushSessionProvider` 无界面拉起并立即压回后台，不留最近任务卡片、不抢占前台。
-- **环境隐藏（EnvSpoof）**：在 QQ 进程内对抗 Root / LSPosed / KernelSU / Magisk / Frida / 模拟器 / 自动化框架等环境检测（系统属性、路径、包列表、Settings、`Runtime.exec` / `ProcessBuilder`、Turing maps 清洗等）。
+- **环境隐藏（EnvSpoof）**：在 QQ 进程内对抗 Root / LSPosed / KernelSU / Magisk / Frida / 模拟器 / 自动化框架等环境检测（系统属性、路径、包列表、`getPackageInfo/ApplicationInfo/Uid` 按名直查、Settings、`Runtime.exec` / `ProcessBuilder`、Turing maps 清洗等）；QQ 启动包加载第一步即安装，覆盖 MAIN / MSF / ilink 等进程。
 - **UI**：StarSea 引导页（果冻玻璃卡片、全屏沉浸无白边、Root 权限检测、风险须知、重启作用域、自检）、自定义图标。
 
 ## 链路架构
@@ -41,7 +41,7 @@ QQ 发出消息；失败时转发回 com.islandrelay.ReplyResultReceiver 走原�
 
 ③ QQ 发送内核（scope: com.tencent.mobileqq）
 QQEntry.boot → CommandServer（127.0.0.1:47721）
-  ├─ TOP / REQ / SNAP 等本地命令
+  ├─ PING / TOP / REQ（debug 包另有 SNAP / SVC / SENDSIGS 等探针，release 包不含探针类）
   ├─ NotifIntentStore：hook PendingIntent 抓取 key_peerUin / key_peerId
   └─ Sender / RecentProbe：按通知标题、正文、peerUid 解析会话并发送
 ```
@@ -78,7 +78,7 @@ export JAVA_HOME=<JDK 17+>
 | `libxposed-api-102.jar` | libxposed API（compileOnly） |
 | `libxposed-interface-102.jar` | libxposed service 接口 |
 
-Release 包开启 R8 混淆与资源压缩，产物约 606 KB；默认使用 debug 签名便于覆盖安装。
+Release 包开启 R8 混淆与资源压缩，v2.17 产物 612,402 B（约 598 KiB，SHA-256 `71dadce0016bda92f254a16e1ea1e6343f61eb9e1145964cd22b4bf16a2bea03`）；默认使用 debug 签名便于覆盖安装。
 
 ## 安装与启用
 
@@ -124,11 +124,18 @@ adb shell "logcat -d | grep -a 'sysui direct'"
 
 常见问题：
 
-- **回复不到 QQ**：确认 SystemUI 的 `sysui send receiver registered` 日志存在；QQ 内核 47721 端口在线；若此前被 ColorOS Hans 冻结，确认看门狗在运行。
+- **回复不到 QQ**：确认 SystemUI 的 `sysui send receiver registered` 日志存在；QQ 内核 47721 端口在线；若此前被 ColorOS Hans 冻结，确认看门狗在运行且脚本内 `QQ_UID` / `ASTRA_UID` 是真实 app UID（v2.17 起 `SetupActivity` 用 PackageManager 解析并重写脚本，旧脚本的 0/999 会让解冻失效）。QQ 后台时 AppRuntime 可能尚未就绪，app 侧 `QqSocketSender.send` 会写 `wake_qq` 让看门狗解冻 cgroup 并重试；仍失败时把 QQ 切到前台重试。
 - **星流被清理后无法拉起**：确认 `/data/adb/service.d/01-islandrelay-watchdog.sh` 存在且有执行权限。
 - **通知无内联输入行**：确认 LSPosed 作用域包含 `com.android.systemui` 且模块已加载。
 
 ## 版本历史
+
+### v2.17（2026-12-24 · 端口同步根因修复 + 防检测补强 + 工程化收尾）
+- **端口同步失效真正根因（mount namespace）**：app 运行在 zygote 分配的私有 mount namespace；普通 `su -c` 仍留在 app 挂载视图，对 QQ/systemui 私有目录写入只落在副本（KernelSU sulog 显示 `mv` retval=0，但全局 inode/mtime 不变）。`ChannelAuth` / `QqSocketSender` / `SetupActivity` 改为 `su -M -c`（KernelSU/Magisk `--mount-master`）进入全局 mount namespace；`KeepAlive` 通道同步移到单线程后台，`QqSocketSender.init` 异步 push，主线程不再卡在 `Process.waitFor`。
+- **看门狗 UID 修复**：`SetupActivity.detectUid` 改用 `PackageManager.getPackageUid`，修复脚本写成 `QQ_UID=0` / `ASTRA_UID=999` 导致 cgroup 解冻对 QQ/星流无效；删除硬编码 10375 兜底；`execRoot` 加 `-M` 与 8s 超时。
+- **EnvSpoof 防检测补强（对照 QTool 0.5.2 字节码）**：修正 Turing Map 覆盖表 `251 → "0"`（旧版误写 1；250/257/269/293 为 1，其余为 0）；maps 清洗标记新增 qtool / libxposed / EdXposed / DexKit 等；新增按包名直查隐藏（`getPackageInfo/getApplicationInfo/getPackageUid/getPackageGids` 对隐藏包抛 `NameNotFoundException`）；EnvSpoof 提前到 QQ 包加载第一步安装。
+- **工程化**：`Dumper` / `ContactProbe` / `SendProbe` 与新增 `DebugOps` 移入 `src/debug`，release 包不再包含探针类（`CommandServer` 通过反射仅在 `BuildConfig.DEBUG` 调用）；`lint { abortOnError = true }`（0 errors / 50 warnings）；单测 7 项全过（`ReplyKeysTest` 4 + `IslandContentPureTest` 3）；README 安全模型措辞与 v2.13 实现对齐。
+- **设备实测（2026-12-24，192.168.1.70:41943）**：端口同步文件每 20s 刷新（mtime/inode 变化、属主/权限正确）；看门狗重写为 `QQ_UID=10375`/`ASTRA_UID=10365`；EnvSpoof `hooks=69` 在 main/MSF/ilink/video/tool 全进程安装，Turing Map hook 实测 `changed=10`（早于 QTool 的 36 hooks）；鉴权、release 调试指令剥离、SystemUI 直连回复、错端口自动回退 47721 均通过。
 
 ### v2.13 – v2.16（2026-12-24 · 安全审查整改）
 - **SystemUI 接收器 Token 缓存失步修复**：`onReceive` 校验失败时按 ≥1s 节流重读 `.islandrelay_channel` 重试；`goAsync()` + `finally finish()` 延长广播生命周期，避免后台线程被降优先级/挂起。
@@ -173,7 +180,7 @@ adb shell "logcat -d | grep -a 'sysui direct'"
 
 - **本地回环通道鉴权（127.0.0.1:47721）**：每条连接第一行必须 `AUTH\t<token>`，token 为 32 字节随机数，由 app 私有存储生成、经 root 写入 QQ 私有目录（仅 QQ uid 可读，其他普通 App 读不到）。未认证连接直接拒绝，普通 App 无法读最近会话、拉好友列表或代发消息。
 - **端口抢占防护**：QQ 侧把实际监听端口写入私有文件 `.islandrelay_port`（47721 被占用时自动顺延 47722~47724），客户端优先读该文件；同时校验对端为本机回环。
-- **导出组件保护**：`ReplyResultReceiver` 校验 `auth_token` 或发送方 uid==systemui/本应用；`XposedProvider.call` 仅接受 uid 0 / 1000 / 本应用。token 下发到 systemui 的广播也校验发送方为本应用。
+- **导出组件保护**：`ReplyResultReceiver` 强制校验 `auth_token`（v2.13 起 `getSentFromUid` 仅作附加审计信号，不再作为放行条件）；`XposedProvider.call` 仅接受 uid 0 / 1000 / 本应用。给 systemui 的 token/端口走 systemui 私有通道文件（root 经全局 mount namespace 写入，仅 systemui 可读），不再用广播分发 token。
 - **日志脱敏**：消息正文、回复文本、会话名只记长度/ID，不再落明文到 logcat。
 
 仍需注意的风险与限制：

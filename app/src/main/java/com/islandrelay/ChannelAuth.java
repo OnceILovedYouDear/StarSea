@@ -25,6 +25,11 @@ import java.util.concurrent.TimeUnit;
  *   - 删除硬编码 UID 兜底：UID 解析失败时中止写入，避免把含 token 的文件 chown 给错误应用。
  *   - 写入改为同目录临时文件 + mv -f 原子替换，避免并发读取读到空文件。
  *   - root 子进程等待加 5s 超时，超时 destroyForcibly，避免 daemon 异常卡死线程。
+ *
+ * v2.17 修复（端口同步失效根因）：
+ *   app 进程运行在 zygote 分配的私有 mount namespace，普通 `su -c` 仍留在该 namespace，
+ *   对 QQ/systemui 私有目录的写入只落在 app 自己的挂载视图（retval=0，全局 inode/mtime 不变）。
+ *   改用 `su -M -c`（KernelSU/Magisk 的 --mount-master）在全局 mount namespace 写入。
  */
 final class ChannelAuth {
 
@@ -139,7 +144,9 @@ final class ChannelAuth {
     private static String execRoot(String cmd) {
         Process p = null;
         try {
-            p = new ProcessBuilder("/system/bin/su", "-c", cmd)
+            // -M：切到全局 mount namespace；普通 su -c 留在 app 私有 mount namespace，
+            // 写入只落在副本里（v2.16 端口同步失效的真正根因）。
+            p = new ProcessBuilder("/system/bin/su", "-M", "-c", cmd)
                     .redirectErrorStream(true).start();
             // 用 AtomicReference 保证跨线程可见性；限时 waitFor 防 daemon 异常卡死。
             final Process fp = p;
@@ -183,11 +190,16 @@ final class ChannelAuth {
     private static void runRoot(String cmd) {
         Process p = null;
         try {
-            p = new ProcessBuilder("/system/bin/su", "-c", cmd)
+            // -M：全局 mount namespace，避免写入 app 私有 namespace 的副本（v2.17）。
+            p = new ProcessBuilder("/system/bin/su", "-M", "-c", cmd)
                     .redirectErrorStream(true).start();
             if (!p.waitFor(ROOT_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
                 p.destroyForcibly();
                 Log.w(TAG, "runRoot timeout, killed");
+            } else {
+                try { java.io.InputStream in = p.getInputStream();
+                    while (in.read() != -1) { /* drain */ }
+                } catch (Throwable ignored) {}
             }
         } catch (Throwable t) {
             Log.w(TAG, "ChannelAuth root fail: " + t);

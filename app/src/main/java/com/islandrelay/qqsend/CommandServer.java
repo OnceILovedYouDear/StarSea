@@ -217,51 +217,27 @@ public final class CommandServer {
         String op = f[0];
         if ("PING".equals(op)) return "OK\tpong";
         if ("REQ".equals(op)) return handleReq(f);
-
-        if (BuildConfig.DEBUG) {
-            return dispatchDebug(op, f, line);
-        }
-        // 生产包仅允许 TOP 作为功能性会话解析命令
         if ("TOP".equals(op)) return handleTop(f);
+        // debug 包才有 DebugOps（src/debug），生产包 BuildConfig.DEBUG=false 直接拒绝。
+        if (BuildConfig.DEBUG) return dispatchDebug(op, f);
         return "ERR\tunknown-op";
     }
 
-    /** 调试/自省命令：仅 debug 包编译/运行可用。 */
-    private static String dispatchDebug(String op, String[] f, String line) {
-        if ("READY".equals(op)) return "OK\t" + Sender.ready();
-        if ("HELP".equals(op)) return "OK\tPING|READY|SVC|RECENT|FRIENDS|WHO<tab>peer|REQ<tab>chatType<tab>peer<tab>b64";
-        if ("SVC".equals(op)) return oneLine(Dumper.dumpServices(Sender.app()));
-        if ("KERNEL".equals(op)) return oneLine(Sender.dumpKernel());
-        if ("RECENT".equals(op)) return oneLine(Sender.dumpRecent());
-        if ("SNAP".equals(op)) return oneLine(RecentProbe.snapshot());
-        if ("MSGMETHODS".equals(op)) return oneLine(Sender.dumpMsgMethods());
-        if ("SENDSIGS".equals(op)) return oneLine(SendProbe.dumpSendMsgSigs());
-        if ("GENERATE".equals(op)) return oneLine(SendProbe.dumpGenerate());
-        if ("TRYP".equals(op) && f.length >= 3) {
-            return oneLine(SendProbe.tryP(f[1], f[2]));
+    /**
+     * 调试/自省命令：实现类 DebugOps 只在 debug 源集（src/debug），release 包不存在。
+     * 用反射调用，避免 main 源集在 assembleRelease 时对 debug-only 类产生编译依赖。
+     */
+    private static String dispatchDebug(String op, String[] f) {
+        try {
+            Class<?> c = Class.forName("com.islandrelay.qqsend.DebugOps");
+            java.lang.reflect.Method m = c.getDeclaredMethod("dispatch", String.class, String[].class);
+            m.setAccessible(true);
+            Object r = m.invoke(null, op, f);
+            return r == null ? "ERR\tunknown-op" : String.valueOf(r);
+        } catch (Throwable t) {
+            Log.w(TAG, "debug op unavailable: " + op + " " + t);
+            return "ERR\tdebug-unavailable";
         }
-        if ("PROBE".equals(op)) return oneLine(ContactProbe.probe());
-        if ("FRIENDS".equals(op)) return oneLine(Dumper.dumpFriends(Sender.app()));
-        if ("WHO".equals(op)) {
-            if (f.length < 2) return "ERR\tneed-peer";
-            String r = Sender.resolveFor(f[1]);
-            return "OK\t" + r;
-        }
-        if ("TOP".equals(op)) return handleTop(f);
-        if ("ENTRYDUMP".equals(op)) return oneLine(RecentProbe.entryDump());
-        if ("PISTORE".equals(op)) return oneLine(NotifIntentStore.dump());
-        if ("PI".equals(op) && f.length >= 2) {
-            String text = null;
-            if (f.length >= 3 && !f[2].isEmpty()) {
-                try {
-                    text = new String(android.util.Base64.decode(f[2], android.util.Base64.NO_WRAP),
-                            StandardCharsets.UTF_8);
-                } catch (Throwable ignored) {}
-            }
-            String r = NotifIntentStore.lookup(f[1], text);
-            return "OK\t" + (r == null ? "" : r);
-        }
-        return "ERR\tunknown-op";
     }
 
     /** TOP：按会话名 + postedAt/正文/notifId 精确解析最近会话。 */

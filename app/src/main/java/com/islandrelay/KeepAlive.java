@@ -11,6 +11,9 @@ import android.os.IBinder;
 import android.os.Looper;
 import android.util.Log;
 
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
 /**
  * 轻量前台服务：让 com.islandrelay 进程常驻，
  * 保证 NLS 回调与星河岛连接都在活着的进程里。
@@ -50,14 +53,26 @@ public final class KeepAlive extends Service {
     private static final long SWEEP_MS = 20_000L;
 
     private Handler ui;
+    /** 通道同步专用单线程：su 子进程等待是阻塞调用，不能放在主线程（v2.17）。 */
+    private ExecutorService channelSync;
     private final Runnable sweepTask = new Runnable() {
         @Override public void run() {
             try {
                 RelayListener.requestSweep();
-                // 周期重申 token/端口到 QQ 与 systemui 私有文件，覆盖进程重启/端口顺延场景。
-                ChannelAuth.pushTokenToQq(KeepAlive.this);
             } catch (Throwable t) {
                 Log.w(TAG, "sweep tick fail", t);
+            }
+            // 周期重申 token/端口到 QQ 与 systemui 私有文件，覆盖进程重启/端口顺延场景。
+            // 放后台单线程串行执行，避免 sweepTask 在 app 主线程阻塞在 Process.waitFor。
+            ExecutorService ex = channelSync;
+            if (ex != null && !ex.isShutdown()) {
+                final android.content.Context app = getApplicationContext();
+                try {
+                    ex.execute(() -> {
+                        try { ChannelAuth.pushTokenToQq(app); }
+                        catch (Throwable t) { Log.w(TAG, "channel sync fail", t); }
+                    });
+                } catch (Throwable ignored) {}
             }
             if (ui != null) ui.postDelayed(this, SWEEP_MS);
         }
@@ -102,6 +117,11 @@ public final class KeepAlive extends Service {
             Log.w(TAG, "channel auth init fail: " + t);
         }
 
+        channelSync = Executors.newSingleThreadExecutor(r -> {
+            Thread t = new Thread(r, "island-channel-sync");
+            t.setDaemon(true);
+            return t;
+        });
         ui = new Handler(Looper.getMainLooper());
         ui.postDelayed(sweepTask, SWEEP_MS);
     }
@@ -350,6 +370,7 @@ public final class KeepAlive extends Service {
     @Override
     public void onDestroy() {
         if (ui != null) ui.removeCallbacks(sweepTask);
+        if (channelSync != null) channelSync.shutdownNow();
         super.onDestroy();
     }
 

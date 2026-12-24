@@ -1,4 +1,4 @@
-﻿plugins {
+plugins {
     id("com.android.application")
 }
 
@@ -10,8 +10,8 @@ android {
         applicationId = "com.islandrelay"
         minSdk = 29
         targetSdk = 34
-        versionCode = 19
-        versionName = "2.16"
+        versionCode = 20
+        versionName = "2.17"
 
         // LSPosed 只从主 dex（classes.dex）加载模块入口类。
         // qqsend 的类必须在同一个 dex 里，否则 QQEntry 会 NoClassDefFoundError，
@@ -37,8 +37,8 @@ android {
         }
     }
 
-    // 保留宽松默认便于手工构建；CI 通过 lintDebug + testDebugUnitTest 单独校验
-    lint { abortOnError = false }
+    // v2.17：基线 lintDebug 为 0 errors / 49 warnings，开启 error 阻断；warning 不阻断。
+    lint { abortOnError = true; warningsAsErrors = false }
 
     buildFeatures {
         // CommandServer 用 BuildConfig.DEBUG 在生产包剥离调试/自省指令
