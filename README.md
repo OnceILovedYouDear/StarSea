@@ -95,7 +95,7 @@ ColorOS 自己的「浮窗回复」action 的 creator 也是 `com.android.system
 
 依赖（`app/libs/`，需自行准备）：`astraisland-sdk-0.1.3.aar`、`libxposed-api-102.jar`、`libxposed-interface-102.jar`。
 
-> 这三个是闭源第三方二进制，**不随本仓库分发**（`.gitignore` 已排除 `app/libs/*.aar` 与 `app/libs/*.jar`）。缺少它们时 `assembleRelease` 会在编译期报找不到类或包，属预期。
+> 这三个是**闭源第三方二进制**，随仓库提供以便任何人能直接构建；它们**不受本项目 LICENSE 覆盖**，各自的权利仍归其所有者，本项目不对其授予任何再分发许可。
 
 ## 构建
 
