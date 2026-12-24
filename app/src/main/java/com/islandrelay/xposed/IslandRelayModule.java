@@ -57,8 +57,9 @@ public final class IslandRelayModule extends XposedModule {
     /** 当前是不是在 system_server 进程里。 */
     private static volatile boolean sSystemServer = false;
 
-    /** notify hook 是否已在本进程挂上。 */
-    private static volatile boolean sNotifyHooked = false;
+    /** notify hook 是否已在本进程挂上（CAS 幂等：onModuleLoaded 与 onPackageLoaded 只允许一处生效）。 */
+    private static final java.util.concurrent.atomic.AtomicBoolean sNotifyHooked =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
 
     public IslandRelayModule() {
         super();
@@ -85,15 +86,20 @@ public final class IslandRelayModule extends XposedModule {
                 sSystemServer = true;
                 probeSystemServer(cl);
             }
-            // IM 进程（任意子进程）都在这里挂 notify hook，
-            // 不依赖 onPackageLoaded 的触发时机。
-            if (host.startsWith("com.tencent.mobileqq") || host.startsWith("com.tencent.mm")) {
-                log(Log.WARN, TAG, "=== IM PROCESS " + host + " - hooking notify ===");
-                sNotifyHooked = true;
-                hookNotifyTopLevel(host.split(":")[0], cl);
-                if (host.startsWith("com.tencent.mobileqq") && !host.contains(":")) {
-                    hookPendingIntent(host, cl);
+            // 只有 IM 主进程挂 notify / PendingIntent 抓取 hook。
+            // :MSF（长连接与安全心跳）、:video、ilink 等子进程既不发聊天通知也不持有
+            // QQAppInterface，给它们挂通知 hook 只有暴露面没有收益；这些进程仍由
+            // onPackageLoaded 保留 EnvSpoof（MSF 内确实存在环境检测）。
+            if ("com.tencent.mobileqq".equals(host) || "com.tencent.mm".equals(host)) {
+                if (sNotifyHooked.compareAndSet(false, true)) {
+                    log(Log.WARN, TAG, "=== IM MAIN PROCESS " + host + " - hooking notify ===");
+                    hookNotifyTopLevel(host, cl);
+                    if ("com.tencent.mobileqq".equals(host)) hookPendingIntent(host, cl);
+                } else {
+                    log(Log.INFO, TAG, "notify hook already installed in " + host);
                 }
+            } else if (host.startsWith("com.tencent.mobileqq") || host.startsWith("com.tencent.mm")) {
+                log(Log.INFO, TAG, "IM subprocess " + host + " -> EnvSpoof only (no notify hook)");
             }
         } catch (Throwable t) {
             log(Log.ERROR, TAG, "onModuleLoaded probe fail: " + t);
@@ -135,31 +141,40 @@ public final class IslandRelayModule extends XposedModule {
             hookNmsEnqueue(cl);
         }
 
-        // 最高层：在目标应用进程里 hook notify()，拿到原样 Notification
+        // 目标应用进程：EnvSpoof 在所有 QQ 进程安装（:MSF 里确实有环境检测），
+        // 但 notify / PendingIntent 抓取只在主进程安装。
         if ("com.tencent.mobileqq".equals(pkg) || "com.tencent.mm".equals(pkg)) {
-            log(Log.WARN, TAG, "target app loaded: " + pkg + " -> hooking notify");
+            String proc = detectHostProcess();
+            boolean mainProc = pkg.equals(proc);
+            log(Log.WARN, TAG, "target app loaded: " + pkg + " proc=" + proc + " main=" + mainProc);
 
-            // QQ 发送通道：等 AppRuntime 就绪后起本地 socket 服务。
-            // 只在该包真正 loaded 时启动；主进程过滤在 QQEntry 里做。
-            if ("com.tencent.mobileqq".equals(pkg)) {
-                // v2.17：先装环境伪装，再启动 QQEntry / 通知 hook。QQ 启动早期就会做环境探测，
-                // EnvSpoof 越早生效越好；实测原先比 QTool 早约 0.7s，这里再提前到包加载第一步。
-                try {
-                    com.islandrelay.EnvSpoof.setXposedInterface(this);
-                    com.islandrelay.EnvSpoof.setHostClassLoader(param.getDefaultClassLoader());
-                    com.islandrelay.EnvSpoof.install();
-                } catch (Throwable t) {
-                    log(Log.ERROR, TAG, "EnvSpoof install fail: " + t);
-                }
+            // v2.17：先装环境伪装，再启动 QQEntry / 通知 hook。QQ 启动早期就会做环境探测，
+            // EnvSpoof 越早生效越好；实测原先比 QTool 早约 0.7s，这里再提前到包加载第一步。
+            try {
+                com.islandrelay.EnvSpoof.setXposedInterface(this);
+                com.islandrelay.EnvSpoof.setHostClassLoader(param.getDefaultClassLoader());
+                com.islandrelay.EnvSpoof.install();
+            } catch (Throwable t) {
+                log(Log.ERROR, TAG, "EnvSpoof install fail: " + t);
+            }
+
+            if ("com.tencent.mobileqq".equals(pkg) && mainProc) {
                 try {
                     com.islandrelay.qqsend.QQEntry.boot(pkg, param.getDefaultClassLoader());
                 } catch (Throwable t) {
                     log(Log.ERROR, TAG, "QQEntry.boot fail: " + t);
                 }
-                hookPendingIntent(pkg, param.getDefaultClassLoader());
             }
 
-            hookNotifyTopLevel(pkg, param.getDefaultClassLoader());
+            if (mainProc) {
+                // notify / PendingIntent hook 只装一次（CAS 守卫）。
+                if (sNotifyHooked.compareAndSet(false, true)) {
+                    hookPendingIntent(pkg, param.getDefaultClassLoader());
+                    hookNotifyTopLevel(pkg, param.getDefaultClassLoader());
+                }
+            } else {
+                log(Log.INFO, TAG, "subprocess " + proc + " -> EnvSpoof only (no notify hook)");
+            }
         }
 
         log(Log.INFO, TAG, "package loaded: " + pkg);
@@ -999,6 +1014,49 @@ public final class IslandRelayModule extends XposedModule {
                     }
                     // goAsync 延长广播生命周期：避免 onReceive 返回后后台线程被降优先级/挂起。
                     final PendingResult pending = goAsync();
+                    if (ReplyKeys.ACTION_REPLY_EXEC.equals(intent.getAction())) {
+                        // app 主动请求 SystemUI 代发一次回复：原生 RemoteInput 优先，
+                        // 失败再走 SystemUI 自己的内核 socket；两条都失败才回执 ERR。
+                        final android.content.Context cx = c;
+                        final android.content.Intent it = intent;
+                        Thread t = new Thread(() -> {
+                            String status = ReplyKeys.STATUS_ERR;
+                            String reason = "";
+                            String reqId = null;
+                            try {
+                                reqId = it.getStringExtra(ReplyKeys.EXTRA_REQUEST_ID);
+                                String pkg = it.getStringExtra(ReplyKeys.EXTRA_PKG);
+                                int nid = it.getIntExtra(ReplyKeys.EXTRA_ID, 0);
+                                String tag = it.getStringExtra(ReplyKeys.EXTRA_TAG);
+                                String conv = it.getStringExtra(ReplyKeys.EXTRA_CONV);
+                                String hint = it.getStringExtra(ReplyKeys.EXTRA_HINT);
+                                int chatType = it.getIntExtra(ReplyKeys.EXTRA_CHAT_TYPE, 0);
+                                String text = it.getStringExtra("text");
+                                if (text == null || text.trim().isEmpty()) {
+                                    reason = "empty-text";
+                                } else {
+                                    String body = text.trim();
+                                    if (sendNativeForNotification(cx, pkg, nid, tag, body)) {
+                                        status = ReplyKeys.STATUS_OK_NATIVE;
+                                    } else if ("com.tencent.mobileqq".equals(pkg)
+                                            && sysuiKernelSend(cx, conv, body, hint, nid)) {
+                                        status = ReplyKeys.STATUS_OK_KERNEL;
+                                    } else {
+                                        reason = "no-native-and-kernel";
+                                    }
+                                }
+                            } catch (Throwable e) {
+                                reason = "exception:" + e.getClass().getSimpleName();
+                                log(Log.WARN, TAG, "reply exec fail: " + e);
+                            } finally {
+                                replyDone(cx, reqId, status, reason);
+                                if (pending != null) pending.finish();
+                            }
+                        });
+                        t.setDaemon(true);
+                        t.start();
+                        return;
+                    }
                     if (ReplyKeys.ACTION_REPLY_RESULT.equals(intent.getAction())) {
                         // Socket 不能在主线程，必须丢到后台线程；处理完再打日志。
                         final android.content.Context cx = c;
@@ -1050,6 +1108,7 @@ public final class IslandRelayModule extends XposedModule {
             android.content.IntentFilter f = new android.content.IntentFilter(
                     "com.islandrelay.SYSUI_SEND");
             f.addAction(ReplyKeys.ACTION_REPLY_RESULT);
+            f.addAction(ReplyKeys.ACTION_REPLY_EXEC);
             ctx.registerReceiver(r, f, android.content.Context.RECEIVER_EXPORTED);
             log(Log.INFO, TAG, "sysui send receiver registered");
         } catch (Throwable t) {
@@ -1084,11 +1143,12 @@ public final class IslandRelayModule extends XposedModule {
                 if (act != null && act.equals(ReplyKeys.ACTION_REPLY_RESULT) && !"com.tencent.mobileqq".equals(intent.getStringExtra("pkg"))) {
                     return false;
                 }
-                String raw = intent.getStringExtra("text");
+            String raw = intent.getStringExtra("text");
                 if (raw != null && !raw.trim().isEmpty()) {
                     Log.i(TAG, "sysui direct: reply payload id=" + id
                             + " textLen=" + ReplySenderShorten(raw, 10000).length());
-                    return sysuiKernelSend(ctx, conv, raw.trim(), hint, id);
+                    return sysuiReplyNativeFirst(ctx, pkg, id, intent.getStringExtra(ReplyKeys.EXTRA_TAG),
+                            conv, hint, raw.trim());
                 }
                 return false;
             }
@@ -1097,16 +1157,98 @@ public final class IslandRelayModule extends XposedModule {
             String t = text.toString().trim();
             Log.i(TAG, "sysui direct: reply payload id=" + id
                     + " textLen=" + t.length());
-            return sysuiKernelSend(ctx, conv, t, hint, id);
+            return sysuiReplyNativeFirst(ctx, pkg, id, intent.getStringExtra(ReplyKeys.EXTRA_TAG),
+                    conv, hint, t);
         } catch (Throwable t) {
             Log.w(TAG, "sysui direct reply fail: " + t);
             return false;
         }
     }
 
+    /**
+     * 回复投递的统一入口：官方 RemoteInput 优先，失败才降级到 QQ 内核 socket。
+     *
+     * 这样从通知动作进入的回复也走官方通道，避免无条件裸调 IKernelMsgService.sendMsg
+     * 那种与无头协议机器人重叠的行为特征。
+     */
+    private boolean sysuiReplyNativeFirst(Context ctx, String pkg, int notifId, String tag,
+                                          String conv, String hint, String text) {
+        if (sendNativeForNotification(ctx, pkg, notifId, tag, text)) {
+            Log.i(TAG, "sysui direct: delivered via native RemoteInput");
+            return true;
+        }
+        if (!"com.tencent.mobileqq".equals(pkg)) return false;
+        Log.i(TAG, "sysui direct: native miss, falling back to QQ kernel");
+        return sysuiKernelSend(ctx, conv, text, hint, notifId);
+    }
+
     private static String ReplySenderShorten(String s, int n) {
         if (s == null) return "";
         return s.length() <= n ? s : s.substring(0, n) + "…";
+    }
+
+    /**
+     * 只走通知自带的原生 RemoteInput（官方通道），不碰 QQ 内核。
+     *
+     * 查找顺序：按 key 精确命中 → pkg/latest → 重新枚举 NLS 活动通知再取一次。
+     * 只有「非我方注入、有 actionIntent、带 RemoteInput」的 action 才算原生通道；
+     * send() 正常返回即视为官方受理，调用方不得再发一次内核消息（避免重复/串会话）。
+     */
+    private boolean sendNativeForNotification(Context ctx, String pkg, int notifId, String tag, String text) {
+        if (pkg == null || text == null || text.isEmpty()) return false;
+        Notification.Action[] cached = recallActions(pkg + "/" + notifId + "/" + tag);
+        if (cached == null || cached.length == 0) cached = recallActions(pkg + "/latest");
+        if (cached == null || cached.length == 0) {
+            refreshFromActive(pkg);
+            cached = recallActions(pkg + "/" + notifId + "/" + tag);
+            if (cached == null || cached.length == 0) cached = recallActions(pkg + "/latest");
+        }
+        if (cached == null || cached.length == 0) {
+            log(Log.WARN, TAG, "native reply: no actions pkg=" + pkg);
+            return false;
+        }
+        for (Notification.Action a : cached) {
+            if (a == null || a.actionIntent == null) continue;
+            if (isOurs(a, pkg)) continue;
+            RemoteInput[] ris;
+            try {
+                ris = a.getRemoteInputs();
+            } catch (Throwable t) {
+                continue;
+            }
+            if (ris == null || ris.length == 0) continue;
+            try {
+                android.content.Intent fillIn = new android.content.Intent();
+                android.os.Bundle results = new android.os.Bundle();
+                for (RemoteInput ri : ris) results.putCharSequence(ri.getResultKey(), text);
+                RemoteInput.addResultsToIntent(ris, fillIn, results);
+                a.actionIntent.send(ctx, 0, fillIn);
+                log(Log.INFO, TAG, "native reply SENT key=" + ris[0].getResultKey()
+                        + " pkg=" + pkg + " textLen=" + text.length());
+                return true;
+            } catch (Throwable t) {
+                log(Log.WARN, TAG, "native reply send fail: " + t);
+            }
+        }
+        log(Log.WARN, TAG, "native reply: no usable native action pkg=" + pkg);
+        return false;
+    }
+
+    /** 回执给 app（ReplyResultReceiver 之外的独立结果通道，避免与入站回复混淆）。 */
+    private static void replyDone(Context ctx, String requestId, String status, String reason) {
+        try {
+            android.content.Intent i = new android.content.Intent(ReplyKeys.ACTION_REPLY_DONE);
+            i.setPackage("com.islandrelay");
+            i.putExtra(ReplyKeys.EXTRA_REQUEST_ID, requestId);
+            i.putExtra(ReplyKeys.EXTRA_STATUS, status);
+            i.putExtra(ReplyKeys.EXTRA_REASON, reason == null ? "" : reason);
+            if (sChannelToken != null) i.putExtra("auth_token", sChannelToken);
+            ctx.sendBroadcast(i);
+            Log.i(TAG, "reply done req=" + (requestId == null ? "-" : requestId.length())
+                    + " status=" + status + " reason=" + reason);
+        } catch (Throwable t) {
+            Log.w(TAG, "replyDone fail: " + t);
+        }
     }
 
     /**
@@ -1402,19 +1544,34 @@ public final class IslandRelayModule extends XposedModule {
     /**
      * 判断一个 action 是不是「我们补丁注入的假通道」。
      *
-     * 真实环境里 action 的创建者有三种：
-     *   1. 通知应用自己（QQ）            → 微信/QQ 不提供
-     *   2. ROM 通知服务（ColorOS）      → com.oplus.notificationmanager，合法
-     *   3. 我们的补丁（在 systemui 里） → com.android.systemui，假的
+     * v2.20 修正：旧实现用「creator == com.android.systemui」当唯一判据，会把 ColorOS
+     * 自己给通知加的「浮窗回复」也误判成我们的注入（实测日志：
+     *   [0]title=浮窗回复 ri=0 intent=ok creator=com.android.systemui MINE
+     *   [1]title=回复     ri=1 intent=ok creator=com.tencent.mobileqq）
+     * 结果既跳过了 ROM 的合法 action，也让原生通道永远命中不了。
      *
-     * 只能排除第三种。用「创建者 == systemui」作为唯一判据，
-     * 因为 getBroadcast 是在 systemui 进程里调的，PendingIntent 的 uid 就是 systemui。
+     * 现在的判据按可靠度排序：
+     *   1. RemoteInput 的 resultKey 等于本模块的 RESULT_KEY —— 精确且几乎不可能撞车；
+     *   2. 兜底：无 RemoteInput 且 creator 为 systemui 且标题就是我们的 REPLY_LABEL。
      */
     private static boolean isOurs(Notification.Action a, String ownerPkg) {
-        if (a == null || a.actionIntent == null) return false;
+        if (a == null) return false;
+        try {
+            RemoteInput[] ris = a.getRemoteInputs();
+            if (ris != null) {
+                for (RemoteInput ri : ris) {
+                    if (ri != null && ReplyKeys.RESULT_KEY.equals(ri.getResultKey())) return true;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        if (a.actionIntent == null) return false;
         try {
             String cp = a.actionIntent.getCreatorPackage();
-            return "com.android.systemui".equals(cp);
+            if (!"com.android.systemui".equals(cp)) return false;
+            // systemui 创建的、没有我们 resultKey 的 action：只有当标题就是我们的注入标题时
+            // 才排除，避免把 ColorOS 的「浮窗回复」当成自己人。
+            return a.title != null && REPLY_LABEL.contentEquals(a.title);
         } catch (Throwable t) {
             return false;
         }

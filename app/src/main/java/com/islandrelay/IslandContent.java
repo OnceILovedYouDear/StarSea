@@ -106,7 +106,7 @@ public final class IslandContent {
             }
             // 同会话新消息：更新内容并累加计数
             // 注意：QQ 会复用通知 id（512/515/516）给不同会话，若标题/正文变化，
-            // 必须清掉旧的 resolvedUid 并按新 postedAt 重新锁定，否则同名的另一个会话
+            // 清掉旧的 resolvedUid（旧版本在 ingest 阶段预取；v2.20 起只在兜底时解析），否则同名的另一个会话
             // 会沿用上一次锁定的 peerUid 发错人。
             old.body = clip(p.text, MAX_BODY);
             old.title = clip(p.title, MAX_TITLE);
@@ -120,7 +120,6 @@ public final class IslandContent {
             old.resolvedTitle = null;
             Log.i(TAG, "ingest update " + activityId + " count=" + old.count);
             push(old);
-            resolveTopAsync(old);
             return;
         }
 
@@ -144,9 +143,9 @@ public final class IslandContent {
         enforceCap(activityId);
         push(it);
 
-        // QQ 通知本身不带 peerUid：通知到达瞬间向 QQ 内核查「该名字当前最近会话」，
-        // 带 postedAt 按 lastTime 最接近锁定；重名时靠这个区分正确的人。
-        resolveTopAsync(it);
+        // 不在通知到达时预取最近会话：官方 RemoteInput 通道不需要 peerUid，
+        // 只有真正落到内核兜底时才在提交阶段单次解析（v2.20 起）。
+        // 这样可以避免每条通知都触发一次内核查询与 QQ 解冻。
 
         // 如果回复先于通知 ingest 到达（app 刚启动/NLS 晚到），现在补发
         String pending = pendingReplies.remove(activityId);
@@ -162,45 +161,6 @@ public final class IslandContent {
             Log.i(TAG, "replay pending reply " + activityId);
             onSubmit(activityId, pText, pConv, pHint, pChat);
         }
-    }
-
-    /** 通知到达（或同 id 更新）时后台向 QQ 内核查最近会话，按正文 + postedAt 锁定重名会话。 */
-    private void resolveTopAsync(final Item it) {
-        if (it == null || !"com.tencent.mobileqq".equals(it.pkg)
-                || it.title == null || it.title.isEmpty()) return;
-        final String titleSnap = it.title;
-        final long postedAtSnap = it.postedAt;
-        final String bodySnap = it.body;
-        final int notifIdSnap = it.notifId;
-        final String idSnap = it.activityId;
-        bridge.bg().post(() -> {
-            try {
-                String[] r = QqSocketSender.resolveTop(titleSnap, postedAtSnap, bodySnap, notifIdSnap);
-                if (r != null && r.length >= 2) {
-                    boolean confident = r.length < 3 || "1".equals(r[2]);
-                    if (!confident) {
-                        // 低置信（时间窗内无匹配、仅按历史差值兜底）：不写入锁定，
-                        // 等用户提交时缓存已刷新再同步补查，避免锁到错误的人。
-                        Log.i(TAG, "resolvedTop postedAt=" + postedAtSnap
-                                + " low-confidence uid=" + r[1] + ", defer to submit");
-                        return;
-                    }
-                    synchronized (IslandContent.this) {
-                        // 锁定返回时如果该 id 已被新会话覆盖（title/body 变了），丢弃旧结果
-                        Item cur = items.get(idSnap);
-                        if (cur == null || !titleSnap.equals(cur.title)
-                                || cur.postedAt != postedAtSnap
-                                || !eq(bodySnap, cur.body)) return;
-                        cur.resolvedUid = r[1];
-                        try { cur.resolvedType = Integer.parseInt(r[0]); } catch (Throwable ignored) {}
-                        cur.resolvedTitle = titleSnap;
-                    }
-                    Log.i(TAG, "resolvedTop postedAt=" + postedAtSnap
-                            + " bodyLen=" + (bodySnap == null ? 0 : bodySnap.length())
-                            + " -> chatType=" + r[0] + " uid=" + r[1]);
-                }
-            } catch (Throwable ignored) {}
-        });
     }
 
     /** 星流只允许 3 条并发；超出淘汰最旧的并通知宿主收起。 */
@@ -321,33 +281,11 @@ public final class IslandContent {
                         resolvedType = it.resolvedType;
                     }
                 }
-                // 发送前总是向 QQ 内核重新解析一次目标会话：
-                // 优先按通知正文与最近会话摘要比对，其次按时间窗（3s）；
-                // 只有在无法高置信解析时才回落 ingest 时锁定的 resolvedUid。
-                if ("com.tencent.mobileqq".equals(it.pkg)) {
-                    String[] r = QqSocketSender.resolveTop(useConv, it.postedAt, it.body, it.notifId);
-                    boolean confident = r != null && r.length >= 2
-                            && (r.length < 3 || "1".equals(r[2]));
-                    if (confident) {
-                        resolvedUid = r[1];
-                        try { resolvedType = Integer.parseInt(r[0]); } catch (Throwable ignored) {}
-                        synchronized (IslandContent.this) {
-                            it.resolvedUid = resolvedUid;
-                            it.resolvedType = resolvedType;
-                            it.resolvedTitle = useConv;
-                        }
-                        Log.i(TAG, "submit resolveTop fresh chatType="
-                                + resolvedType + " uid=" + resolvedUid);
-                    } else if (resolvedUid == null && r != null && r.length >= 2) {
-                        resolvedUid = r[1];
-                        try { resolvedType = Integer.parseInt(r[0]); } catch (Throwable ignored) {}
-                        Log.i(TAG, "submit resolveTop low-conf chatType="
-                                + resolvedType + " uid=" + resolvedUid);
-                    }
-                }
-                Log.i(TAG, "submit resolvedUid=" + resolvedUid + " resolvedType=" + resolvedType
-                        + " resolvedTitleLen=" + (resolvedUid == null || it.resolvedTitle == null
-                                ? 0 : it.resolvedTitle.length()));
+                // 先走官方 RemoteInput（ReplySender 内部），失败才需要内核 peerUid。
+                // 这里不再无脑预解析：省掉每条约会触发一次的最近会话轮询与解冻。
+                Log.i(TAG, "submit target pkg=" + it.pkg + " convLen="
+                        + (useConv == null ? 0 : useConv.length())
+                        + " hintLen=" + (useHint == null ? 0 : useHint.length()));
                 ok = ReplySender.sendReply(
                         bridge.context(), it.notification, it.pkg, t, useConv, useHint, useChatType,
                         resolvedUid, resolvedType);

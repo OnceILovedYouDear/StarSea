@@ -72,6 +72,7 @@
             android:exported="true">
             <intent-filter>
                 <action android:name="com.islandrelay.action.REPLY_RESULT" />
+                <action android:name="com.islandrelay.action.REPLY_DONE" />
             </intent-filter>
         </receiver>
 

@@ -96,9 +96,15 @@ final class QqSocketSender {
         Log.i(TAG, "qqsend: chatType=1 peerLen=" + c.length() + " resp=" + line);
         if (line != null && line.startsWith("OK")) return true;
 
-        Log.i(TAG, "qqsend: chatType=1 failed, wake and retry once");
+        // 受控重试：一次解冻 + 一次重发，且同一个 QQ 进程内 30s 内不重复解冻，
+        // 避免频繁写 wake_qq 造成 Wtlogin / MSF 心跳反复闪断。
+        if (!wakeAllowed()) {
+            Log.i(TAG, "qqsend: wake suppressed by cooldown");
+            return false;
+        }
+        Log.i(TAG, "qqsend: chatType=1 failed, wake once and retry");
         wakeQq();
-        waitAlive(6000);
+        waitAlive(4000);
         line = rootTalk(req, 10, 8);
         Log.i(TAG, "qqsend: retry resp=" + line);
         if (line != null && line.startsWith("OK")) return true;
@@ -107,7 +113,19 @@ final class QqSocketSender {
         return false;
     }
 
-    /** 等 QQ 内核恢复响应（每 200ms 探活，最多 maxMs）。 */
+    /** 上次解冻时间：解冻是重操作，30s 内不重复触发。 */
+    private static volatile long sLastWakeAt;
+
+    private static final long WAKE_COOLDOWN_MS = 30_000L;
+
+    private static synchronized boolean wakeAllowed() {
+        long now = System.currentTimeMillis();
+        if (now - sLastWakeAt < WAKE_COOLDOWN_MS) return false;
+        sLastWakeAt = now;
+        return true;
+    }
+
+    /** 等 QQ 内核恢复响应（每 400ms 探活，最多 maxMs）。 */
     private static void waitAlive(long maxMs) {
         long deadline = System.currentTimeMillis() + maxMs;
         while (System.currentTimeMillis() < deadline) {
@@ -115,7 +133,7 @@ final class QqSocketSender {
                 Log.i(TAG, "qqsend: QQ kernel alive after wake");
                 return;
             }
-            sleep(200);
+            sleep(400);
         }
         Log.w(TAG, "qqsend: waitAlive timeout");
     }
@@ -151,13 +169,11 @@ final class QqSocketSender {
 
     static String[] resolveTop(String name, long postedAt, String text, int notifId) {
         if (name == null || name.trim().isEmpty()) return null;
+        // 解析会话不再自动解冻 QQ：TOP 只是查询，为它唤醒 QQ 会制造额外的心跳闪断。
+        // 需要解冻时由发送路径（send）显式触发一次受控 wake。
         if (!alive()) {
-            wakeQq();
-            waitAlive(4000);
-            if (!alive()) {
-                Log.w(TAG, "qqsend: TOP abort, QQ still frozen");
-                return null;
-            }
+            Log.i(TAG, "qqsend: TOP skipped, QQ kernel not responding (no wake for query)");
+            return null;
         }
         String clean = name.trim().replace("\t", "").replace("\n", "");
         String b64 = "";

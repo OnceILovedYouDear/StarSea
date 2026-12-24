@@ -15,6 +15,26 @@ public final class ReplyKeys {
     /** systemui 侧补丁回投结果用的广播 action。 */
     public static final String ACTION_REPLY_RESULT = "com.islandrelay.action.REPLY_RESULT";
 
+    /** app → systemui：请 systemui 执行一次回复（原生 RemoteInput 优先，失败再内核兜底）。 */
+    public static final String ACTION_REPLY_EXEC = "com.islandrelay.action.REPLY_EXEC";
+
+    /** systemui → app：回复执行结果回执（携带 requestId 与 status）。 */
+    public static final String ACTION_REPLY_DONE = "com.islandrelay.action.REPLY_DONE";
+
+    /** 回执/请求关联 id，用于把异步结果对回到具体的岛卡片。 */
+    public static final String EXTRA_REQUEST_ID = "request_id";
+
+    /** 回执状态：OK_NATIVE / OK_KERNEL / ERR。 */
+    public static final String EXTRA_STATUS = "status";
+
+    /** 回执补充原因（如 native-miss / kernel-fail），仅用于日志与诊断。 */
+    public static final String EXTRA_REASON = "reason";
+
+    /** 状态常量。 */
+    public static final String STATUS_OK_NATIVE = "OK_NATIVE";
+    public static final String STATUS_OK_KERNEL = "OK_KERNEL";
+    public static final String STATUS_ERR = "ERR";
+
     /** 回投结果里携带来源包的 extra key。 */
     public static final String EXTRA_PKG = "pkg";
 

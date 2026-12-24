@@ -200,8 +200,9 @@ final class RecentProbe {
      *   2) 轮询超时（2.5s）仍无接近者 → 取 lastTime 最大者，其次列表第一条
      */
     static final long MATCH_WINDOW_MS = 3_000L;
-    static final long POLL_TOTAL_MS = 3_000L;
-    static final long POLL_INTERVAL_MS = 250L;
+    /** v2.20：不再 250ms×12 轮询；单次查询的回调等待上限。 */
+    static final long POLL_TOTAL_MS = 800L;
+    static final long POLL_INTERVAL_MS = 200L;
 
     /** findTop 的结果包装：entry + 是否高置信度（正文命中 / 时间窗口内 / 唯一候选）。 */
     static final class TopResult {

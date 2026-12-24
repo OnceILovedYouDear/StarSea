@@ -19,6 +19,9 @@ final class ReplySender {
 
     private static final String TAG = "IslandRelay";
 
+    /** 等 SystemUI 回执的上限：原生发送通常 <1s，内核在 Hans 冻结窗口内最长到 8s。 */
+    private static final long REPLY_WAIT_MS = 12_000L;
+
     private ReplySender() {}
 
     static boolean sendReply(Context ctx, Notification n, String pkg, String text) {
@@ -38,22 +41,30 @@ final class ReplySender {
                              String peerHint, int chatTypeHint, String resolvedUid, int resolvedType) {
         if (text == null || text.isEmpty()) return false;
 
-        // 0) QQ 内核直发（全自动，无人工中间步骤）
-        //    只在目标包是 QQ 时走这条。会话名用通知标题，内核侧做严格解析与校验。
+        // 0) QQ：官方 RemoteInput 优先，失败自动降级内核直发（仍全自动，无人工步骤）
+        //    官方通道与真实客户端一致；内核只作为官方不可用时的兜底。
         if ("com.tencent.mobileqq".equals(pkg)) {
             if (convTitle == null || convTitle.trim().isEmpty()) {
                 Log.w(TAG, "reply QQ rejected: empty conversation title");
                 return false;
             }
-            if (QqSocketSender.send(convTitle, text, peerHint, chatTypeHint, resolvedUid, resolvedType)) {
-                Log.i(TAG, "reply via QQ kernel ok convLen=" + convTitle.length()
-                        + " hintLen=" + (peerHint == null ? 0 : peerHint.length())
-                        + " resolvedUidLen=" + (resolvedUid == null ? 0 : resolvedUid.length()));
+            String st = ReplyProbe.requestSysuiReply(ctx, pkg, 0, null, convTitle, peerHint,
+                    chatTypeHint, text, REPLY_WAIT_MS);
+            if (ReplyKeys.STATUS_OK_NATIVE.equals(st)) {
+                Log.i(TAG, "reply via native RemoteInput ok");
                 return true;
             }
-            // 不回落到剪贴板/打开 QQ/无障碍输入：岛内回复必须由模块自行完成，
-            // 失败交给岛内 UI 提示用户重试。
-            Log.w(TAG, "reply via QQ kernel failed, no manual fallback");
+            if (ReplyKeys.STATUS_OK_KERNEL.equals(st)) {
+                Log.i(TAG, "reply via sysui-side QQ kernel ok");
+                return true;
+            }
+            // SystemUI 两条通道都不可用：本进程再试一次内核直发。
+            if (QqSocketSender.send(convTitle, text, peerHint, chatTypeHint, resolvedUid, resolvedType)) {
+                Log.i(TAG, "reply via app-side QQ kernel ok convLen=" + convTitle.length()
+                        + " hintLen=" + (peerHint == null ? 0 : peerHint.length()));
+                return true;
+            }
+            Log.w(TAG, "reply all automatic paths failed, no manual fallback");
             return false;
         }
 

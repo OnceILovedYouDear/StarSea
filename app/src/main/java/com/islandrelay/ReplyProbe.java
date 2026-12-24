@@ -161,6 +161,79 @@ final class ReplyProbe {
         }
     }
 
+    /**
+     * 请 SystemUI 执行一次回复并等待真实结果。
+     *
+     * 与 sendViaSystemUi 的区别：这里会阻塞到 SystemUI 回执（原生 RemoteInput 成功、
+     * 内核兜底成功、或失败），调用方据此决定是否在岛内显示成功，不再"广播发出即成功"。
+     *
+     * @return {@link ReplyKeys#STATUS_OK_NATIVE} / {@link ReplyKeys#STATUS_OK_KERNEL} /
+     *         {@link ReplyKeys#STATUS_ERR}；超时返回 {@link ReplyKeys#STATUS_ERR}（reason=timeout）
+     */
+    static String requestSysuiReply(Context ctx, String pkg, int notifId, String notifTag,
+                                    String conv, String hint, int chatType, String text,
+                                    long timeoutMs) {
+        if (ctx == null || pkg == null || text == null || text.isEmpty()) return ReplyKeys.STATUS_ERR;
+        final String requestId = java.util.UUID.randomUUID().toString();
+        final Pending pending = new Pending();
+        sPending.put(requestId, pending);
+        try {
+            android.content.Intent i = new android.content.Intent(ReplyKeys.ACTION_REPLY_EXEC);
+            i.setPackage("com.android.systemui");
+            i.putExtra("pkg", pkg);
+            i.putExtra(ReplyKeys.EXTRA_ID, notifId);
+            i.putExtra(ReplyKeys.EXTRA_TAG, notifTag);
+            i.putExtra(ReplyKeys.EXTRA_CONV, conv == null ? "" : conv);
+            i.putExtra(ReplyKeys.EXTRA_HINT, hint == null ? "" : hint);
+            i.putExtra(ReplyKeys.EXTRA_CHAT_TYPE, chatType);
+            i.putExtra(ReplyKeys.EXTRA_REQUEST_ID, requestId);
+            i.putExtra("text", text);
+            String tok = ChannelAuth.get(ctx);
+            if (tok != null) i.putExtra("auth_token", tok);
+            ctx.sendBroadcast(i);
+            Log.i(TAG, "asked systemui to exec reply req=" + requestId.substring(0, 8)
+                    + " pkg=" + pkg + " id=" + notifId + " textLen=" + text.length());
+
+            boolean done = pending.latch.await(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS);
+            if (!done) {
+                Log.w(TAG, "reply exec timeout req=" + requestId.substring(0, 8));
+                return ReplyKeys.STATUS_ERR;
+            }
+            return pending.status;
+        } catch (Throwable t) {
+            Log.w(TAG, "requestSysuiReply fail: " + t);
+            return ReplyKeys.STATUS_ERR;
+        } finally {
+            sPending.remove(requestId);
+        }
+    }
+
+    /** 在途请求：requestId → 等待中的结果。 */
+    private static final class Pending {
+        final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
+        volatile String status = ReplyKeys.STATUS_ERR;
+    }
+
+    private static final java.util.concurrent.ConcurrentHashMap<String, Pending> sPending =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    /**
+     * 由 ReplyResultReceiver 转发过来的 SystemUI 回执。
+     * 没有匹配的 requestId（例如迟到的重复回执）时静默忽略。
+     */
+    static void deliverDone(String requestId, String status, String reason) {
+        if (requestId == null) return;
+        Pending p = sPending.get(requestId);
+        if (p == null) {
+            Log.i(TAG, "reply done (no waiter) status=" + status + " reason=" + reason);
+            return;
+        }
+        if (status != null) p.status = status;
+        Log.i(TAG, "reply done req=" + requestId.substring(0, Math.min(8, requestId.length()))
+                + " status=" + status + " reason=" + reason);
+        p.latch.countDown();
+    }
+
     static boolean sendToNotification(Context ctx, Notification n, String text) {
         if (n == null || text == null || text.isEmpty()) return false;
         Notification.Action[] as = n.actions;

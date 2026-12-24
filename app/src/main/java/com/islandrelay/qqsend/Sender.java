@@ -422,29 +422,7 @@ public final class Sender {
             String byRecent = resolveFromRecent(kernelService, peer);
             if (isValidPeerUid(1, byRecent)) return byRecent;
 
-            // 2) 好友列表（QRoute.api 拿 IMsgUtilApi/IFriendsInfoService 的方式）
-            Object friends = qrouteApi("com.tencent.qqnt.ntrelation.friendsinfo.api.IFriendsInfoService");
-            if (friends != null) {
-                for (Method m : friends.getClass().getMethods()) {
-                    if (!"getAllFriend".equals(m.getName()) || m.getParameterCount() != 1) continue;
-                    try {
-                        Object list = m.invoke(friends, "");
-                        if (!(list instanceof Iterable)) break;
-                        for (Object fi : (Iterable<?>) list) {
-                            String uid = str(fi, "getUid");
-                            String nick = str(fi, "getNick");
-                            String remark = str(fi, "getRemark");
-                            if (uid == null) continue;
-                            if ((peer.equals(remark) || peer.equals(nick)) && isValidPeerUid(1, uid)) {
-                                Log.i(TAG, "friend match " + peer + " -> " + uid);
-                                return uid;
-                            }
-                        }
-                    } catch (Throwable ignored) {
-                    }
-                    break;
-                }
-            }
+            // 2) 不再遍历全量好友列表（getAllFriend）：一次回复不该拉整条关系链。
 
             Log.w(TAG, "not resolved, fail-closed (no raw peer fallback) peerLen=" + peer.length());
             return null;

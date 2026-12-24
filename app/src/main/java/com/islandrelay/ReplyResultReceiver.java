@@ -25,6 +25,19 @@ public final class ReplyResultReceiver extends BroadcastReceiver {
     @Override
     public void onReceive(Context ctx, Intent intent) {
         if (intent == null) return;
+
+        // SystemUI 回复执行回执：交给等待中的请求，不进入入站回复流程。
+        if (ReplyKeys.ACTION_REPLY_DONE.equals(intent.getAction())) {
+            if (!isTrusted(ctx, intent)) {
+                Log.w(TAG, "reply done: reject untrusted sender");
+                return;
+            }
+            ReplyProbe.deliverDone(intent.getStringExtra(ReplyKeys.EXTRA_REQUEST_ID),
+                    intent.getStringExtra(ReplyKeys.EXTRA_STATUS),
+                    intent.getStringExtra(ReplyKeys.EXTRA_REASON));
+            return;
+        }
+
         if (!ReplyKeys.ACTION_REPLY_RESULT.equals(intent.getAction())) return;
 
         if (!isTrusted(ctx, intent)) {
