@@ -201,8 +201,11 @@ final class ReplyProbe {
 
             boolean done = pending.latch.await(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS);
             if (!done) {
-                Log.w(TAG, "reply exec timeout req=" + requestId.substring(0, 8));
-                return ReplyKeys.STATUS_ERR;
+                // v2.28：超时 != 失败。SystemUI 可能已经把消息发出去了，只是回执广播
+                // 被 ColorOS 冻结/挂起没送回来。返回 UNKNOWN 让调用方不要补发，
+                // 否则会造成同一条消息发两次。
+                Log.w(TAG, "reply exec timeout (outcome unknown) req=" + requestId.substring(0, 8));
+                return ReplyKeys.STATUS_UNKNOWN;
             }
             return pending.status;
         } catch (Throwable t) {

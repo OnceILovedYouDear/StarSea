@@ -35,6 +35,13 @@ public final class ReplyKeys {
     public static final String STATUS_OK_KERNEL = "OK_KERNEL";
     public static final String STATUS_ERR = "ERR";
 
+    /**
+     * v2.28：发出了请求但没等到回执（超时/广播被冻结挂起）——
+     * 「不确定对方发没发」。与 ERR 的关键区别：ERR 表示确认没发，可以安全补发；
+     * UNKNOWN 可能已经发出去了，再补发就是重复消息，必须当作失败上抛让用户重试。
+     */
+    public static final String STATUS_UNKNOWN = "UNKNOWN";
+
     /** 回投结果里携带来源包的 extra key。 */
     public static final String EXTRA_PKG = "pkg";
 

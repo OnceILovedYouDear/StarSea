@@ -72,7 +72,14 @@ final class ReplySender {
                 Log.i(TAG, "reply via sysui-side QQ kernel ok");
                 return true;
             }
-            // SystemUI 两条通道都不可用：本进程再试一次内核直发。
+            // v2.28：UNKNOWN = 请求已发出但没等到回执（超时/广播被冻结挂起）。
+            // 这时 SystemUI 可能已经发出去了，绝不能补发，否则重复。
+            // 直接按失败上抛，岛内显示「可能未送达，请检查后重试」。
+            if (ReplyKeys.STATUS_UNKNOWN.equals(st)) {
+                Log.w(TAG, "reply outcome unknown (timeout), skip kernel fallback to avoid duplicate");
+                return false;
+            }
+            // SystemUI 两条通道都确认不可用（STATUS_ERR）：本进程再试一次内核直发，安全。
             if (QqSocketSender.send(convTitle, text, peerHint, chatTypeHint, resolvedUid, resolvedType, notifId)) {
                 Log.i(TAG, "reply via app-side QQ kernel ok convLen=" + convTitle.length()
                         + " hintLen=" + (peerHint == null ? 0 : peerHint.length()));
