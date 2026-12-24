@@ -19,8 +19,9 @@ jobs:
 
       # v2.29: cache Gradle deps. Speeds up runs and means a transient mirror 5xx
       # does not force a full re-download from zero every time.
+      # v5 targets Node 24 - v4 still runs on the deprecated Node 20 runtime.
       - name: Cache Gradle
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: |
             ~/.gradle/caches
