@@ -21,16 +21,10 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 
 /**
- * 回复面板。
+ * 底部弹出回复面板 Activity。
  *
- * 为什么不用浮层，而是 Activity：
- *   星流岛窗口是 STATUS_BAR_SUB_PANEL / mBaseLayer=181000（在 systemui 里），
- *   普通 app 的 TYPE_APPLICATION_OVERLAY 只有 111000，压不过它。
- *   岛只占顶部 164px，所以面板走底部弹出 Activity —— 视觉上和岛连成一体，
- *   又不去抢岛的顶部区域。这是与星流共存的唯一干净做法。
- *
- * 视觉复刻星流：圆角、强调色、深色底全部来自 {@link IslandTheme}，
- * 而 IslandTheme 读的是星流自己的 feature_status_style。
+ * 使用本应用内置的 {@link IslandTheme#defaults(Context)} 样式直接渲染，
+ * 零 Root 调用，不读取任何宿主或第三方应用的私有配置。
  */
 public final class ReplyPanelActivity extends Activity {
 
@@ -38,15 +32,10 @@ public final class ReplyPanelActivity extends Activity {
 
     private String activityId;
     private IslandTheme theme;
-    private float density;
-    private LinearLayout panelView;
     private ImageView iconView;
     private TextView appNameView;
     private TextView titleView;
-    private TextView closeView;
     private TextView bodyView;
-    private TextView cancelView;
-    private TextView sendView;
     private EditText input;
 
     static void open(Context ctx, String activityId) {
@@ -67,7 +56,6 @@ public final class ReplyPanelActivity extends Activity {
         activityId = getIntent() == null ? null : getIntent().getStringExtra(EXTRA_ID);
         if (activityId == null) { finish(); return; }
 
-        // 先用默认主题立即渲染，绝不阻塞主线程等待 su；后台异步读星流主题后平滑刷新样式。
         theme = IslandTheme.defaults(this);
         IslandContent.Item it = IslandBridge.get(this).content().find(activityId);
         if (it == null) { finish(); return; }
@@ -75,7 +63,6 @@ public final class ReplyPanelActivity extends Activity {
         setupWindow();
         setContentView(buildUi(it));
         bindItem(it, false);
-        loadThemeAsync();
     }
 
     @Override
@@ -110,36 +97,6 @@ public final class ReplyPanelActivity extends Activity {
         }
     }
 
-    private void loadThemeAsync() {
-        final Context appCtx = getApplicationContext();
-        Thread t = new Thread(() -> {
-            IslandTheme loaded = IslandTheme.load(appCtx);
-            if (loaded == null || loaded.rawStyle == null) return;
-            runOnUiThread(() -> {
-                if (isFinishing() || isDestroyed()) return;
-                theme = loaded;
-                applyTheme(loaded);
-            });
-        });
-        t.setDaemon(true);
-        t.start();
-    }
-
-    private void applyTheme(IslandTheme t) {
-        if (panelView != null) panelView.setBackground(t.panelBackground(density));
-        if (appNameView != null) appNameView.setTextColor(t.textSecondary());
-        if (titleView != null) titleView.setTextColor(t.textPrimary());
-        if (closeView != null) closeView.setTextColor(t.textSecondary());
-        if (bodyView != null) bodyView.setTextColor(t.textSecondary());
-        if (cancelView != null) cancelView.setTextColor(t.textSecondary());
-        if (sendView != null) sendView.setBackground(t.accentBackground(density));
-        if (input != null) {
-            input.setHintTextColor(t.textSecondary());
-            input.setTextColor(t.textPrimary());
-            input.setBackground(t.inputBackground(density));
-        }
-    }
-
     private void setupWindow() {
         Window w = getWindow();
         w.setBackgroundDrawableResource(android.R.color.transparent);
@@ -156,14 +113,12 @@ public final class ReplyPanelActivity extends Activity {
 
     private View buildUi(IslandContent.Item it) {
         final float d = getResources().getDisplayMetrics().density;
-        this.density = d;
 
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(0x66000000);
         root.setOnClickListener(v -> finish());
 
         LinearLayout panel = new LinearLayout(this);
-        this.panelView = panel;
         panel.setOrientation(LinearLayout.VERTICAL);
         final int padH = px(20, d);
         final int padV = px(16, d);
@@ -212,7 +167,6 @@ public final class ReplyPanelActivity extends Activity {
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         TextView close = new TextView(this);
-        this.closeView = close;
         close.setText("✕");
         close.setTextSize(18f);
         close.setTextColor(theme.textSecondary());
@@ -261,7 +215,6 @@ public final class ReplyPanelActivity extends Activity {
         barLp.topMargin = px(12, d);
 
         TextView cancel = new TextView(this);
-        this.cancelView = cancel;
         cancel.setText("取消");
         cancel.setTextSize(14f);
         cancel.setTextColor(theme.textSecondary());
@@ -270,7 +223,6 @@ public final class ReplyPanelActivity extends Activity {
         bar.addView(cancel);
 
         TextView send = new TextView(this);
-        this.sendView = send;
         send.setText("发送");
         send.setTextSize(14f);
         send.setTypeface(Typeface.DEFAULT_BOLD);

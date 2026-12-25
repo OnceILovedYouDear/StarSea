@@ -60,8 +60,27 @@ public final class ReplyKeys {
     /** 回投结果里携带的会话类型提示：1=私聊 2=群 0=未知。 */
     public static final String EXTRA_CHAT_TYPE = "chat_type";
 
-    /** SystemUI 注入的回复 PendingIntent 随机一次性/短时效 nonce（替代全局 auth_token）。 */
+    /** SystemUI 注入的回复 PendingIntent 随机短时效 nonce（替代全局 auth_token，有效期 15 分钟）。 */
     public static final String EXTRA_REPLY_NONCE = "reply_nonce";
+
+    /** 唯一支持的宿主 IM 包名（严格收窄至仅 QQ，绝不监听或补丁微信/短信/Telegram 等其他应用）。 */
+    public static final String QQ_PACKAGE = "com.tencent.mobileqq";
+
+    /** 判断包名是否为 QQ。 */
+    public static boolean isQqPackage(String pkg) {
+        return QQ_PACKAGE.equals(pkg);
+    }
+
+    /**
+     * 严格监听与补丁白名单判定：
+     *   - Release 构建仅放行 QQ（com.tencent.mobileqq）；
+     *   - Debug 构建额外允许本应用（com.islandrelay）用于自检探针；
+     *   - 微信、短信、Telegram 及其他任意包一律拒绝。
+     */
+    public static boolean isAllowedTargetPackage(String pkg, boolean debugBuild) {
+        if (QQ_PACKAGE.equals(pkg)) return true;
+        return debugBuild && "com.islandrelay".equals(pkg);
+    }
 
     /**
      * 仅去掉首尾空白与 QQ 多消息后缀「(N条新消息)」，绝不截断冒号。

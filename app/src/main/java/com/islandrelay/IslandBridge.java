@@ -8,6 +8,7 @@ import android.os.Handler;
 import android.os.HandlerThread;
 import android.util.Log;
 
+import com.astraisland.sdk.BuiltinSymbol;
 import com.astraisland.sdk.ButtonLayout;
 import com.astraisland.sdk.Capsule;
 import com.astraisland.sdk.CapsuleTrailing;
@@ -19,9 +20,11 @@ import com.astraisland.sdk.IslandImage;
 import com.astraisland.sdk.IslandResult;
 import com.astraisland.sdk.LockScreenVisibility;
 import com.astraisland.sdk.MessageCard;
+import com.astraisland.sdk.Outro;
 import com.astraisland.sdk.Priority;
 import com.astraisland.sdk.TextButton;
 
+import java.util.List;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -29,16 +32,16 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * 星河岛投送桥。运行在 com.islandrelay 自身进程。
+ * 星河岛官方公开 SDK（astraisland-sdk 0.1.3，通信版本 7）接入桥。
+ * 规范参考：https://astraflow.cc/island/
  *
- * 关键事实（反编译 SDK 0.1.3 得出）：
- *   - PUBLISH_ACTIVITY 授予本应用 uid，SDK 只能在本进程用
- *   - MessageCard.replyEnabled 不进 wire（IslandActivity 16 字段无 reply），
- *     所以「在岛上打字」改由 TextButton → 本地面板完成
- *   - ButtonLayout 默认每行 3 个，最大 4
- *   - setOwnNotification(id, tag) 让星流把岛卡与原通知绑定，压掉系统横幅
- *
- * 不注入、不读取微信 / QQ 进程。
+ * 严格遵循公开 SDK 约定：
+ *   - 仅使用 com.astraisland.sdk 公开接口，不依赖宿主私有组件、私有 Provider 或私有配置文件；
+ *   - 通过 IslandClient.isHostInstalled() 与 IslandClient.State 判断宿主安装与连接状态；
+ *   - 所有阻塞调用（start / update / end / endAll / listMine）均在后台线程执行；
+ *   - 宿主重启重连回到 READY 时在后台调用 listMine() 核对留存内容；
+ *   - setOwnNotification 仅关联本应用自己的通知，不越界传入第三方包通知 id；
+ *   - 不把 appIcon() 传给 MessageCard.setAvatar()。
  */
 public final class IslandBridge {
 
@@ -46,9 +49,8 @@ public final class IslandBridge {
     private static final int ACCENT = 0xFF0A84FF;
 
     /**
-     * 中继自投岛卡开关：false = 关闭岛中继自己通过 SDK 投递的卡片，
-     * 只保留星流（AstraFlow）根据系统通知原生渲染的那张卡片。
-     * 通知仍照常 ingest（供 ReplyResultReceiver 回复时解析会话/peerUid），只是不再调 client.start/update。
+     * 自投 SDK 卡片开关：默认关闭，避免与系统通知在星河岛上产生双份重复卡片；
+     * 仍按官方公开 SDK 规范保持连接、状态检测与回调注册。
      */
     static final boolean OWN_CARD_ENABLED = false;
 
@@ -133,15 +135,54 @@ public final class IslandBridge {
         return content;
     }
 
+    /** 官方公开 SDK 接口：判断设备上是否安装了支持当前通信版本的星河岛宿主。 */
+    public boolean isHostInstalled() {
+        IslandClient c = client;
+        if (c == null) return false;
+        try {
+            return c.isHostInstalled();
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /** 官方公开 SDK 连接状态（NOT_INSTALLED / WAITING / REJECTED / READY）。 */
+    public IslandClient.State state() {
+        IslandClient c = client;
+        if (c != null) {
+            try {
+                IslandClient.State live = c.getState();
+                if (live != null) {
+                    state = live;
+                    return live;
+                }
+            } catch (Throwable ignored) {}
+        }
+        return state;
+    }
+
     public boolean ready() {
-        return state == IslandClient.State.READY;
+        return state() == IslandClient.State.READY;
     }
 
     public String stateName() {
-        return String.valueOf(state);
+        return String.valueOf(state());
     }
 
-    // ───────────────────── 连接 ─────────────────────
+    /** 按官方公开 SDK 规范断开连接并清理本应用在星河岛上的全部内容。 */
+    public void disconnect() {
+        IslandClient c = client;
+        if (c == null) return;
+        bg.post(() -> {
+            try {
+                c.disconnect();
+            } catch (Throwable t) {
+                Log.w(TAG, "disconnect fail", t);
+            }
+        });
+    }
+
+    // ───────────────────── 连接（按官方 SDK 0.1.3 规范） ─────────────────────
 
     private void connect() {
         try {
@@ -150,6 +191,9 @@ public final class IslandBridge {
                 @Override public void onStateChanged(IslandClient.State s) {
                     state = s;
                     Log.i(TAG, "island state=" + s);
+                    if (s == IslandClient.State.READY) {
+                        syncMineOnReady();
+                    }
                 }
 
                 @Override public void onAction(String id, String actionId) {
@@ -157,7 +201,6 @@ public final class IslandBridge {
                 }
 
                 @Override public void onReply(String id, String text) {
-                    // 当前协议宿主不触发；星流后续若补上协议，这里直接可用
                     Log.i(TAG, "island native reply " + id + " textLen=" + (text == null ? 0 : text.length()));
                     content().onSubmit(id, text);
                 }
@@ -171,10 +214,26 @@ public final class IslandBridge {
                 }
             });
             client.connect();
-            Log.i(TAG, "client created, hostInstalled=" + client.isHostInstalled());
+            Log.i(TAG, "client created, sdk=" + IslandClient.SDK_VERSION
+                    + " proto=" + IslandClient.PROTOCOL_VERSION
+                    + " hostInstalled=" + client.isHostInstalled());
         } catch (Throwable t) {
             Log.e(TAG, "connect fail", t);
         }
+    }
+
+    /** 按官方 SDK 规范：进入/重连 READY 状态后在后台线程调用 listMine() 核对留存内容。 */
+    private void syncMineOnReady() {
+        final IslandClient c = client;
+        if (c == null) return;
+        bg.post(() -> {
+            try {
+                List<String> mine = c.listMine();
+                Log.d(TAG, "island ready listMine count=" + (mine == null ? 0 : mine.size()));
+            } catch (Throwable t) {
+                Log.w(TAG, "listMine fail", t);
+            }
+        });
     }
 
     // ───────────────────── 投递 ─────────────────────
@@ -184,7 +243,7 @@ public final class IslandBridge {
             Log.d(TAG, "own card disabled, skip start " + it.activityId);
             return;
         }
-        if (client == null) {
+        if (client == null || !ready()) {
             if (fail != null) fail.onFail(it.activityId);
             return;
         }
@@ -192,15 +251,17 @@ public final class IslandBridge {
             try {
                 IslandResult r = client.start(build(it));
                 Log.i(TAG, "start " + it.activityId + " -> " + r);
-                if (r == IslandResult.OK) return;
+                if (r.getAccepted()) return;
 
-                // QUOTA_EXCEEDED / BUSY：腾一条位置重试一次
-                String victim = content().evictOldestExcept(it.activityId);
-                if (victim != null) {
-                    Log.i(TAG, "evict for retry: " + victim);
-                    IslandResult r2 = client.start(build(it));
-                    Log.i(TAG, "start retry " + it.activityId + " -> " + r2);
-                    if (r2 == IslandResult.OK) return;
+                // 仅在名额满或繁忙时按官方限额规范淘汰最旧条目后重试一次
+                if (r == IslandResult.QUOTA_EXCEEDED || r == IslandResult.BUSY) {
+                    String victim = content().evictOldestExcept(it.activityId);
+                    if (victim != null) {
+                        Log.i(TAG, "evict for retry: " + victim);
+                        IslandResult r2 = client.start(build(it));
+                        Log.i(TAG, "start retry " + it.activityId + " -> " + r2);
+                        if (r2.getAccepted()) return;
+                    }
                 }
                 if (fail != null) fail.onFail(it.activityId);
             } catch (Throwable t) {
@@ -212,7 +273,7 @@ public final class IslandBridge {
 
     void update(final IslandContent.Item it) {
         if (!OWN_CARD_ENABLED) return;
-        if (client == null) return;
+        if (client == null || !ready()) return;
         bg.post(() -> {
             try {
                 Log.i(TAG, "update " + it.activityId + " -> " + client.update(build(it)));
@@ -238,68 +299,55 @@ public final class IslandBridge {
         });
     }
 
-    /** 回复结果卡片，1.5 秒后收起（读取不可变快照，避免异步线程访问可变 Item 字段）。 */
+    /** 回复结果收尾：使用官方公开 Outro 结束展示，读取不可变快照避免并发脏读。 */
     void showResult(final IslandContent.SubmitSnapshot snap, final boolean ok, final String text) {
         if (!OWN_CARD_ENABLED) return;
         if (client == null || snap == null) return;
         bg.post(() -> {
             try {
-                Capsule cap = new Capsule.Builder(appIcon(snap.pkg))
-                        .setLabel(snap.appLabel)
-                        .setTrailing(CapsuleTrailing.text(ok ? "已发出" : "未送达"))
-                        .build();
-                MessageCard card = new MessageCard.Builder(
-                        snap.title,
-                        ok ? "已发出：" + IslandContent.shorten(text, 60)
-                           : "回复可能未送达，请检查后重试")
-                        .build();
-                client.update(new IslandActivity.Builder(snap.activityId, cap, card)
-                        .setOwnNotification(snap.notifId, snap.notifTag)
-                        .setAccentColor(ACCENT)
-                        .build());
+                String summary = ok
+                        ? "已发出：" + IslandContent.shorten(text, 40)
+                        : "回复可能未送达，请检查后重试";
+                client.end(snap.activityId, new Outro(ok, summary));
             } catch (Throwable t) {
-                Log.w(TAG, "result card fail", t);
+                Log.w(TAG, "result outro fail", t);
             }
-            bg.postDelayed(() -> end(snap.activityId), 1500);
         });
     }
 
-    // ───────────────────── 卡片构建 ─────────────────────
+    // ───────────────────── 卡片构建（严格遵循公开 SDK 0.1.3 规范） ─────────────────────
 
     private IslandActivity build(IslandContent.Item it) {
         Capsule cap = new Capsule.Builder(appIcon(it.pkg))
-                .setLabel(it.appLabel)
+                .setLabel(IslandContent.shorten(it.appLabel, 32))
                 .setTrailing(CapsuleTrailing.text(IslandContent.shorten(it.body, 40)))
                 .build();
 
-        String title = it.count > 1 ? it.title + " (" + it.count + ")" : it.title;
+        String title = IslandContent.clip(
+                it.count > 1 ? it.title + " (" + it.count + ")" : it.title,
+                IslandContent.MAX_TITLE);
 
-        // 星流原生内联回复形态：
-        //   setReplyEnabled(true) → 卡内出一条「回复 <联系人>」行，点它弹系统回复输入
-        //   下面只留两个按钮（打开 / 已读），不再是三个整宽按钮
-        //
-        // 注意：不能调 setAvatar()。SDK 会抛 IllegalArgumentException：
-        //   「头像 不接受应用图标：卡片顶部的来源栏已显示应用图标与名称。」
-        // 传了它整张卡都推不上去（start fail），表现为「岛上什么都没出现」。
-        MessageCard card = new MessageCard.Builder(title, it.body)
+        MessageCard card = new MessageCard.Builder(title, IslandContent.clip(it.body, IslandContent.MAX_BODY))
                 .setReplyEnabled(true)
                 .addButton(new TextButton(IslandContent.ACT_OPEN, "打开"))
                 .addButton(new TextButton(IslandContent.ACT_READ, "已读"))
                 .setButtonLayout(new ButtonLayout(2))
                 .build();
 
-        // alertOnStart/alertOnUpdate 是岛展开的开关：不置 true 时宿主只静默换图，
-        // 屏幕上看不到任何动静。Priority.HIGH 让它抢在普通状态卡之前。
-        return new IslandActivity.Builder(it.activityId, cap, card)
-                .setPostedAt(it.postedAt)
-                .setOwnNotification(it.notifId, it.notifTag)
+        IslandActivity.Builder ab = new IslandActivity.Builder(it.activityId, cap, card)
+                .setPostedAt(it.postedAt > 0 ? it.postedAt : System.currentTimeMillis())
                 .setPriority(Priority.HIGH)
                 .setAlertOnStart(true)
                 .setAlertOnUpdate(true)
                 .setLockScreenVisibility(LockScreenVisibility.TITLE_ONLY)
                 .setAccentColor(ACCENT)
-                .setContentDescription(it.appLabel + "：" + title)
-                .build();
+                .setContentDescription(IslandContent.shorten(it.appLabel + "：" + title, 256));
+
+        // 按公开 SDK 规范：setOwnNotification 仅可关联本应用自己的通知。
+        if (RelayListener.SELF_PKG.equals(it.pkg)) {
+            ab.setOwnNotification(it.notifId, it.notifTag);
+        }
+        return ab.build();
     }
 
     // ───────────────────── 小工具 ─────────────────────
@@ -323,7 +371,7 @@ public final class IslandBridge {
             d.draw(c);
             return IslandImage.picture(bmp);
         } catch (Throwable t) {
-            return IslandImage.appIcon();
+            return IslandImage.symbol(BuiltinSymbol.MESSAGE);
         }
     }
 }

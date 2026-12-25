@@ -42,8 +42,8 @@ android {
         applicationId = "com.islandrelay"
         minSdk = 29
         targetSdk = 34
-        versionCode = 35
-        versionName = "2.32"
+        versionCode = 36
+        versionName = "2.33"
     }
 
     compileOptions {

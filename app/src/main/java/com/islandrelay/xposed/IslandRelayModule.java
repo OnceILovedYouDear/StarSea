@@ -14,6 +14,7 @@ import android.util.Base64;
 import android.util.Log;
 
 import com.islandrelay.ReplyKeys;
+import com.islandrelay.ReplyNonceStore;
 import com.islandrelay.Secure;
 
 import java.lang.reflect.Method;
@@ -41,14 +42,6 @@ public final class IslandRelayModule extends XposedModule {
 
     private static final boolean DBG = com.islandrelay.BuildConfig.DEBUG;
     private static final String TAG = DBG ? "IslandRelay" : "System";
-
-    private static final String[] TARGET_PKGS = {
-            "com.tencent.mm",
-            "com.tencent.mobileqq",
-            "com.islandrelay",
-            "com.android.mms",
-            "org.telegram.messenger",
-    };
 
     private static final String REPLY_LABEL = "回复";
 
@@ -109,17 +102,17 @@ public final class IslandRelayModule extends XposedModule {
                 dlog(Log.WARN, "onModuleLoaded host=" + host
                         + " cl=" + (cl == null ? "null" : cl.getClass().getSimpleName()));
             }
-            // 只有 IM 主进程挂 notify / PendingIntent 抓取 hook；子进程保留在 onPackageLoaded 挂 EnvSpoof。
-            if ("com.tencent.mobileqq".equals(host) || "com.tencent.mm".equals(host)) {
+            // 严格收窄至仅 QQ：仅 QQ 主进程挂 notify / PendingIntent 抓取 hook；QQ 子进程仅挂 EnvSpoof。
+            if (ReplyKeys.QQ_PACKAGE.equals(host)) {
                 if (sNotifyHooked.compareAndSet(false, true)) {
-                    if (DBG) dlog(Log.WARN, "=== IM MAIN PROCESS " + host + " - hooking notify ===");
+                    if (DBG) dlog(Log.WARN, "=== QQ MAIN PROCESS " + host + " - hooking notify ===");
                     hookNotifyTopLevel(host, cl);
-                    if ("com.tencent.mobileqq".equals(host)) hookPendingIntent(host, cl);
+                    hookPendingIntent(host, cl);
                 } else {
                     if (DBG) dlog(Log.INFO, "notify hook already installed in " + host);
                 }
-            } else if (host.startsWith("com.tencent.mobileqq") || host.startsWith("com.tencent.mm")) {
-                if (DBG) dlog(Log.INFO, "IM subprocess " + host + " -> EnvSpoof only (no notify hook)");
+            } else if (host.startsWith(ReplyKeys.QQ_PACKAGE + ":")) {
+                if (DBG) dlog(Log.INFO, "QQ subprocess " + host + " -> EnvSpoof only (no notify hook)");
             }
         } catch (Throwable t) {
             if (DBG) dlog(Log.ERROR, "onModuleLoaded probe fail: " + t);
@@ -147,9 +140,9 @@ public final class IslandRelayModule extends XposedModule {
     public void onPackageLoaded(XposedModuleInterface.PackageLoadedParam param) {
         String pkg = param.getPackageName();
 
-        // 目标应用进程：EnvSpoof 在所有 QQ 进程安装（含 :MSF），
-        // 但 notify / PendingIntent 抓取只在主进程安装。
-        if ("com.tencent.mobileqq".equals(pkg) || "com.tencent.mm".equals(pkg)) {
+        // 严格收窄至仅 QQ：EnvSpoof 在 QQ 所有进程安装（含 :MSF），
+        // 但 QQEntry / notify / PendingIntent 抓取只在 QQ 主进程安装。
+        if (ReplyKeys.QQ_PACKAGE.equals(pkg)) {
             String proc = detectHostProcess();
             boolean mainProc = pkg.equals(proc);
             if (DBG) dlog(Log.WARN, "target app loaded: " + pkg + " proc=" + proc + " main=" + mainProc);
@@ -162,15 +155,12 @@ public final class IslandRelayModule extends XposedModule {
                 if (DBG) dlog(Log.ERROR, "EnvSpoof install fail: " + t);
             }
 
-            if ("com.tencent.mobileqq".equals(pkg) && mainProc) {
+            if (mainProc) {
                 try {
                     com.islandrelay.qqsend.QQEntry.boot(pkg, param.getDefaultClassLoader());
                 } catch (Throwable t) {
                     if (DBG) dlog(Log.ERROR, "QQEntry.boot fail: " + t);
                 }
-            }
-
-            if (mainProc) {
                 if (sNotifyHooked.compareAndSet(false, true)) {
                     hookPendingIntent(pkg, param.getDefaultClassLoader());
                     hookNotifyTopLevel(pkg, param.getDefaultClassLoader());
@@ -366,7 +356,7 @@ public final class IslandRelayModule extends XposedModule {
                 try {
                     Object self = chain.getThisObject();
                     String pkg = (String) getPkg.invoke(self);
-                    if (DBG && pkg != null && pkg.startsWith("com.tencent")) {
+                    if (DBG && ReplyKeys.QQ_PACKAGE.equals(pkg)) {
                         Notification diag = (Notification) ret;
                         dlog(Log.INFO, "READ " + pkg + "/" + getId.invoke(self)
                                 + " tag=" + getTag.invoke(self)
@@ -384,13 +374,10 @@ public final class IslandRelayModule extends XposedModule {
                     String conv = extractConvTitle(n);
                     if (hadRi) {
                         Notification.Action[] foreign = extractForeignWithRi(n.actions, pkg);
-                        // 仅当过滤结果确实包含至少一个原生 RemoteInput 时才写缓存，
+                        // 仅当过滤结果确实包含至少一个原生 RemoteInput 时才按精确 key 写缓存，
                         // 防止二次读取时把不含 RI 的 ROM「浮窗回复」覆写掉合法原生动作。
                         if (foreign != null) {
                             rememberActions(key, foreign, conv);
-                            if (!isImPackage(pkg)) {
-                                rememberActions(pkg + "/latest", foreign, conv);
-                            }
                         }
                     } else {
                         Notification.Action[] cached = recallActions(key, conv);
@@ -455,13 +442,10 @@ public final class IslandRelayModule extends XposedModule {
                                             + " actions=" + rawN + " " + rawDetail);
                                 }
 
-                                // 仅当存在真正原生 RemoteInput 时才缓存，避免不含 RI 的 ROM 动作覆盖缓存。
+                                // 仅当存在真正原生 RemoteInput 时才按精确 key 缓存，避免不含 RI 的 ROM 动作覆盖缓存。
                                 Notification.Action[] foreign = extractForeignWithRi(n.actions, pkg);
                                 if (foreign != null) {
                                     String conv = extractConvTitle(n);
-                                    if (!isImPackage(pkg)) {
-                                        rememberActions(pkg + "/latest", foreign, conv);
-                                    }
                                     rememberActions(pkg + "/" + id + "/" + tag, foreign, conv);
                                     if (DBG) {
                                         dlog(Log.INFO, "cached actions onPosted " + pkg
@@ -505,9 +489,15 @@ public final class IslandRelayModule extends XposedModule {
                                 StatusBarNotification sbn = (StatusBarNotification) sbnObj;
                                 String pkg = sbn.getPackageName();
                                 if (targeted(pkg)) {
-                                    String key = pkg + "/" + sbn.getId() + "/" + sbn.getTag();
+                                    int id = sbn.getId();
+                                    String tag = sbn.getTag();
+                                    String key = pkg + "/" + id + "/" + tag;
                                     removeActions(key);
-                                    if (DBG) dlog(Log.INFO, "removed cached actions " + key);
+                                    int revoked = sPatchRecords.revokeByNotification(pkg, id, tag);
+                                    if (DBG) {
+                                        dlog(Log.INFO, "removed cached actions " + key
+                                                + " revokedNonces=" + revoked);
+                                    }
                                 }
                             }
                         } catch (Throwable t) {
@@ -658,13 +648,15 @@ public final class IslandRelayModule extends XposedModule {
                                     String hint = it.getStringExtra(ReplyKeys.EXTRA_HINT);
                                     int chatType = it.getIntExtra(ReplyKeys.EXTRA_CHAT_TYPE, 0);
                                     String text = it.getStringExtra("text");
-                                    if (text == null || text.trim().isEmpty()) {
+                                    if (!targeted(pkg)) {
+                                        reason = "unsupported-pkg";
+                                    } else if (text == null || text.trim().isEmpty()) {
                                         reason = "empty-text";
                                     } else {
                                         String body = text.trim();
                                         if (sendNativeForNotification(cx, pkg, nid, tag, conv, body)) {
                                             status = ReplyKeys.STATUS_OK_NATIVE;
-                                        } else if ("com.tencent.mobileqq".equals(pkg)) {
+                                        } else if (ReplyKeys.QQ_PACKAGE.equals(pkg)) {
                                             String kStatus = sysuiKernelSend(cx, conv, body, hint, nid, chatType);
                                             if (ReplyKeys.STATUS_OK_KERNEL.equals(kStatus)) {
                                                 status = ReplyKeys.STATUS_OK_KERNEL;
@@ -696,8 +688,11 @@ public final class IslandRelayModule extends XposedModule {
                     }
                     if (ReplyKeys.ACTION_REPLY_RESULT.equals(action)) {
                         String nonce = intent.getStringExtra(ReplyKeys.EXTRA_REPLY_NONCE);
-                        final PatchRecord rec = getPatchRecord(nonce);
+                        final ReplyNonceStore.Record rec = getPatchRecord(nonce);
                         if (rec != null) {
+                            if (!targeted(rec.pkg)) {
+                                return;
+                            }
                             // 命中内存 PatchRecord：直接放行并完全忽略 intent 中可能被恶意 NLS fillIn
                             // 篡改的 pkg/id/tag/conv/hint/chat_type/text，仅从 RemoteInput 取用户输入。
                             final String userText = extractRemoteInputText(intent);
@@ -742,6 +737,9 @@ public final class IslandRelayModule extends XposedModule {
                             sReplyPool.execute(() -> {
                                 try {
                                     String pkg = it.getStringExtra(ReplyKeys.EXTRA_PKG);
+                                    if (!targeted(pkg)) {
+                                        return;
+                                    }
                                     int id = it.getIntExtra(ReplyKeys.EXTRA_ID, 0);
                                     String tag = it.getStringExtra(ReplyKeys.EXTRA_TAG);
                                     String conv = it.getStringExtra(ReplyKeys.EXTRA_CONV);
@@ -754,7 +752,7 @@ public final class IslandRelayModule extends XposedModule {
                                             userText = raw.trim();
                                         }
                                     }
-                                    if (pkg == null || pkg.isEmpty() || userText == null) {
+                                    if (userText == null) {
                                         return;
                                     }
                                     String directStatus = trySysuiDirectReply(cx, pkg, id, tag,
@@ -821,7 +819,7 @@ public final class IslandRelayModule extends XposedModule {
     }
 
     /** 用内存中不可变 PatchRecord 重装干净 Intent 转发给 App 侧 ReplyResultReceiver。 */
-    private void forwardCleanFallbackToApp(Context cx, PatchRecord rec, String userText) {
+    private void forwardCleanFallbackToApp(Context cx, ReplyNonceStore.Record rec, String userText) {
         try {
             ensureChannelToken();
             if (sChannelToken == null || sChannelToken.isEmpty()) {
@@ -882,14 +880,14 @@ public final class IslandRelayModule extends XposedModule {
             if (DBG) dlog(Log.INFO, "sysui direct: delivered via native RemoteInput");
             return ReplyKeys.STATUS_OK_NATIVE;
         }
-        if (!"com.tencent.mobileqq".equals(pkg)) return ReplyKeys.STATUS_ERR;
+        if (!ReplyKeys.QQ_PACKAGE.equals(pkg)) return ReplyKeys.STATUS_ERR;
         if (DBG) dlog(Log.INFO, "sysui direct: native miss, falling back to QQ kernel");
         return sysuiKernelSend(ctx, conv, text, hint, notifId, chatType);
     }
 
     /**
      * 只走通知自带的原生 RemoteInput（官方通道），不碰 QQ 内核。
-     * IM 包严禁回退 pkg + "/latest"，取不到精确 key 或标题不一致即返回 false 交给内核兜底。
+     * 始终要求精确 key（pkg/id/tag）与会话标题一致，绝不回退 pkg + "/latest"。
      */
     private boolean sendNativeForNotification(Context ctx, String pkg, int notifId, String tag,
                                               String expectedConv, String text) {
@@ -901,17 +899,9 @@ public final class IslandRelayModule extends XposedModule {
             cached = recallActions(exactKey, expectedConv);
         }
         if (cached == null || cached.length == 0) {
-            if (isImPackage(pkg)) {
-                if (DBG) {
-                    dlog(Log.WARN, "native reply: no exact-key action for " + pkg + "/" + notifId
-                            + ", refusing latest fallback (IM)");
-                }
-                return false;
+            if (DBG) {
+                dlog(Log.WARN, "native reply: no exact-key action for " + pkg + "/" + notifId);
             }
-            cached = recallActions(pkg + "/latest", expectedConv);
-        }
-        if (cached == null || cached.length == 0) {
-            if (DBG) dlog(Log.WARN, "native reply: no actions pkg=" + pkg);
             return false;
         }
         for (Notification.Action a : cached) {
@@ -1135,11 +1125,6 @@ public final class IslandRelayModule extends XposedModule {
         }
     }
 
-    /** IM 包：原生通道必须精确匹配，不能用 pkg + "/latest" 兜底。 */
-    private static boolean isImPackage(String pkg) {
-        return "com.tencent.mobileqq".equals(pkg) || "com.tencent.mm".equals(pkg);
-    }
-
     // ───────────────────── action 缓存 ─────────────────────
 
     private static String describeActions(Notification n, String ownerPkg) {
@@ -1262,9 +1247,9 @@ public final class IslandRelayModule extends XposedModule {
         }
     }
 
-    /** key -> 最后一次见到的带原生 RemoteInput 的 actions（固定容量 LRU + 6h TTL + 标题一致性校验）。 */
+    /** key -> 最后一次见到的带原生 RemoteInput 的 actions（固定容量 LRU + 30min TTL + 标题一致性校验）。 */
     private static final int CACHE_MAX = 64;
-    private static final long ACTION_CACHE_TTL_MS = 6L * 60L * 60L * 1000L;
+    private static final long ACTION_CACHE_TTL_MS = 30L * 60L * 1000L;
     private static final LinkedHashMap<String, CachedActions> sActionCache =
             new LinkedHashMap<String, CachedActions>(CACHE_MAX, 0.75f, true) {
                 @Override
@@ -1300,54 +1285,17 @@ public final class IslandRelayModule extends XposedModule {
         }
     }
 
-    // ───────────────────── PendingIntent nonce 密钥域隔离 ─────────────────────
-
-    private static final class PatchRecord {
-        final String pkg;
-        final int id;
-        final String tag;
-        final String conv;
-        final String hint;
-        final int chatType;
-        final long createdAt;
-
-        PatchRecord(String pkg, int id, String tag, String conv, String hint,
-                    int chatType, long createdAt) {
-            this.pkg = pkg;
-            this.id = id;
-            this.tag = tag;
-            this.conv = conv;
-            this.hint = hint;
-            this.chatType = chatType;
-            this.createdAt = createdAt;
-        }
-    }
+    // ───────────────────── PendingIntent nonce 密钥域隔离（15 分钟短效 + 通知移除即时吊销） ─────────────────────
 
     private static final SecureRandom sRng = new SecureRandom();
-    private static final int PATCH_RECORD_MAX = 128;
-    private static final long PATCH_RECORD_TTL_MS = 12L * 60L * 60L * 1000L;
-    private static final LinkedHashMap<String, PatchRecord> sPatchRecords =
-            new LinkedHashMap<String, PatchRecord>(PATCH_RECORD_MAX, 0.75f, true) {
-                @Override
-                protected boolean removeEldestEntry(Map.Entry<String, PatchRecord> eldest) {
-                    return size() > PATCH_RECORD_MAX;
-                }
-            };
+    private static final ReplyNonceStore sPatchRecords = new ReplyNonceStore();
 
-    private static synchronized void putPatchRecord(String nonce, PatchRecord rec) {
-        if (nonce == null || nonce.isEmpty() || rec == null) return;
-        sPatchRecords.put(nonce, rec);
+    private static void putPatchRecord(String nonce, ReplyNonceStore.Record rec) {
+        sPatchRecords.put(nonce, rec, SystemClock.elapsedRealtime());
     }
 
-    private static synchronized PatchRecord getPatchRecord(String nonce) {
-        if (nonce == null || nonce.isEmpty()) return null;
-        PatchRecord rec = sPatchRecords.get(nonce);
-        if (rec == null) return null;
-        if (SystemClock.elapsedRealtime() - rec.createdAt > PATCH_RECORD_TTL_MS) {
-            sPatchRecords.remove(nonce);
-            return null;
-        }
-        return rec;
+    private static ReplyNonceStore.Record getPatchRecord(String nonce) {
+        return sPatchRecords.get(nonce, SystemClock.elapsedRealtime());
     }
 
     private static String generateNonce() {
@@ -1395,9 +1343,9 @@ public final class IslandRelayModule extends XposedModule {
         } catch (Throwable ignored) {}
 
         // 密钥域分离：PendingIntent 绝不携带 auth_token 或目标元数据，仅放随机 nonce，
-        // 真实目标信息保存在 SystemUI 进程内不可变 sPatchRecords 中，彻底阻断恶意 NLS fillIn 篡改。
+        // 真实目标信息保存在 SystemUI 进程内不可变 sPatchRecords 中（15 分钟短效 + 通知移除即时吊销）。
         String nonce = generateNonce();
-        putPatchRecord(nonce, new PatchRecord(pkg, id, tag, conv, hint, chatTypeHint,
+        putPatchRecord(nonce, new ReplyNonceStore.Record(pkg, id, tag, conv, hint, chatTypeHint,
                 SystemClock.elapsedRealtime()));
 
         Intent target = new Intent(ReplyKeys.ACTION_REPLY_RESULT);
@@ -1432,9 +1380,7 @@ public final class IslandRelayModule extends XposedModule {
     }
 
     private static boolean targeted(String pkg) {
-        if (pkg == null) return false;
-        for (String p : TARGET_PKGS) if (p.equals(pkg)) return true;
-        return false;
+        return ReplyKeys.isAllowedTargetPackage(pkg, DBG);
     }
 
     private static boolean hasRemoteInput(Notification n) {

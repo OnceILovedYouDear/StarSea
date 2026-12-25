@@ -68,6 +68,12 @@ public final class ReplyResultReceiver extends BroadcastReceiver {
             return;
         }
 
+        // 严格收窄至仅 QQ（Release 下拒绝处理任何非 QQ 回投广播）
+        if (!ReplyKeys.isAllowedTargetPackage(pkg, BuildConfig.DEBUG)) {
+            Log.w(TAG, "reply result: reject unsupported pkg=" + pkg);
+            return;
+        }
+
         Log.i(TAG, "reply result pkg=" + pkg + " id=" + id + " textLen=" + text.length());
 
         String activityId = "relay-" + (pkg == null ? "x" : pkg.replace('.', '_')) + "-" + id;

@@ -6,13 +6,12 @@ import android.content.Context;
 import android.util.Log;
 
 /**
- * 回复投递。不靠无障碍、不自动点击 UI、不要求用户切到目标 App 手动发送。
+ * 回复投递（严格仅支持 QQ）。不靠无障碍、不自动点击 UI、不要求用户切到目标 App 手动发送。
  *
  * 投递层级：
- *   1. QQ：岛内发送必须全自动，走 QQ 内核通道；失败返回 false，由岛内提示重试。
- *      不保留剪贴板、拉起 QQ 会话页、无障碍点击等任何人工兜底。
- *   2. 其他包：先交给 SystemUI 进程代发通知自带 RemoteInput；再试本进程持有的
- *      通知 RemoteInput。全部失败返回 false，不写剪贴板/不拉起会话页。
+ *   1. QQ（com.tencent.mobileqq）：官方 RemoteInput 优先，失败自动降级内核直发；
+ *      回执超时（STATUS_UNKNOWN）按结果未知上抛，绝不补发重发；不保留剪贴板/拉起会话等人工兜底。
+ *   2. 非 QQ 包：直接拒绝返回 false（Debug 自检包除外）。
  *   3. openOnly() 仅用于用户主动点「打开会话」。
  */
 final class ReplySender {
@@ -57,7 +56,7 @@ final class ReplySender {
 
         // 0) QQ：官方 RemoteInput 优先，失败自动降级内核直发（仍全自动，无人工步骤）
         //    官方通道与真实客户端一致；内核只作为官方不可用时的兜底。
-        if ("com.tencent.mobileqq".equals(pkg)) {
+        if (ReplyKeys.QQ_PACKAGE.equals(pkg)) {
             if (convTitle == null || convTitle.trim().isEmpty()) {
                 Log.w(TAG, "reply QQ rejected: empty conversation title");
                 return false;
@@ -89,30 +88,13 @@ final class ReplySender {
             return false;
         }
 
-        // 1) 非 QQ：同样走 ACTION_REPLY_EXEC，带 notifId / notifTag 精确匹配，
-        //    并等 SystemUI 的真实回执。v2.27 起不再用无回执的 SYSUI_SEND。
-        //    SystemUI 侧对非 QQ 只走原生 RemoteInput，失败即返回 ERR，不会落内核。
-        String st = ReplyProbe.requestSysuiReply(ctx, pkg, notifId, notifTag, convTitle, peerHint,
-                chatTypeHint, text, REPLY_WAIT_MS);
-        if (ReplyKeys.STATUS_OK_NATIVE.equals(st)) {
-            Log.i(TAG, "reply via native RemoteInput ok pkg=" + pkg);
+        // 1) 严格收窄至仅 QQ：除 Debug 自检包外，拒绝代发任何非 QQ 应用消息。
+        if (BuildConfig.DEBUG && RelayListener.SELF_PKG.equals(pkg)
+                && n != null && ReplyProbe.sendToNotification(ctx, n, text)) {
+            Log.i(TAG, "reply via debug self-test local RemoteInput ok");
             return true;
         }
-        // 回执超时/挂起判为结果未知：SystemUI 可能已发出，绝不回落本进程直投，避免重复发送。
-        if (ReplyKeys.STATUS_UNKNOWN.equals(st)) {
-            Log.w(TAG, "reply outcome unknown (timeout), skip local fallback to avoid duplicate pkg=" + pkg);
-            return false;
-        }
-
-        // 2) 本进程直投（仅在本进程真持有 PendingIntent 时才会命中，SystemUI 不可用时的兜底）
-        if (n != null && ReplyProbe.sendToNotification(ctx, n, text)) {
-            Log.i(TAG, "reply via local RemoteInput pkg=" + pkg);
-            return true;
-        }
-
-        // 全部自动通道失败：不回落到剪贴板/拉起目标 App 手动发送，
-        // 返回 false 让岛内卡片显示失败并由用户重试。
-        Log.w(TAG, "reply failed, no manual fallback pkg=" + pkg);
+        Log.w(TAG, "reply rejected: unsupported non-QQ package pkg=" + pkg);
         return false;
     }
 

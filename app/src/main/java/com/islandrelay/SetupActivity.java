@@ -3,6 +3,7 @@ package com.islandrelay;
 import android.app.Activity;
 import android.app.Dialog;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
@@ -23,26 +24,34 @@ import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import android.widget.Switch;
 import android.widget.TextView;
 
+import com.astraisland.sdk.IslandClient;
+
 import java.io.BufferedReader;
-import java.io.Closeable;
 import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
 import java.util.Locale;
 
 /**
  * Astralshore 主界面（白色主题 + 果冻玻璃卡片 + 雾感自适应壁纸，全屏沉浸无边）：
- *   - 进入时先检测 Root：无 Root 弹窗提示并退出；有 Root 弹窗「好」后进入，再弹公告（15 秒倒计时同意）
- *   - 状态区 6 张独立卡片，每行 2 张：LSP 模块激活 / LSP API 版本 / Hook QQ / Root 权限 / 星河岛连接 / 版本号
- *   - 操作：仅保留「重启作用域」
- *   - 壁纸延伸至状态栏与导航栏后方，内容区按系统栏高度留白，消除上下白边且不重叠
- *   - 不申请 INTERNET 权限，软件不允许联网
+ *   - 严格遵循先告知后授权：未同意「使用前风险与权限告知」前不执行任何 Root 写盘或权限配置；
+ *   - 严禁静默授予敏感通知权限（RECEIVE_SENSITIVE_NOTIFICATIONS），严禁干预星流前后台策略；
+ *   - 后台防冻结看门狗默认关闭，提供独立开关 + 独立知情同意弹窗，关闭即停即删，卸载自动自检清理；
+ *   - 状态区 6 张独立卡片：LSP 模块激活 / LSP API 版本 / Hook QQ / Root 权限 / 星河岛连接（官方 SDK）/ 版本号；
+ *   - 全部 Root 命令经 {@link RootShell} 走 stdin，绝不使用 su -c；
+ *   - 不申请 INTERNET 权限，软件不允许联网。
  */
 public final class SetupActivity extends Activity {
 
     private static final String TAG = com.islandrelay.BuildConfig.DEBUG ? "IslandRelay" : "System";
     private static final String PREFS = "islandrelay_ui";
-    private static final String KEY_ACK = "risk_ack";
+    static final String KEY_ACK = "risk_ack_v2";
+    static final String KEY_WATCHDOG_ENABLED = "watchdog_enabled";
+    static final String WATCHDOG_PATH = "/data/adb/service.d/01-islandrelay-watchdog.sh";
+
+    private static final long ROOT_CMD_TIMEOUT_MS = 8000L;
 
     // 白色主题配色
     private static final int BG_BASE = 0xFFFFFFFF;
@@ -57,11 +66,15 @@ public final class SetupActivity extends Activity {
     private static final int DANGER = 0xFFDC2626;
 
     private static volatile boolean sGranting = false;
-    private static volatile boolean sAutoGranted = false;
+    private static volatile boolean sSelfGranted = false;
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private TextView modVal, apiVal, hookVal, rootVal, islandVal, verVal, actionResult;
+    private TextView watchdogStatus;
+    private Switch watchdogSwitch;
+    private Button cleanLegacyWatchdogBtn;
     private Button restartBtn;
+    private boolean updatingWatchdogUi = false;
     private boolean rootGateShown = false;
     private boolean rootDialogShowing = false;
 
@@ -74,7 +87,6 @@ public final class SetupActivity extends Activity {
         refresh();
         ui.postDelayed(this::refresh, 2500);
         checkRootGate();
-        autoGrantIfRoot(false);
     }
 
     private void setupWindow() {
@@ -119,13 +131,27 @@ public final class SetupActivity extends Activity {
         super.onResume();
         refresh();
         if (!rootGateShown) checkRootGate();
-        autoGrantIfRoot(false);
+        if (isRiskAcked()) {
+            applySelfPermissionsIfAgreed(false);
+        }
     }
 
     @Override
     protected void onDestroy() {
         ui.removeCallbacksAndMessages(null);
         super.onDestroy();
+    }
+
+    private SharedPreferences uiPrefs() {
+        return getSharedPreferences(PREFS, MODE_PRIVATE);
+    }
+
+    private boolean isRiskAcked() {
+        return uiPrefs().getBoolean(KEY_ACK, false);
+    }
+
+    private boolean isWatchdogPrefEnabled() {
+        return uiPrefs().getBoolean(KEY_WATCHDOG_ENABLED, false);
     }
 
     // ───────────────────── Root 进入检测弹窗 ─────────────────────
@@ -149,15 +175,7 @@ public final class SetupActivity extends Activity {
         d.requestWindowFeature(Window.FEATURE_NO_TITLE);
         d.setCancelable(false);
 
-        LinearLayout box = new LinearLayout(this);
-        box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(dp(20), dp(20), dp(20), dp(18));
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(0xF7FFFFFF);
-        bg.setCornerRadius(dp(18));
-        bg.setStroke(dp(1), CARD_BORDER);
-        box.setBackground(bg);
-        box.setElevation(dp(6));
+        LinearLayout box = makeDialogCard();
 
         TextView title = new TextView(this);
         title.setText(granted ? "已获取 Root 权限" : "未获取 Root 权限");
@@ -168,7 +186,7 @@ public final class SetupActivity extends Activity {
 
         TextView body = new TextView(this);
         body.setText(granted
-                ? "已经检测到 Root 权限，您可以正常使用该软件了。"
+                ? "已检测到 Root 权限。阅读并同意「风险与权限告知」后即可开始使用。"
                 : "未检测到 Root 权限，无法正常使用该软件。请在 Root 管理器中给予该软件 Root 权限。");
         body.setTextSize(13.5f);
         body.setTextColor(TEXT2);
@@ -178,16 +196,7 @@ public final class SetupActivity extends Activity {
         blp.topMargin = dp(12);
         box.addView(body, blp);
 
-        final Button ok = new Button(this);
-        ok.setAllCaps(false);
-        ok.setTextSize(14f);
-        ok.setTypeface(Typeface.DEFAULT_BOLD);
-        ok.setTextColor(Color.WHITE);
-        GradientDrawable abg = new GradientDrawable();
-        abg.setColor(granted ? ACCENT : DANGER);
-        abg.setCornerRadius(dp(10));
-        ok.setBackground(abg);
-        ok.setText(granted ? "好" : "退出");
+        final Button ok = makePrimaryDialogButton(granted ? "继续" : "退出", granted ? ACCENT : DANGER);
         LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         alp.topMargin = dp(16);
@@ -197,35 +206,184 @@ public final class SetupActivity extends Activity {
             d.dismiss();
             rootDialogShowing = false;
             if (granted) {
-                if (!getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(KEY_ACK, false)) {
-                    showAnnouncementDialog();
+                if (!isRiskAcked()) {
+                    showRiskDisclosureDialog(true);
+                } else {
+                    applySelfPermissionsIfAgreed(false);
+                    refresh();
                 }
-                autoGrantIfRoot(false);
-                refresh();
             } else {
                 finishAffinity();
             }
         });
 
-        d.setContentView(box);
-        Window dw = d.getWindow();
-        if (dw != null) {
-            dw.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
-            dw.setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.WRAP_CONTENT);
-            dw.setGravity(Gravity.CENTER);
-        }
+        showCenteredDialog(d, box);
         d.setOnDismissListener(x -> rootDialogShowing = false);
         d.show();
     }
 
-    // ───────────────────── 公告弹窗（15 秒倒计时） ─────────────────────
+    // ───────────────────── 使用前风险与权限告知弹窗 ─────────────────────
 
-    private void showAnnouncementDialog() {
+    /** 完整风控与权限边界告知正文（首次必读 + 主界面随时可复阅）。 */
+    static String riskDisclosureText() {
+        return "1. 严格作用范围（仅 QQ）：\n"
+                + "Astralshore 仅适配 QQ（com.tencent.mobileqq）通知，不监听也不修改微信、短信、Telegram 等其他应用的通知。本应用通过星河岛官方公开 SDK（https://astraflow.cc/island/）检测并连接宿主，不耦合星流内部实现。\n\n"
+                + "2. 高权限与敏感能力透明告知：\n"
+                + "本模块基于 Root 与 LSPosed 深度 Hook com.android.systemui 与 QQ，具备读取本机 QQ 通知、经 QQ 内核通道代发回复消息及在 QQ 进程内执行环境伪装（反 Root/Hook 检测）的能力。\n\n"
+                + "3. 隐私与本地运行承诺：\n"
+                + "本应用不申请 INTERNET 网络权限，所有通知解析、回复路由与鉴权仅在本机完成，无任何对外联网或数据外传行为。系统「敏感通知权限」不会被静默授予。\n\n"
+                + "4. 账号风控与免责提示：\n"
+                + "对第三方应用（QQ）执行 Hook、内核代发与环境伪装可能违反该应用的服务条款，存在触发账号风控、安全限制或随系统/客户端版本更新失效的风险。请充分评估后自愿使用，个人承担相关风险。\n\n"
+                + "5. 后台看门狗（可选，默认关闭）：\n"
+                + "本应用绝不在未经你同意时写入开机脚本，亦不干预星流前后台策略。如需缓解系统冻结，可在主界面手动开启「后台防冻结看门狗」并单独确认授权；关闭开关将立即删除脚本，卸载应用后脚本亦会自动自检清理。";
+    }
+
+    private void showRiskDisclosureDialog(boolean requireAgree) {
         if (isFinishing() || isDestroyed()) return;
         final Dialog d = new Dialog(this);
         d.requestWindowFeature(Window.FEATURE_NO_TITLE);
-        d.setCancelable(false);
+        d.setCancelable(!requireAgree);
 
+        LinearLayout box = makeDialogCard();
+
+        TextView title = new TextView(this);
+        title.setText("使用前风险与权限告知");
+        title.setTextSize(18f);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setTextColor(TEXT);
+        box.addView(title);
+
+        ScrollView sv = new ScrollView(this);
+        TextView body = new TextView(this);
+        body.setText(riskDisclosureText());
+        body.setTextSize(12.8f);
+        body.setTextColor(TEXT2);
+        body.setLineSpacing(dp(3), 1f);
+        sv.addView(body);
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(300));
+        slp.topMargin = dp(12);
+        box.addView(sv, slp);
+
+        if (requireAgree) {
+            final Button agree = makePrimaryDialogButton("请阅读风险告知（15s）", ACCENT);
+            agree.setEnabled(false);
+            agree.setAlpha(0.45f);
+            LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            alp.topMargin = dp(14);
+            box.addView(agree, alp);
+
+            final Button decline = makeSecondaryButton("不同意并退出");
+            LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            dlp.topMargin = dp(8);
+            box.addView(decline, dlp);
+
+            final int[] remain = {15};
+            final Runnable tick = new Runnable() {
+                @Override public void run() {
+                    if (isFinishing() || isDestroyed() || !d.isShowing()) return;
+                    if (remain[0] > 0) {
+                        agree.setText("请阅读风险告知（" + remain[0] + "s）");
+                        remain[0]--;
+                        ui.postDelayed(this, 1000);
+                    } else {
+                        agree.setText("我已知悉风险并同意使用");
+                        agree.setEnabled(true);
+                        agree.setAlpha(1f);
+                    }
+                }
+            };
+            agree.setOnClickListener(v -> {
+                uiPrefs().edit().putBoolean(KEY_ACK, true).apply();
+                d.dismiss();
+                applySelfPermissionsIfAgreed(true);
+                refresh();
+            });
+            decline.setOnClickListener(v -> {
+                d.dismiss();
+                finishAffinity();
+            });
+            showCenteredDialog(d, box);
+            d.show();
+            ui.postDelayed(tick, 1000);
+        } else {
+            final Button close = makePrimaryDialogButton("我知道了", ACCENT);
+            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            clp.topMargin = dp(14);
+            box.addView(close, clp);
+            close.setOnClickListener(v -> d.dismiss());
+            showCenteredDialog(d, box);
+            d.show();
+        }
+    }
+
+    // ───────────────────── 看门狗独立知情同意弹窗 ─────────────────────
+
+    private void showWatchdogConsentDialog() {
+        if (isFinishing() || isDestroyed()) return;
+        final Dialog d = new Dialog(this);
+        d.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        d.setCancelable(true);
+
+        LinearLayout box = makeDialogCard();
+
+        TextView title = new TextView(this);
+        title.setText("开启后台防冻结看门狗");
+        title.setTextSize(17.5f);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setTextColor(TEXT);
+        box.addView(title);
+
+        TextView body = new TextView(this);
+        body.setText("开启后将使用 Root 权限执行以下操作：\n\n"
+                + "• 写入路径：" + WATCHDOG_PATH + "\n"
+                + "• 作用范围：仅对本应用（com.islandrelay）执行防冻结与存活维护，并在你回复 QQ 时按需短暂解冻 QQ。\n"
+                + "• 边界承诺：不干预星流（AstraFlow）或任何其他应用的前后台策略、不模拟按键、不操作任务栈。\n"
+                + "• 可控清理：随时关闭本开关可立即终止进程并删除脚本；若本应用被卸载，脚本也会自动检测并自删退出。");
+        body.setTextSize(13f);
+        body.setTextColor(TEXT2);
+        body.setLineSpacing(dp(3), 1f);
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        blp.topMargin = dp(12);
+        box.addView(body, blp);
+
+        LinearLayout btnRow = new LinearLayout(this);
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rlp.topMargin = dp(16);
+
+        Button cancel = makeSecondaryButton("取消");
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        clp.rightMargin = dp(6);
+        btnRow.addView(cancel, clp);
+
+        Button confirm = makePrimaryDialogButton("同意并开启", ACCENT);
+        LinearLayout.LayoutParams okLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        okLp.leftMargin = dp(6);
+        btnRow.addView(confirm, okLp);
+
+        box.addView(btnRow, rlp);
+
+        cancel.setOnClickListener(v -> {
+            d.dismiss();
+            setWatchdogSwitchChecked(false);
+        });
+        confirm.setOnClickListener(v -> {
+            d.dismiss();
+            enableWatchdog();
+        });
+        d.setOnCancelListener(x -> setWatchdogSwitchChecked(false));
+
+        showCenteredDialog(d, box);
+        d.show();
+    }
+
+    private LinearLayout makeDialogCard() {
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(dp(20), dp(20), dp(20), dp(18));
@@ -235,74 +393,31 @@ public final class SetupActivity extends Activity {
         bg.setStroke(dp(1), CARD_BORDER);
         box.setBackground(bg);
         box.setElevation(dp(6));
+        return box;
+    }
 
-        TextView title = new TextView(this);
-        title.setText("使用前公告");
-        title.setTextSize(18f);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
-        title.setTextColor(TEXT);
-        box.addView(title);
-
-        TextView body = new TextView(this);
-        body.setText("1. Astralshore 用于把手机通知同步展示到星河岛，方便你直接在岛上查看与回复。\n\n"
-                + "2. 为提供该功能，软件会通过 LSPosed 对系统界面与 QQ 进行本地适配，所有数据仅在本机处理，不申请联网权限。\n\n"
-                + "3. 第三方环境修改可能随系统或应用版本更新而变化，请保持软件与系统环境更新，并根据自身情况合理使用。\n\n"
-                + "4. 使用过程中如遇到问题，可随时重启作用域后重试。\n\n"
-                + "5. 请确认以上说明无误后，点击下方「同意」即可开始使用。");
-        body.setTextSize(13f);
-        body.setTextColor(TEXT2);
-        body.setLineSpacing(dp(3), 1f);
-        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        blp.topMargin = dp(12);
-        box.addView(body, blp);
-
-        final Button agree = new Button(this);
-        agree.setAllCaps(false);
-        agree.setTextSize(14f);
-        agree.setTypeface(Typeface.DEFAULT_BOLD);
-        agree.setTextColor(Color.WHITE);
+    private Button makePrimaryDialogButton(String label, int color) {
+        Button b = new Button(this);
+        b.setAllCaps(false);
+        b.setTextSize(14f);
+        b.setTypeface(Typeface.DEFAULT_BOLD);
+        b.setTextColor(Color.WHITE);
         GradientDrawable abg = new GradientDrawable();
-        abg.setColor(ACCENT);
+        abg.setColor(color);
         abg.setCornerRadius(dp(10));
-        agree.setBackground(abg);
-        agree.setEnabled(false);
-        agree.setAlpha(0.45f);
-        agree.setText("请阅读公告（15s）");
-        LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        alp.topMargin = dp(16);
-        box.addView(agree, alp);
+        b.setBackground(abg);
+        b.setText(label);
+        return b;
+    }
 
-        d.setContentView(box);
+    private void showCenteredDialog(Dialog d, View content) {
+        d.setContentView(content);
         Window dw = d.getWindow();
         if (dw != null) {
             dw.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
             dw.setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.WRAP_CONTENT);
             dw.setGravity(Gravity.CENTER);
         }
-
-        final int[] remain = {15};
-        final Runnable tick = new Runnable() {
-            @Override public void run() {
-                if (isFinishing() || isDestroyed() || !d.isShowing()) return;
-                if (remain[0] > 0) {
-                    agree.setText("请阅读公告（" + remain[0] + "s）");
-                    remain[0]--;
-                    ui.postDelayed(this, 1000);
-                } else {
-                    agree.setText("同意");
-                    agree.setEnabled(true);
-                    agree.setAlpha(1f);
-                }
-            }
-        };
-        agree.setOnClickListener(v -> {
-            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(KEY_ACK, true).apply();
-            d.dismiss();
-        });
-        d.show();
-        ui.postDelayed(tick, 1000);
     }
 
     // ───────────────────── 主界面（果冻玻璃卡片 + 雾感壁纸全屏） ─────────────────────
@@ -311,7 +426,6 @@ public final class SetupActivity extends Activity {
         FrameLayout frame = new FrameLayout(this);
         frame.setBackgroundColor(BG_BASE);
 
-        // 壁纸底层：铺满整个屏幕（含状态栏/导航栏区域），自适应裁剪无黑边
         ImageView bg = new ImageView(this);
         bg.setImageResource(R.drawable.bg_wallpaper);
         bg.setScaleType(ImageView.ScaleType.CENTER_CROP);
@@ -319,7 +433,6 @@ public final class SetupActivity extends Activity {
         frame.addView(bg, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        // 轻薄雾感蒙层
         View mist = new View(this);
         GradientDrawable mg = new GradientDrawable(
                 GradientDrawable.Orientation.TOP_BOTTOM,
@@ -374,7 +487,7 @@ public final class SetupActivity extends Activity {
         titleCol.addView(title);
 
         TextView sub = new TextView(this);
-        sub.setText("ASTRALSHORE · SIGNAL DESK");
+        sub.setText("ASTRALSHORE · QQ ONLY");
         sub.setTextSize(9.5f);
         sub.setTypeface(Typeface.DEFAULT_BOLD);
         sub.setTextColor(ACCENT_DARK);
@@ -424,11 +537,81 @@ public final class SetupActivity extends Activity {
         islandVal = addGridCard(row3, true, "ISLAND", "星河岛连接");
         verVal = addGridCard(row3, false, "VERSION", "应用版本号");
 
-        // ── 快捷操作 · ACTIONS（仅保留重启作用域） ──
+        // ── 后台防冻结看门狗 · WATCHDOG（默认关闭，用户同意后授权） ──
+        addSectionHeader(root, "后台保活 · WATCHDOG", dp(16));
+
+        LinearLayout wdCard = makeGlassCard();
+        LinearLayout wdRow = new LinearLayout(this);
+        wdRow.setOrientation(LinearLayout.HORIZONTAL);
+        wdRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams wrlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        wrlp.topMargin = dp(6);
+
+        LinearLayout wdTextCol = new LinearLayout(this);
+        wdTextCol.setOrientation(LinearLayout.VERTICAL);
+        TextView wdTitle = new TextView(this);
+        wdTitle.setText("后台防冻结看门狗（可选）");
+        wdTitle.setTextSize(14f);
+        wdTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        wdTitle.setTextColor(TEXT);
+        wdTextCol.addView(wdTitle);
+
+        watchdogStatus = new TextView(this);
+        watchdogStatus.setText("检测中…");
+        watchdogStatus.setTextSize(11.5f);
+        watchdogStatus.setTextColor(TEXT2);
+        watchdogStatus.setPadding(0, dp(3), 0, 0);
+        wdTextCol.addView(watchdogStatus);
+
+        wdRow.addView(wdTextCol, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        watchdogSwitch = new Switch(this);
+        watchdogSwitch.setChecked(isWatchdogPrefEnabled());
+        watchdogSwitch.setOnCheckedChangeListener((btn, isChecked) -> {
+            if (updatingWatchdogUi) return;
+            if (!isRiskAcked()) {
+                setWatchdogSwitchChecked(false);
+                showRiskDisclosureDialog(true);
+                return;
+            }
+            if (isChecked) {
+                // 未点击知情同意弹窗「同意并开启」前不生效
+                setWatchdogSwitchChecked(false);
+                showWatchdogConsentDialog();
+            } else {
+                disableWatchdog();
+            }
+        });
+        wdRow.addView(watchdogSwitch);
+        wdCard.addView(wdRow, wrlp);
+
+        TextView wdDesc = new TextView(this);
+        wdDesc.setText("仅维持本应用不被冻结并在回复时按需解冻 QQ；绝不干预星流前后台与任务栈；关闭即立即删除脚本，卸载应用后自动自检清理。");
+        wdDesc.setTextSize(11.5f);
+        wdDesc.setTextColor(TEXT3);
+        wdDesc.setLineSpacing(dp(2f), 1f);
+        LinearLayout.LayoutParams wdlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        wdlp.topMargin = dp(8);
+        wdCard.addView(wdDesc, wdlp);
+
+        cleanLegacyWatchdogBtn = makeSecondaryButton("清除残留看门狗脚本");
+        cleanLegacyWatchdogBtn.setTextColor(DANGER);
+        cleanLegacyWatchdogBtn.setVisibility(View.GONE);
+        cleanLegacyWatchdogBtn.setOnClickListener(v -> disableWatchdog());
+        LinearLayout.LayoutParams cllp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        cllp.topMargin = dp(10);
+        wdCard.addView(cleanLegacyWatchdogBtn, cllp);
+        root.addView(wdCard);
+
+        // ── 快捷操作 · ACTIONS（重启作用域） ──
         addSectionHeader(root, "快捷操作 · ACTIONS", dp(16));
 
         LinearLayout actionCard = makeGlassCard();
-        restartBtn = makeSecondaryButton("重启作用域");
+        restartBtn = makeSecondaryButton("重启作用域（SystemUI / QQ）");
         restartBtn.setOnClickListener(v -> restartScope());
         actionCard.addView(restartBtn);
 
@@ -440,22 +623,39 @@ public final class SetupActivity extends Activity {
         actionCard.addView(actionResult);
         root.addView(actionCard);
 
-        // ── 说明 · NOTICE ──
-        addSectionHeader(root, "说明 · NOTICE", dp(16));
+        // ── 风险与合规说明 · NOTICE ──
+        addSectionHeader(root, "风险告知与说明 · NOTICE", dp(16));
 
         LinearLayout noticeCard = makeGlassCard();
         TextView notice = new TextView(this);
-        notice.setText("Astralshore 仅在本机处理通知，不申请联网权限。通过 LSPosed 对系统界面与 QQ 进行本地适配，方便在星河岛查看与回复消息；如系统或应用更新后出现异常，可点击「重启作用域」后重试。");
+        notice.setText("Astralshore 仅适配 QQ 通知，不申请 INTERNET 权限，无联网或数据外传。模块通过 Root 与 LSPosed 对 SystemUI 与 QQ 进行本机 Hook，具备读取 QQ 通知、内核代发消息与环境伪装能力，使用前请评估第三方应用条款与账号风控风险。");
         notice.setTextSize(12f);
         notice.setTextColor(TEXT2);
         notice.setLineSpacing(dp(2.5f), 1f);
         noticeCard.addView(notice);
+
+        Button viewNoticeBtn = makeSecondaryButton("查看完整风险与权限告知");
+        viewNoticeBtn.setOnClickListener(v -> showRiskDisclosureDialog(false));
+        LinearLayout.LayoutParams vnlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        vnlp.topMargin = dp(10);
+        noticeCard.addView(viewNoticeBtn, vnlp);
         root.addView(noticeCard);
 
         scroll.addView(root);
         frame.addView(scroll, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         setContentView(frame);
+    }
+
+    private void setWatchdogSwitchChecked(boolean checked) {
+        if (watchdogSwitch == null) return;
+        updatingWatchdogUi = true;
+        try {
+            watchdogSwitch.setChecked(checked);
+        } finally {
+            updatingWatchdogUi = false;
+        }
     }
 
     private void addSectionHeader(LinearLayout root, String label, int topMargin) {
@@ -621,29 +821,65 @@ public final class SetupActivity extends Activity {
         tv.setTextColor(color);
     }
 
-    // ───────────────────── 检测与自动授权 ─────────────────────
+    // ───────────────────── 检测与状态刷新 ─────────────────────
 
     private void refresh() {
-        ui.post(() -> {
-            new Thread(() -> {
-                boolean root = RootUi.available();
-                String modState = detectModuleState();
-                boolean modActive = "已激活".equals(modState);
-                String api = detectLspApiVersion();
-                String[] hook = detectHookQq();
-                boolean island = isIslandInstalled() && IslandBridge.get(this).ready();
-                String ver = getVersionName();
-                ui.post(() -> {
-                    setVal(rootVal, root ? "已获取" : "未获取", root ? OK : DANGER);
-                    setVal(modVal, modState, modActive ? OK : (modState.startsWith("已启用") ? WARN : DANGER));
-                    setVal(apiVal, api, api.startsWith("未检测") ? WARN : OK);
-                    setVal(hookVal, hook[0], "1".equals(hook[1]) ? OK : ("2".equals(hook[1]) ? WARN : DANGER));
-                    setVal(islandVal, island ? "READY" : (isIslandInstalled() ? "未连接" : "未安装"),
-                            island ? OK : (isIslandInstalled() ? WARN : DANGER));
-                    setVal(verVal, "v" + ver, ACCENT_DARK);
-                });
-            }).start();
-        });
+        ui.post(() -> new Thread(() -> {
+            boolean root = RootUi.available();
+            String modState = root ? detectModuleState() : "需 Root 检测";
+            boolean modActive = "已激活".equals(modState);
+            String api = root ? detectLspApiVersion() : readModulePropApi();
+            String[] hook = root ? detectHookQq() : new String[]{"未检测", "2"};
+            IslandBridge bridge = IslandBridge.get(this);
+            boolean hostInstalled = bridge.isHostInstalled();
+            IslandClient.State islandState = bridge.state();
+            String ver = getVersionName();
+            boolean wdInstalled = root && isWatchdogInstalled();
+            boolean wdPref = isWatchdogPrefEnabled();
+
+            ui.post(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                setVal(rootVal, root ? "已获取" : "未获取", root ? OK : DANGER);
+                setVal(modVal, modState, modActive ? OK : (modState.startsWith("已启用") ? WARN : DANGER));
+                setVal(apiVal, api, api.startsWith("未检测") ? WARN : OK);
+                setVal(hookVal, hook[0], "1".equals(hook[1]) ? OK : ("2".equals(hook[1]) ? WARN : DANGER));
+                renderIslandState(hostInstalled, islandState);
+                setVal(verVal, "v" + ver, ACCENT_DARK);
+                renderWatchdogState(wdPref, wdInstalled);
+            });
+        }).start());
+    }
+
+    private void renderIslandState(boolean hostInstalled, IslandClient.State state) {
+        if (!hostInstalled || state == IslandClient.State.NOT_INSTALLED) {
+            setVal(islandVal, "未安装/不兼容", DANGER);
+        } else if (state == IslandClient.State.READY) {
+            setVal(islandVal, "READY", OK);
+        } else if (state == IslandClient.State.REJECTED) {
+            setVal(islandVal, "连接被拒", DANGER);
+        } else {
+            setVal(islandVal, "等待连接", WARN);
+        }
+    }
+
+    private void renderWatchdogState(boolean prefEnabled, boolean scriptExists) {
+        if (prefEnabled && scriptExists) {
+            setWatchdogSwitchChecked(true);
+            setVal(watchdogStatus, "已启用（含卸载自检清理）", OK);
+            cleanLegacyWatchdogBtn.setVisibility(View.GONE);
+        } else if (prefEnabled) {
+            setWatchdogSwitchChecked(true);
+            setVal(watchdogStatus, "已授权（脚本未部署，可重新开关或重启作用域）", WARN);
+            cleanLegacyWatchdogBtn.setVisibility(View.GONE);
+        } else if (scriptExists) {
+            setWatchdogSwitchChecked(false);
+            setVal(watchdogStatus, "检测到旧版或残留脚本，建议清除或重新同意开启", WARN);
+            cleanLegacyWatchdogBtn.setVisibility(View.VISIBLE);
+        } else {
+            setWatchdogSwitchChecked(false);
+            setVal(watchdogStatus, "未启用（默认关闭）", TEXT2);
+            cleanLegacyWatchdogBtn.setVisibility(View.GONE);
+        }
     }
 
     private String getVersionName() {
@@ -654,13 +890,9 @@ public final class SetupActivity extends Activity {
         return BuildConfig.VERSION_NAME;
     }
 
-    private boolean isIslandInstalled() {
-        try {
-            getPackageManager().getPackageInfo("com.astraflow.tool", 0);
-            return true;
-        } catch (Throwable t) {
-            return false;
-        }
+    private boolean isWatchdogInstalled() {
+        String out = execRoot("test -f " + WATCHDOG_PATH + " && echo yes || echo no");
+        return out != null && out.contains("yes");
     }
 
     private String detectLspApiVersion() {
@@ -671,9 +903,13 @@ public final class SetupActivity extends Activity {
                 return hit.substring("libxposed api ".length()).trim();
             }
         }
+        return readModulePropApi();
+    }
+
+    private String readModulePropApi() {
         try (java.io.InputStream is = getClassLoader().getResourceAsStream("META-INF/xposed/module.prop")) {
             if (is != null) {
-                BufferedReader r = new BufferedReader(new InputStreamReader(is));
+                BufferedReader r = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8));
                 String line;
                 while ((line = r.readLine()) != null) {
                     line = line.trim();
@@ -698,7 +934,6 @@ public final class SetupActivity extends Activity {
                 if (hit != null && !hit.trim().isEmpty()) return hit.trim();
             }
         }
-        // 兜底：扫候选端口（47721~47724）
         String all = execRoot("grep -i -E ':BA69|:BA6A|:BA6B|:BA6C' /proc/net/tcp /proc/net/tcp6 2>/dev/null | head -1");
         return all == null ? null : all.trim();
     }
@@ -756,62 +991,115 @@ public final class SetupActivity extends Activity {
         return "未激活";
     }
 
-    private void autoGrantIfRoot(boolean force) {
+    // ───────────────────── 同意后的本应用自身授权（零敏感通知静默赋权 · 零星流干预 · 零静默看门狗） ─────────────────────
+
+    /**
+     * 构造本应用自身最小必要权限配置脚本（纯静态，便于单元测试核验边界）：
+     *   - 仅作用于本应用自身（pkg）；
+     *   - 严禁静默授予 RECEIVE_SENSITIVE_NOTIFICATIONS；
+     *   - 严禁触碰星流（com.astraflow.tool）或其他无关应用；
+     *   - 严禁静默写入看门狗脚本。
+     */
+    static String buildSelfGrantCmd(String pkg) {
+        return "cmd notification allow_listener " + pkg + "/" + pkg + ".RelayListener; "
+                + "pm grant " + pkg + " android.permission.POST_NOTIFICATIONS; "
+                + "dumpsys deviceidle whitelist +" + pkg + "; "
+                + "cmd appops set " + pkg + " RUN_IN_BACKGROUND allow; "
+                + "cmd appops set " + pkg + " RUN_ANY_IN_BACKGROUND allow; "
+                + "cmd appops set " + pkg + " WAKE_LOCK allow; "
+                + "am set-standby-bucket " + pkg + " active; "
+                + "cmd activity unfreeze --sticky " + pkg + "; true";
+    }
+
+    private void applySelfPermissionsIfAgreed(boolean force) {
+        if (!isRiskAcked()) return;
         synchronized (SetupActivity.class) {
             if (sGranting) return;
-            if (!force && sAutoGranted) return;
+            if (!force && sSelfGranted) return;
             sGranting = true;
         }
         new Thread(() -> {
             try {
                 if (!RootUi.available()) return;
                 String pkg = getPackageName();
-                execRoot("cmd notification allow_listener " + pkg + "/" + pkg + ".RelayListener");
-                execRoot("pm grant " + pkg + " android.permission.POST_NOTIFICATIONS");
-                execRoot("dumpsys deviceidle whitelist +" + pkg);
-                execRoot("cmd appops set " + pkg + " RUN_IN_BACKGROUND allow; "
-                        + "cmd appops set " + pkg + " RUN_ANY_IN_BACKGROUND allow; "
-                        + "cmd appops set " + pkg + " WAKE_LOCK allow; "
-                        + "cmd appops set " + pkg + " RECEIVE_SENSITIVE_NOTIFICATIONS allow");
-                execRoot("am set-standby-bucket " + pkg + " active");
-                // 星流（AstraFlow）保活授权：ColorOS OplusAppStartupManager 会拦截
-                // systemui 经 PushSessionProvider 拉起星流（prevent start com.astraflow.tool），
-                // 星流进程一死，岛上回复会话就断，通知回复无法返回 QQ。
-                String astra = "com.astraflow.tool";
-                String appUid = String.valueOf(android.os.Process.myUid());
-                String qqUid = detectUid("com.tencent.mobileqq");
-                String astraUid = detectUid(astra);
-                if (!astraUid.isEmpty()) {
-                    execRoot("dumpsys deviceidle whitelist +" + astra);
-                    execRoot("cmd appops set " + astra + " RUN_IN_BACKGROUND allow; "
-                            + "cmd appops set " + astra + " RUN_ANY_IN_BACKGROUND allow; "
-                            + "cmd appops set " + astra + " WAKE_LOCK allow");
-                    execRoot("am set-standby-bucket " + astra + " active; am set-inactive " + astra + " false");
-                    // ColorOS Hans 会把后台进程标记 FROZEN，AMS 随之 DEFER_BY_OPLUS 无限期
-                    // 挂起发往本应用的 manifest 广播（REPLY_RESULT 回复广播首当其冲）。
-                    // cgroup.freeze=0 解不了这个状态位，必须用 AMS 的 sticky unfreeze。
-                    execRoot("cmd activity unfreeze --sticky " + pkg + "; "
-                            + "cmd activity unfreeze --sticky " + astra);
-                } else {
-                    execRoot("cmd activity unfreeze --sticky " + pkg);
+                execRoot(buildSelfGrantCmd(pkg));
+                // 仅当用户此前在开关中明确知情同意开启了看门狗，才同步更新看门狗中的当前 UID。
+                if (isWatchdogPrefEnabled()) {
+                    deployWatchdogInternal(pkg);
                 }
-                // 看门狗脚本：动态读取本应用与 QQ 的 UID，每次启动重写并重启看门狗，
-                // 避免重装后 UID 变化（如 10035 → 10045）导致解冻失效。
-                String wd = "/data/adb/service.d/01-islandrelay-watchdog.sh";
-                String script = buildWatchdogScript(pkg, appUid, qqUid, astraUid);
-                String b64 = android.util.Base64.encodeToString(
-                        script.getBytes(java.nio.charset.StandardCharsets.UTF_8),
-                        android.util.Base64.NO_WRAP);
-                execRoot(buildWatchdogInstallCmd(wd, b64));
-                sAutoGranted = true;
-                Log.i(TAG, "autoGrant completed appUid=" + appUid + " qqUid=" + qqUid + " astraUid=" + astraUid);
+                sSelfGranted = true;
+                Log.i(TAG, "applySelfPermissions completed pkg=" + pkg);
             } catch (Throwable t) {
-                Log.w(TAG, "autoGrant fail: " + t);
+                Log.w(TAG, "applySelfPermissions fail: " + t);
             } finally {
                 sGranting = false;
                 ui.post(this::refresh);
             }
         }).start();
+    }
+
+    // ───────────────────── 可控看门狗：同意后安装 / 随时关闭清除 / 卸载自检自删 ─────────────────────
+
+    private void enableWatchdog() {
+        watchdogSwitch.setEnabled(false);
+        actionResult.setText("正在按授权写入并启动后台防冻结看门狗…");
+        new Thread(() -> {
+            boolean ok = false;
+            try {
+                if (RootUi.available()) {
+                    ok = deployWatchdogInternal(getPackageName());
+                    if (ok) {
+                        uiPrefs().edit().putBoolean(KEY_WATCHDOG_ENABLED, true).apply();
+                    }
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "enableWatchdog fail: " + t);
+            }
+            final boolean fok = ok;
+            ui.post(() -> {
+                watchdogSwitch.setEnabled(true);
+                actionResult.setText(fok
+                        ? "后台防冻结看门狗已启用（可随时关闭清除）"
+                        : "看门狗启用失败，请确认 Root 权限后重试");
+                refresh();
+            });
+        }).start();
+    }
+
+    private void disableWatchdog() {
+        watchdogSwitch.setEnabled(false);
+        cleanLegacyWatchdogBtn.setEnabled(false);
+        actionResult.setText("正在停止并清除后台看门狗脚本…");
+        new Thread(() -> {
+            boolean ok = false;
+            try {
+                uiPrefs().edit().putBoolean(KEY_WATCHDOG_ENABLED, false).apply();
+                if (RootUi.available()) {
+                    ok = execRoot(buildWatchdogRemoveCmd(WATCHDOG_PATH)) != null;
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "disableWatchdog fail: " + t);
+            }
+            final boolean fok = ok;
+            ui.post(() -> {
+                watchdogSwitch.setEnabled(true);
+                cleanLegacyWatchdogBtn.setEnabled(true);
+                actionResult.setText(fok
+                        ? "后台看门狗已停止并彻底删除"
+                        : "看门狗清理命令执行异常，请重试");
+                refresh();
+            });
+        }).start();
+    }
+
+    private boolean deployWatchdogInternal(String pkg) {
+        String appUid = String.valueOf(android.os.Process.myUid());
+        String qqUid = detectUid(ReplyKeys.QQ_PACKAGE);
+        String script = buildWatchdogScript(pkg, appUid, qqUid);
+        String b64 = android.util.Base64.encodeToString(
+                script.getBytes(StandardCharsets.UTF_8),
+                android.util.Base64.NO_WRAP);
+        return execRoot(buildWatchdogInstallCmd(WATCHDOG_PATH, b64)) != null;
     }
 
     /** 从应用 UID 推导 Android userId（主空间为 0，分身/多用户为 uid / 100000）。 */
@@ -829,39 +1117,40 @@ public final class SetupActivity extends Activity {
     }
 
     /**
-     * 构造 root 保活看门狗脚本（纯静态方法，便于单元测试校验安全不变式）：
-     *   - 所有 uid_ 路径展开均受 [ -n "$..._UID" ] 保护，防止空 UID 误展开为 uid_；
-     *   - APP_UID 与 ASTRA_UID 均纳入每 1s 快速 cgroup.freeze=0，消除星流 10s 拉锯抖动；
-     *   - 未装星流（-z "$ASTRA_UID"）时跳过整个星流保活/拉起分支，避免每 10s 白跑 dumpsys window；
-     *   - pidof 结果按空白逐 PID 遍历设置 oom_score_adj；
-     *   - 星流拉起后仅当原本明确不在前台、确实由本次 content query 成功拉起并误弹前景时才切回桌面，
-     *     且仅在确认原本无星流任务栈且已退居后台后才移除新建任务栈，避免误杀正在使用的任务。
+     * 构造最小化防冻结看门狗脚本（纯静态方法，便于单元测试核验安全与合规不变式）：
+     *   - 仅管理本应用（pkg / APP_UID）防冻结与回复触发时的 QQ_UID 按需解冻；
+     *   - 绝不包含星流（com.astraflow.tool）任何保活、代理探测、模拟 HOME 键或任务栈清理逻辑；
+     *   - 内置卸载自检清理：检测到本应用目录不存在且 pm path 无安装记录时，立即自删脚本并退出；
+     *   - 所有 uid_ 路径展开受 [ -n "$..._UID" ] 保护，pidof 逐 PID 遍历设置 oom_score_adj。
      */
-    static String buildWatchdogScript(String pkg, String appUid, String qqUid, String astraUid) {
-        String astra = "com.astraflow.tool";
+    static String buildWatchdogScript(String pkg, String appUid, String qqUid) {
         String safeApp = appUid == null ? "" : appUid.trim();
         String safeQq = qqUid == null ? "" : qqUid.trim();
-        String safeAstra = astraUid == null ? "" : astraUid.trim();
         int userId = parseUserIdFromUid(safeApp);
-        String wakePath = String.join("/", "", "data", "user", String.valueOf(userId),
-                pkg, "files", "wake_qq");
+        String appDir = String.join("/", "", "data", "user", String.valueOf(userId), pkg);
+        String wakePath = appDir + "/files/wake_qq";
         return "#!/system/bin/sh\n"
+                + "WD=" + WATCHDOG_PATH + "\n"
+                + "PKG=" + pkg + "\n"
+                + "APP_DIR=" + appDir + "\n"
                 + "WAKE=" + wakePath + "\n"
                 + "APP_UID=" + safeApp + "\n"
                 + "QQ_UID=" + safeQq + "\n"
-                + "ASTRA_UID=" + safeAstra + "\n"
-                // v2.27：boot 等待必须在 while 之外。放在循环体内等于每秒 fork 一次
-                // getprop（开机阶段 AMS 未就绪，unfreeze 也没意义）。
                 + "while [ \"$(getprop sys.boot_completed 2>/dev/null)\" != \"1\" ]; do sleep 2; done\n"
-                // 快检（1s）：wake_qq 需要秒级响应，APP_UID 与 ASTRA_UID 同步每 1s 解冻消除拉锯抖动。
-                // 慢检（10s）：cmd activity unfreeze 与保活巡检会 fork 多个进程。
+                + "self_cleanup_if_uninstalled() {\n"
+                + "  if [ ! -d \"$APP_DIR\" ]; then\n"
+                + "    sleep 2\n"
+                + "    if [ ! -d \"$APP_DIR\" ] && ! pm path \"$PKG\" 2>/dev/null | grep -q '^package:'; then\n"
+                + "      rm -f \"$WD\" \"${WD}.tmp\" 2>/dev/null\n"
+                + "      exit 0\n"
+                + "    fi\n"
+                + "  fi\n"
+                + "}\n"
+                + "self_cleanup_if_uninstalled\n"
                 + "TICK=0\n"
                 + "while true; do\n"
                 + "  if [ -n \"$APP_UID\" ]; then\n"
                 + "    for f in /sys/fs/cgroup/apps/uid_${APP_UID}/pid_*/cgroup.freeze; do [ -f \"$f\" ] && echo 0 > \"$f\" 2>/dev/null; done\n"
-                + "  fi\n"
-                + "  if [ -n \"$ASTRA_UID\" ]; then\n"
-                + "    for f in /sys/fs/cgroup/apps/uid_${ASTRA_UID}/pid_*/cgroup.freeze; do [ -f \"$f\" ] && echo 0 > \"$f\" 2>/dev/null; done\n"
                 + "  fi\n"
                 + "  if [ -f \"$WAKE\" ]; then\n"
                 + "    rm -f \"$WAKE\" 2>/dev/null\n"
@@ -870,49 +1159,13 @@ public final class SetupActivity extends Activity {
                 + "    fi\n"
                 + "  fi\n"
                 + "  if [ $((TICK % 10)) -eq 0 ]; then\n"
-                // 每轮重申 sticky unfreeze：Hans 会随进程状态重新冻结，不重申广播会被挂起。
-                + "    cmd activity unfreeze --sticky " + pkg + " >/dev/null 2>&1\n"
-                + "    P=$(pidof " + pkg + " 2>/dev/null)\n"
+                + "    self_cleanup_if_uninstalled\n"
+                + "    cmd activity unfreeze --sticky \"$PKG\" >/dev/null 2>&1\n"
+                + "    P=$(pidof \"$PKG\" 2>/dev/null)\n"
                 + "    if [ -z \"$P\" ]; then\n"
-                + "      am start-foreground-service -n " + pkg + "/.KeepAlive >/dev/null 2>&1\n"
+                + "      am start-foreground-service -n \"$PKG/.KeepAlive\" >/dev/null 2>&1\n"
                 + "    else\n"
                 + "      for p in $P; do echo -900 > /proc/$p/oom_score_adj 2>/dev/null; done\n"
-                + "    fi\n"
-                // 星流保活：仅在已安装星流（-n "$ASTRA_UID"）时执行，避免未装星流每 10s 白跑 dumpsys window。
-                + "    if [ -n \"$ASTRA_UID\" ]; then\n"
-                + "      cmd activity unfreeze --sticky " + astra + " >/dev/null 2>&1\n"
-                + "      AP=$(pidof " + astra + " 2>/dev/null)\n"
-                + "      if [ -z \"$AP\" ]; then\n"
-                + "        FOCUS=$(dumpsys window 2>/dev/null | grep mCurrentFocus)\n"
-                + "        case \"$FOCUS\" in\n"
-                + "          \"\"|*com.astraflow.tool*) ;;\n"
-                + "          *)\n"
-                + "            PREV_TID=$(am stack list 2>/dev/null | grep com.astraflow.tool | grep -o 'taskId=[0-9]*' | head -1 | cut -d= -f2)\n"
-                + "            if content query --uri content://com.astraflow.tool.proxy >/dev/null 2>&1; then\n"
-                + "              sleep 1\n"
-                + "              FOCUS2=$(dumpsys window 2>/dev/null | grep mCurrentFocus)\n"
-                + "              case \"$FOCUS2\" in\n"
-                + "                *com.astraflow.tool*)\n"
-                + "                  input keyevent KEYCODE_HOME\n"
-                + "                  sleep 1\n"
-                + "                  FOCUS3=$(dumpsys window 2>/dev/null | grep mCurrentFocus)\n"
-                + "                  case \"$FOCUS3\" in\n"
-                + "                    *com.astraflow.tool*) ;;\n"
-                + "                    *)\n"
-                + "                      if [ -z \"$PREV_TID\" ]; then\n"
-                + "                        TID=$(am stack list 2>/dev/null | grep com.astraflow.tool | grep -o 'taskId=[0-9]*' | head -1 | cut -d= -f2)\n"
-                + "                        [ -n \"$TID\" ] && am stack remove \"$TID\" >/dev/null 2>&1\n"
-                + "                      fi\n"
-                + "                      ;;\n"
-                + "                  esac\n"
-                + "                  ;;\n"
-                + "              esac\n"
-                + "            fi\n"
-                + "            ;;\n"
-                + "        esac\n"
-                + "      else\n"
-                + "        for p in $AP; do echo -900 > /proc/$p/oom_score_adj 2>/dev/null; done\n"
-                + "      fi\n"
                 + "    fi\n"
                 + "  fi\n"
                 + "  TICK=$(( (TICK + 1) % 10 ))\n"
@@ -921,22 +1174,34 @@ public final class SetupActivity extends Activity {
     }
 
     /**
-     * 构造写入并重启看门狗的 shell 命令：
-     *   - 先写 .tmp 并 chmod 755 后 mv -f 原子替换，避免半写窗口；
-     *   - awk 按整行 $0 包含脚本路径匹配（覆盖 sh / /system/bin/sh / busybox sh / 直接执行），
-     *     并排除当前执行壳（$1!=self）、awk 自身与安装器命令本身。
+     * 构造写入并重启看门狗的 shell 脚本（经 RootShell stdin 执行，base64 内容走 heredoc 不进命令行参数）：
+     *   - 先写 .tmp 并 chmod 755 后 mv -f 原子替换；
+     *   - 停掉旧看门狗进程后通过 setsid 脱离终端与标准流启动。
      */
     static String buildWatchdogInstallCmd(String wd, String b64) {
         String tmp = wd + ".tmp";
-        return "mkdir -p /data/adb/service.d && "
-                + "echo '" + b64 + "' | base64 -d > " + tmp + " && "
-                + "chmod 755 " + tmp + " && "
-                + "mv -f " + tmp + " " + wd + " || exit 1; "
+        return "mkdir -p /data/adb/service.d || exit 1\n"
+                + "base64 -d <<'__ILR_WD_EOF__' > " + tmp + "\n"
+                + b64 + "\n"
+                + "__ILR_WD_EOF__\n"
+                + "[ $? -eq 0 ] || exit 1\n"
+                + "chmod 755 " + tmp + " && mv -f " + tmp + " " + wd + " || exit 1\n"
                 + "OLD=$(ps -A -o PID,ARGS | awk -v wd=\"" + wd + "\" -v self=\"$$\" "
                 + "'index($0, wd)>0 && $1!=self && index($0, \"awk\")==0 "
-                + "&& index($0, \"base64\")==0 && index($0, \"setsid\")==0 {print $1}'); "
-                + "[ -n \"$OLD\" ] && kill $OLD 2>/dev/null; "
-                + "setsid /system/bin/sh " + wd + " </dev/null >/dev/null 2>&1 &";
+                + "&& index($0, \"base64\")==0 && index($0, \"setsid\")==0 {print $1}')\n"
+                + "[ -n \"$OLD\" ] && kill $OLD 2>/dev/null\n"
+                + "setsid /system/bin/sh " + wd + " </dev/null >/dev/null 2>&1 &\n"
+                + "true";
+    }
+
+    /** 构造停止运行中的看门狗进程并彻底删除脚本与临时文件的 shell 脚本。 */
+    static String buildWatchdogRemoveCmd(String wd) {
+        String tmp = wd + ".tmp";
+        return "OLD=$(ps -A -o PID,ARGS | awk -v wd=\"" + wd + "\" -v self=\"$$\" "
+                + "'index($0, wd)>0 && $1!=self && index($0, \"awk\")==0 {print $1}')\n"
+                + "[ -n \"$OLD\" ] && kill $OLD 2>/dev/null\n"
+                + "rm -f " + wd + " " + tmp + " 2>/dev/null\n"
+                + "true";
     }
 
     /** 校验应用 UID 是否有效：排除 0 / 999 私有 mount namespace 假 UID，兼容多用户 7 位 UID。 */
@@ -952,11 +1217,6 @@ public final class SetupActivity extends Activity {
         }
     }
 
-    /**
-     * v2.17：改用 PackageManager 取真实 app UID。旧实现用 root stat /data/data/<pkg>，
-     * 在 app 私有 mount namespace 下解析成 0（QQ）/ 999（星流系统用户号），导致看门狗
-     * 拿 uid_0 / uid_999 去解冻 cgroup，对 QQ 与星流完全无效。同时删除硬编码兜底并排除 999。
-     */
     private String detectUid(String pkg) {
         try {
             int uid = getPackageManager().getPackageUid(pkg, 0);
@@ -971,20 +1231,23 @@ public final class SetupActivity extends Activity {
         return "";
     }
 
-    // ───────────────────── 重启作用域 ─────────────────────
+    // ───────────────────── 重启作用域（仅 SystemUI 与 QQ，绝不拉起星流内部组件） ─────────────────────
+
+    static String buildRestartScopeCmd() {
+        return "P=$(pidof com.android.systemui); [ -n \"$P\" ] && kill $P; "
+                + "am force-stop com.tencent.mobileqq; sleep 1; "
+                + "am start -n com.tencent.mobileqq/.activity.SplashActivity >/dev/null 2>&1; true";
+    }
 
     private void restartScope() {
+        if (!isRiskAcked()) {
+            showRiskDisclosureDialog(true);
+            return;
+        }
         restartBtn.setEnabled(false);
-        actionResult.setText("正在重启作用域（QQ / SystemUI）…");
+        actionResult.setText("正在重启作用域（SystemUI / QQ）…");
         new Thread(() -> {
-            // 先重启 SystemUI（ColorOS 会自动拉起）
-            execRoot("P=$(pidof com.android.systemui); [ -n \"$P\" ] && kill $P; true");
-            // 重启 QQ：force-stop 后必须重新拉起，否则 QQ 进入 stopped 状态收不到推送、CommandServer 也不会监听
-            // ColorOS 上 am start -a MAIN -c LAUNCHER -p <pkg> 解析失败（unable to
-            // resolve Intent，实测 2026-12-24），必须用显式组件。
-            execRoot("am force-stop com.tencent.mobileqq; sleep 1; "
-                    + "am start -n com.tencent.mobileqq/.activity.SplashActivity >/dev/null 2>&1");
-            // 等待 QQ 进程与本地回环端口恢复（最多 15 秒）
+            execRoot(buildRestartScopeCmd());
             boolean up = false;
             for (int i = 0; i < 15; i++) {
                 sleep(1000);
@@ -995,10 +1258,7 @@ public final class SetupActivity extends Activity {
                 }
             }
             Log.i(TAG, "restartScope: QQ restarted, portUp=" + up);
-            // SystemUI 重启会断开星流的 PushSessionProvider 连接；重新拉起星流，
-            // 避免岛内回复会话失效（回复无法返回 QQ）。
-            execRoot("am start -n com.astraflow.tool/.LauncherBlueLight >/dev/null 2>&1; true");
-            autoGrantIfRoot(true);
+            applySelfPermissionsIfAgreed(true);
             final boolean fup = up;
             ui.postDelayed(() -> {
                 restartBtn.setEnabled(true);
@@ -1020,62 +1280,9 @@ public final class SetupActivity extends Activity {
         return Math.round(v * getResources().getDisplayMetrics().density);
     }
 
-    /**
-     * v2.17：优先 su -M -c（全局 mount namespace；看门狗写 /data/adb、app 读 QQ/systemui 文件都在真实视图），
-     * 并对子进程加 8s 超时 + destroyForcibly；v2.31：仅在 exitValue()==0 时采信输出，失败尝试下一候选 su。
-     */
+    /** 全部通过 {@link RootShell} 经 su stdin 执行（优先全局 mount namespace -M），绝不使用 -c 参数。 */
     private String execRoot(String cmd) {
-        String[][] cands = {
-                {"/system/bin/su", "-M", "-c", cmd},
-                {"/system/bin/su", "-c", cmd},
-                {"su", "-M", "-c", cmd},
-                {"su", "-c", cmd},
-        };
-        for (String[] c : cands) {
-            Process p = null;
-            try {
-                p = new ProcessBuilder(c).redirectErrorStream(true).start();
-                final Process fp = p;
-                final StringBuilder sb = new StringBuilder();
-                Thread reader = new Thread(() -> {
-                    try (BufferedReader r = new BufferedReader(new InputStreamReader(fp.getInputStream()))) {
-                        String line;
-                        while ((line = r.readLine()) != null) sb.append(line).append('\n');
-                    } catch (Throwable ignored) {}
-                });
-                reader.setDaemon(true);
-                reader.start();
-                boolean done = p.waitFor(8, java.util.concurrent.TimeUnit.SECONDS);
-                if (!done) {
-                    p.destroyForcibly();
-                    Log.w(TAG, "execRoot timeout, killed");
-                    reader.join(300);
-                    continue;
-                }
-                reader.join(600);
-                if (p.exitValue() == 0) {
-                    return sb.toString();
-                }
-            } catch (Throwable t) {
-                // try next candidate
-            } finally {
-                if (p != null) {
-                    closeQuietly(p.getOutputStream());
-                    closeQuietly(p.getInputStream());
-                    closeQuietly(p.getErrorStream());
-                    try {
-                        if (p.isAlive()) p.destroyForcibly();
-                        else p.destroy();
-                    } catch (Throwable ignored) {}
-                }
-            }
-        }
-        return null;
-    }
-
-    private static void closeQuietly(Closeable c) {
-        if (c == null) return;
-        try { c.close(); } catch (Throwable ignored) {}
+        return RootShell.execForOutput(cmd, ROOT_CMD_TIMEOUT_MS, true, true, true);
     }
 
     private void send(String action, boolean foreground) {
@@ -1088,9 +1295,6 @@ public final class SetupActivity extends Activity {
     }
 
     private void handleExtra(Intent it) {
-        // 安全：SetupActivity 是 exported=true，本机任意第三方应用都能 startActivity 传 cmd。
-        // 这些命令（send/dump/test）会借用本应用 Token 驱动 QQ 内核发消息，属越权通道。
-        // release 包一律不处理，只在 debug 构建保留自测能力。
         if (!BuildConfig.DEBUG) return;
         String cmd = it == null ? null : it.getStringExtra("cmd");
         if (cmd == null) return;

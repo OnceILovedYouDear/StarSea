@@ -289,14 +289,8 @@ public final class KeepAlive extends Service {
     }
 
     /**
-     * 对照实验：投一条带 RemoteInput action 的通知。
-     *
-     * 目的：验证星流（AstraFlow）对「通知自带 RemoteInput」的原生通知
-     * 是画内联输入行，还是继续画「浮窗回复」按钮。
-     *
-     * 星流 dex 里同时存在 getActions / getRemoteInputs /
-     * [Landroid/app/Notification$Action; 与 SmallWindowReplyController，
-     * 说明它按 RemoteInput 有无二选一。这一条就是给那个分支喂输入。
+     * 对照实验（仅 debug）：投一条带 RemoteInput action 的自测通知，
+     * 验证通知自带 RemoteInput 时的回复广播链路。
      */
     private void postTestNotificationWithRemoteInput() {
         NotificationManager nm = getSystemService(NotificationManager.class);
@@ -378,8 +372,7 @@ public final class KeepAlive extends Service {
         String body = "探针 #" + (System.currentTimeMillis() % 100000)
                 + " - 本条通知本身不带 RemoteInput，靠 systemui 侧补丁补上。";
 
-        // 用 MessagingStyle：真实 IM（QQ/微信）的通知就是这种形态。
-        // 星流按通知形态判断是否走消息分支，普通 BigTextStyle 它不上岛。
+        // 用 MessagingStyle 构造消息形态自测通知（仅 debug）
         android.app.Person me = new android.app.Person.Builder()
                 .setName("我").build();
         android.app.Person peer = new android.app.Person.Builder()

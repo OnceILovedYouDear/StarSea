@@ -3,13 +3,8 @@ package com.islandrelay;
 import android.content.Context;
 import android.util.Log;
 
-import java.io.BufferedReader;
-import java.io.Closeable;
 import java.io.File;
-import java.io.InputStream;
-import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -284,12 +279,20 @@ final class QqSocketSender {
         return line != null && line.startsWith("OK");
     }
 
+    /** 构造经 su stdin heredoc 发送给 base64 -d | nc 的脚本（token 与消息正文绝不进命令行参数）。 */
+    static String buildRootTalkScript(String b64Payload, int timeoutSec, int ncWaitSec, int port) {
+        return "base64 -d <<'__ILR_REQ_EOF__' | timeout " + timeoutSec
+                + " nc -w " + ncWaitSec + " 127.0.0.1 " + port + "\n"
+                + b64Payload + "\n"
+                + "__ILR_REQ_EOF__";
+    }
+
     /**
-     * 用 root 子进程（su + nc）与 QQ 内核做一次一问一答：
-     * 自动附带 AUTH token 并读取 QQ 实际监听端口；带 Java 侧严格超时保护 + 独立读线程 + 流关闭。
+     * 用 root 子进程（su -M via stdin + heredoc + nc）与 QQ 内核做一次一问一答：
+     * 自动附带 AUTH token 并读取 QQ 实际监听端口；命令行参数不含 -c / token / 消息内容；
+     * 带 Java 侧严格超时保护 + 独立读线程 + 流关闭。
      */
     private static String rootTalk(String request, int timeoutSec, int ncWaitSec) {
-        Process p = null;
         try {
             String token = token();
             if (token == null) {
@@ -300,85 +303,34 @@ final class QqSocketSender {
             String b64 = android.util.Base64.encodeToString(
                     payload.getBytes(StandardCharsets.UTF_8), android.util.Base64.NO_WRAP);
             int port = ChannelAuth.readQqPort();
-            String cmd = "printf '%s' '" + b64 + "' | base64 -d | timeout " + timeoutSec
-                    + " nc -w " + ncWaitSec + " 127.0.0.1 " + port;
-            long startNs = System.nanoTime();
-            // -M：root 子进程切到全局 mount namespace（KernelSU/Magisk 均支持）；
-            // 不合并 stderr，避免 su/nc 告警污染协议首行解析。
-            p = new ProcessBuilder("/system/bin/su", "-M", "-c", cmd).start();
-            final Process fp = p;
+            String script = buildRootTalkScript(b64, timeoutSec, ncWaitSec, port);
+
             final AtomicReference<String> firstRef = new AtomicReference<>();
             final AtomicReference<String> secondRef = new AtomicReference<>();
             final AtomicBoolean authedRef = new AtomicBoolean(false);
 
-            Thread reader = new Thread(() -> {
-                try (BufferedReader r = new BufferedReader(
-                        new InputStreamReader(fp.getInputStream(), StandardCharsets.UTF_8))) {
-                    String first = r.readLine();
-                    if (first != null) {
-                        first = first.trim();
-                        firstRef.set(first);
-                        if (first.startsWith("OK\tauthed")) {
-                            authedRef.set(true);
-                            String second = r.readLine();
-                            if (second != null) secondRef.set(second.trim());
-                        }
+            long waitMs = Math.max(1L, timeoutSec + 2L) * 1000L;
+            String[] argv = RootShell.suCandidates(true, false)[0];
+            RootShell.Result r = RootShell.execStreaming(argv, script, waitMs, false, rawLine -> {
+                String line = rawLine == null ? "" : rawLine.trim();
+                if (firstRef.compareAndSet(null, line)) {
+                    if (line.startsWith("OK\tauthed")) {
+                        authedRef.set(true);
                     }
-                } catch (Throwable ignored) {}
+                } else if (authedRef.get()) {
+                    secondRef.compareAndSet(null, line);
+                }
             });
-            reader.setDaemon(true);
-            reader.start();
 
-            Thread errDrainer = new Thread(() -> {
-                try (InputStream err = fp.getErrorStream()) {
-                    byte[] buf = new byte[256];
-                    while (err.read(buf) != -1) { /* drain stderr */ }
-                } catch (Throwable ignored) {}
-            });
-            errDrainer.setDaemon(true);
-            errDrainer.start();
-
-            long waitSec = Math.max(1L, timeoutSec + 2L);
-            boolean exited = p.waitFor(waitSec, TimeUnit.SECONDS);
-            long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs);
-            int exitCode = -1;
-            if (!exited) {
-                p.destroyForcibly();
-                closeQuietly(p.getInputStream());
-                closeQuietly(p.getErrorStream());
-                closeQuietly(p.getOutputStream());
-                Log.w(TAG, "qqsend: rootTalk java waitFor timeout (" + waitSec + "s), killed");
-            } else {
-                exitCode = p.exitValue();
-            }
-            reader.join(500);
-            errDrainer.join(200);
-
-            return classifyTalkOutcome(exited, exitCode, authedRef.get(),
-                    firstRef.get(), secondRef.get(), elapsedMs, ncWaitSec);
+            return classifyTalkOutcome(r.exited, r.exitCode, authedRef.get(),
+                    firstRef.get(), secondRef.get(), r.elapsedMs, ncWaitSec);
         } catch (InterruptedException ie) {
             Thread.currentThread().interrupt();
-            if (p != null) try { p.destroyForcibly(); } catch (Throwable ignored) {}
             Log.w(TAG, "qqsend: rootTalk interrupted");
             return ReplyKeys.STATUS_UNKNOWN + "\tinterrupted";
         } catch (Throwable e) {
             Log.w(TAG, "qqsend: rootTalk fail " + e.getClass().getSimpleName() + " " + e.getMessage());
             return null;
-        } finally {
-            if (p != null) {
-                closeQuietly(p.getOutputStream());
-                closeQuietly(p.getInputStream());
-                closeQuietly(p.getErrorStream());
-                try {
-                    if (p.isAlive()) p.destroyForcibly();
-                    else p.destroy();
-                } catch (Throwable ignored) {}
-            }
         }
-    }
-
-    private static void closeQuietly(Closeable c) {
-        if (c == null) return;
-        try { c.close(); } catch (Throwable ignored) {}
     }
 }

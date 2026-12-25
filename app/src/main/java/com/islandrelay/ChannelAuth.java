@@ -5,13 +5,7 @@ import android.content.SharedPreferences;
 import android.util.Base64;
 import android.util.Log;
 
-import java.io.BufferedReader;
-import java.io.Closeable;
-import java.io.InputStream;
-import java.io.InputStreamReader;
-import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
-import java.util.concurrent.TimeUnit;
 
 /**
  * 本地回环通道（127.0.0.1:47721）的共享鉴权凭据。
@@ -36,7 +30,9 @@ import java.util.concurrent.TimeUnit;
  *   - 路径按当前 userId 动态生成（兼容多用户/分身，消除硬编码路径）。
  *   - 探查命令同步校验 .ilr_t 与 .islandrelay_channel 的属主与 600 权限，异常自动重写自愈。
  *   - 写入补充 chcon --reference=<父目录> 对齐 SELinux MCS category。
- *   - execRoot 独立排空 stderr，防止 su 吐告警污染首行解析。
+ * v2.33 加固：
+ *   - 全部 su 调用经 {@link RootShell} 走 stdin（绝不使用 su -c 参数暴露命令或 token）；
+ *   - 写盘凭据经 heredoc 走 stdin 传入，避免 token 出现在任何子进程 argv 中。
  */
 final class ChannelAuth {
 
@@ -238,18 +234,7 @@ final class ChannelAuth {
                     && token.equals(sLastSyncedToken)
                     && st.matchesQq(token, qqUid);
             if (!qqHealthy) {
-                String qqDir = qqFiles();
-                String qqTok = qqTokenFile();
-                String tmp = qqTok + ".tmp";
-                String cmd = "mkdir -p " + qqDir + " && "
-                        + "printf '%s' '" + token + "' > " + tmp + " && "
-                        + "chown " + qqUid + ":" + qqUid + " " + tmp + " && "
-                        + "chmod 600 " + tmp + " && "
-                        + "(chcon --reference=" + qqDir + " " + tmp + " 2>/dev/null || true) && "
-                        + "mv -f " + tmp + " " + qqTok + " && "
-                        // 清掉更早版本用的旧文件名，避免两套名字并存。
-                        + "rm -f " + qqDir + "/.islandrelay_token "
-                        + qqDir + "/.islandrelay_port";
+                String cmd = buildWriteQqTokenScript(qqFiles(), qqTokenFile(), token, qqUid);
                 if (runRoot(cmd)) {
                     sLastSyncedToken = token;
                 }
@@ -286,15 +271,7 @@ final class ChannelAuth {
                     && st.matchesSysui(token, port, sysuiUid)) {
                 return;
             }
-            String sysDir = sysuiFiles();
-            String sysCh = sysuiChannelFile();
-            String tmp = sysCh + ".tmp";
-            String cmd = "mkdir -p " + sysDir + " && "
-                    + "printf '%s\\n%s' '" + token + "' '" + port + "' > " + tmp + " && "
-                    + "chown " + sysuiUid + ":" + sysuiUid + " " + tmp + " && "
-                    + "chmod 600 " + tmp + " && "
-                    + "(chcon --reference=" + sysDir + " " + tmp + " 2>/dev/null || true) && "
-                    + "mv -f " + tmp + " " + sysCh;
+            String cmd = buildWriteSysuiChannelScript(sysuiFiles(), sysuiChannelFile(), token, port, sysuiUid);
             if (runRoot(cmd)) {
                 sLastSysuiSynced = expectedKey;
             }
@@ -354,55 +331,34 @@ final class ChannelAuth {
         return null;
     }
 
+    /** 构造经 stdin heredoc 原子写入 QQ 私有 token 文件的脚本（不把 token 暴露在任何命令参数中）。 */
+    static String buildWriteQqTokenScript(String qqDir, String qqTok, String token, String qqUid) {
+        String tmp = qqTok + ".tmp";
+        return "mkdir -p " + qqDir + " || exit 1\n"
+                + RootShell.buildHeredocWriteSingleLine(tmp, token) + "\n"
+                + "[ $? -eq 0 ] || exit 1\n"
+                + "chown " + qqUid + ":" + qqUid + " " + tmp + " && "
+                + "chmod 600 " + tmp + " && "
+                + "(chcon --reference=" + qqDir + " " + tmp + " 2>/dev/null || true) && "
+                + "mv -f " + tmp + " " + qqTok + " && "
+                + "rm -f " + qqDir + "/.islandrelay_token " + qqDir + "/.islandrelay_port";
+    }
+
+    /** 构造经 stdin heredoc 原子写入 SystemUI 私有通道文件（token + port）的脚本。 */
+    static String buildWriteSysuiChannelScript(String sysDir, String sysCh,
+                                               String token, int port, String sysuiUid) {
+        String tmp = sysCh + ".tmp";
+        return "mkdir -p " + sysDir + " || exit 1\n"
+                + RootShell.buildHeredocWriteLines(tmp, token, String.valueOf(port)) + "\n"
+                + "[ $? -eq 0 ] || exit 1\n"
+                + "chown " + sysuiUid + ":" + sysuiUid + " " + tmp + " && "
+                + "chmod 600 " + tmp + " && "
+                + "(chcon --reference=" + sysDir + " " + tmp + " 2>/dev/null || true) && "
+                + "mv -f " + tmp + " " + sysCh;
+    }
+
     private static String execRoot(String cmd) {
-        Process p = null;
-        try {
-            // -M：切到全局 mount namespace；不合并 stderr，避免 su 吐告警污染首行 stdout 解析。
-            p = new ProcessBuilder("/system/bin/su", "-M", "-c", cmd).start();
-            final Process fp = p;
-            final java.util.concurrent.atomic.AtomicReference<String> holder =
-                    new java.util.concurrent.atomic.AtomicReference<>();
-            Thread reader = new Thread(() -> {
-                try (BufferedReader r = new BufferedReader(
-                        new InputStreamReader(fp.getInputStream(), StandardCharsets.UTF_8))) {
-                    String line = r.readLine();
-                    if (line != null) holder.set(line);
-                } catch (Throwable ignored) {}
-            });
-            reader.setDaemon(true);
-            reader.start();
-
-            Thread errDrainer = new Thread(() -> {
-                try (InputStream err = fp.getErrorStream()) {
-                    byte[] buf = new byte[256];
-                    while (err.read(buf) != -1) { /* drain stderr */ }
-                } catch (Throwable ignored) {}
-            });
-            errDrainer.setDaemon(true);
-            errDrainer.start();
-
-            if (p.waitFor(ROOT_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
-                // 进程已退出；给 reader 正常读完输出的窗口，但不无限等
-                reader.join(1000);
-                errDrainer.join(200);
-            } else {
-                p.destroyForcibly();
-                Log.w(TAG, "execRoot timeout, killed");
-            }
-            return holder.get();
-        } catch (Throwable t) {
-            return null;
-        } finally {
-            if (p != null) {
-                closeQuietly(p.getOutputStream());
-                closeQuietly(p.getInputStream());
-                closeQuietly(p.getErrorStream());
-                try {
-                    if (p.isAlive()) p.destroyForcibly();
-                    else p.destroy();
-                } catch (Throwable ignored) {}
-            }
-        }
+        return RootShell.execFirstLine(cmd, ROOT_TIMEOUT_MS, true);
     }
 
     /** 用 root 读取 QQ 进程暴露的实际监听端口（防端口被抢占时自动切换）。 */
@@ -411,45 +367,6 @@ final class ChannelAuth {
     }
 
     private static boolean runRoot(String cmd) {
-        Process p = null;
-        try {
-            // -M：全局 mount namespace，避免写入 app 私有 namespace 的副本（v2.17）。
-            p = new ProcessBuilder("/system/bin/su", "-M", "-c", cmd)
-                    .redirectErrorStream(true).start();
-            final Process fp = p;
-            Thread drainer = new Thread(() -> {
-                try (InputStream in = fp.getInputStream()) {
-                    byte[] buf = new byte[256];
-                    while (in.read(buf) != -1) { /* drain */ }
-                } catch (Throwable ignored) {}
-            });
-            drainer.setDaemon(true);
-            drainer.start();
-            if (!p.waitFor(ROOT_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
-                p.destroyForcibly();
-                Log.w(TAG, "runRoot timeout, killed");
-                return false;
-            }
-            drainer.join(500);
-            return p.exitValue() == 0;
-        } catch (Throwable t) {
-            Log.w(TAG, "ChannelAuth root fail: " + t);
-            return false;
-        } finally {
-            if (p != null) {
-                closeQuietly(p.getOutputStream());
-                closeQuietly(p.getInputStream());
-                closeQuietly(p.getErrorStream());
-                try {
-                    if (p.isAlive()) p.destroyForcibly();
-                    else p.destroy();
-                } catch (Throwable ignored) {}
-            }
-        }
-    }
-
-    private static void closeQuietly(Closeable c) {
-        if (c == null) return;
-        try { c.close(); } catch (Throwable ignored) {}
+        return RootShell.run(cmd, ROOT_TIMEOUT_MS, true, false);
     }
 }

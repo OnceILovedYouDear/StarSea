@@ -28,13 +28,9 @@ public final class RelayListener extends NotificationListenerService {
     static final String SELF_PKG = "com.islandrelay";
     static final String TEST_TAG = "islandtest";
 
-    /** 上岛白名单；空 = 全部。 */
+    /** 严格监听白名单：仅 QQ（com.tencent.mobileqq）；绝不监听微信、短信、Telegram 等其他应用。 */
     static final String[] PKG_FILTER = {
-            "com.tencent.mm",
-            "com.tencent.mobileqq",
-            "com.android.mms",
-            "com.google.android.apps.messaging",
-            "org.telegram.messenger",
+            ReplyKeys.QQ_PACKAGE,
     };
 
     @Override
@@ -112,7 +108,7 @@ public final class RelayListener extends NotificationListenerService {
         if (n == null) return;
 
         // 聚合通知不上岛。
-        // QQ / 微信的聚合通知（tag 含 g:Aggregate，或频道 push_oplus_category_important）
+        // QQ 的聚合通知（tag 含 g:Aggregate，或频道 push_oplus_category_important）
         // 不带 RemoteInput，上岛后用户在岛上回了也投不进 QQ。
         // 直接跳过，等同一会话的单会话通知到来 —— 那条带 RemoteInput，
         // 岛上一级通道就能零 UI 直投。
@@ -215,14 +211,17 @@ public final class RelayListener extends NotificationListenerService {
         return false;
     }
 
-    /** 白名单 + 自投测试通知的特殊放行。 */
+    /** 严格白名单判定：Release 仅放行 QQ；Debug 额外放行自投测试通知。 */
     static boolean wanted(StatusBarNotification sbn) {
         if (sbn == null) return false;
-        String pkg = sbn.getPackageName();
-        if (SELF_PKG.equals(pkg)) return TEST_TAG.equals(sbn.getTag());
-        if (PKG_FILTER.length == 0) return true;
-        for (String s : PKG_FILTER) if (s.equals(pkg)) return true;
-        return false;
+        return wantedPackage(sbn.getPackageName(), sbn.getTag(), BuildConfig.DEBUG);
+    }
+
+    /** 纯静态白名单判定（便于单元测试核验严格仅 QQ 范围）。 */
+    static boolean wantedPackage(String pkg, String tag, boolean debugBuild) {
+        if (pkg == null) return false;
+        if (ReplyKeys.QQ_PACKAGE.equals(pkg)) return true;
+        return debugBuild && SELF_PKG.equals(pkg) && TEST_TAG.equals(tag);
     }
 
     /** 供岛侧回调用：取消原通知。 */

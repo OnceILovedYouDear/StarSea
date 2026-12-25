@@ -11,18 +11,16 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * 岛内容管理器：接管微信 / QQ 通知，序列化成星流能吃的 IslandActivity。
+ * 岛内容管理器：仅接管 QQ（com.tencent.mobileqq）通知，并按星河岛公开 SDK 0.1.3 规范管理条目。
  *
  * 三条职责：
- *   1. 收：RelayListener 抓到通知 → {@link #ingest}
- *   2. 存：按 activityId 索引，带优先级与淘汰（星流 MAX_CONCURRENT_PER_SOURCE = 3）
- *   3. 投：交给 IslandBridge → AstraIsland SDK
+ *   1. 收：RelayListener 抓到 QQ 通知 → {@link #ingest}
+ *   2. 存：按 activityId 索引，带并发上限与淘汰（公开 SDK 限额：每应用最多 3 条）
+ *   3. 投：交给 IslandBridge → 官方 AstraIsland SDK（https://astraflow.cc/island/）
  *
- * 与星流的适配点（都是反编译 SDK 0.1.3 / AstraFlow v2.3.1.4 得出的硬事实）：
- *   - 协议最大并发 3，超出必须淘汰最旧
- *   - MessageCard.replyEnabled 不进 wire，所以回复改由 TextButton 触发本地面板
- *   - 标题上限 128 字符，正文上限 4096，超了宿主直接判 INVALID
- *   - setOwnNotification(id, tag) 让我们能压掉原通知横幅
+ * 遵循公开 SDK 0.1.3 字段限制：
+ *   - 并发上限 3 条，超出淘汰最旧
+ *   - 标题上限 128 字符，正文上限 4096 字符
  */
 public final class IslandContent {
 

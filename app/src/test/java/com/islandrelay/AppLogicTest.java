@@ -139,64 +139,121 @@ public class AppLogicTest {
     }
 
     @Test
-    public void islandTheme_parseXmlStringUnescapesEntities() {
-        String xml = "<?xml version='1.0' encoding='utf-8' standalone='yes' ?>\n"
-                + "<map>\n"
-                + "    <string name=\"feature_status_style\">v1;radius=24.0&amp;tag=&quot;&lt;ok&gt;&quot;&amp;note=&apos;hi&apos;</string>\n"
-                + "    <string name=\"double_encoded\">&amp;lt;stay&amp;gt;&amp;quot;&amp;apos;</string>\n"
-                + "</map>\n";
-        assertEquals("v1;radius=24.0&tag=\"<ok>\"&note='hi'",
-                IslandTheme.parseXmlString(xml, "feature_status_style"));
-        // &amp; 最后解码，绝不把 &amp;lt; 二次解码成 <
-        assertEquals("&lt;stay&gt;&quot;&apos;",
-                IslandTheme.parseXmlString(xml, "double_encoded"));
-        assertNull(IslandTheme.parseXmlString(xml, "missing_key"));
-        assertNull(IslandTheme.parseXmlString("", "feature_status_style"));
-        assertNull(IslandTheme.parseXmlString(null, "feature_status_style"));
+    public void rootShell_neverUsesDashCAndUsesStdinHeredoc() {
+        String[][][] allSets = {
+                RootShell.suCandidates(true, true),
+                RootShell.suCandidates(true, false),
+                RootShell.suCandidates(false, false),
+        };
+        for (String[][] cands : allSets) {
+            assertTrue(cands.length >= 2);
+            for (String[] argv : cands) {
+                for (String arg : argv) {
+                    assertFalse("su argv must never contain -c", "-c".equals(arg));
+                }
+            }
+        }
+        assertEquals("echo ok\nexit $?\n", RootShell.wrapScript("echo ok"));
+        assertEquals("echo ok\nexit $?\n", RootShell.wrapScript("echo ok\n"));
 
-        assertEquals("/data/user/0/com.astraflow.tool/shared_prefs/", IslandTheme.hostPrefsDir(0));
-        assertEquals("/data/user/10/com.astraflow.tool/shared_prefs/", IslandTheme.hostPrefsDir(10));
+        String tok = "abc123XYZ_-0123456789abcdefghijklmnopqrstuv";
+        String qqWrite = ChannelAuth.buildWriteQqTokenScript(
+                "/data/user/0/com.tencent.mobileqq/files",
+                "/data/user/0/com.tencent.mobileqq/files/.ilr_t",
+                tok, "10375");
+        assertTrue(qqWrite.contains("<<'__ILR_VAL_EOF__'"));
+        assertFalse("token must not be passed to printf argv", qqWrite.contains("printf"));
+        assertTrue(qqWrite.contains("chown 10375:10375"));
+        assertTrue(qqWrite.contains("chmod 600"));
+
+        String sysWrite = ChannelAuth.buildWriteSysuiChannelScript(
+                "/data/user_de/0/com.android.systemui/files",
+                "/data/user_de/0/com.android.systemui/files/.islandrelay_channel",
+                tok, 47721, "10158");
+        assertTrue(sysWrite.contains("<<'__ILR_TXT_EOF__'"));
+        assertFalse("channel payload must not be passed to printf argv", sysWrite.contains("printf"));
+        assertTrue(sysWrite.contains(tok + "\n47721\n"));
+
+        String talkScript = QqSocketSender.buildRootTalkScript("ZHVtbXk=", 10, 8, 47721);
+        assertTrue(talkScript.contains("base64 -d <<'__ILR_REQ_EOF__' | timeout 10 nc -w 8 127.0.0.1 47721"));
+        assertFalse(talkScript.contains("printf"));
     }
 
     @Test
-    public void watchdogScript_guardsEmptyUidMultiPidAndAstraTaskRemoval() {
-        String script = SetupActivity.buildWatchdogScript("com.islandrelay", "10045", "10375", "10365");
+    public void watchdogScript_hasSelfCleanupNoAstraCouplingAndGuardsEmptyUid() {
+        String script = SetupActivity.buildWatchdogScript("com.islandrelay", "10045", "10375");
+        assertTrue(script.contains("WD=/data/adb/service.d/01-islandrelay-watchdog.sh"));
+        assertTrue(script.contains("APP_DIR=/data/user/0/com.islandrelay"));
         assertTrue(script.contains("WAKE=/data/user/0/com.islandrelay/files/wake_qq"));
         assertTrue(script.contains("[ -n \"$APP_UID\" ]"));
         assertTrue(script.contains("[ -n \"$QQ_UID\" ]"));
-        assertTrue(script.contains("[ -n \"$ASTRA_UID\" ]"));
-        // ASTRA_UID 的 cgroup.freeze=0 必须在每 1s 快检区（位于 TICK % 10 慢检分支之前）
-        int slowBranchIdx = script.indexOf("TICK % 10");
-        int astraFastIdx = script.indexOf("uid_${ASTRA_UID}/pid_*/cgroup.freeze");
-        assertTrue("ASTRA_UID freeze unguard must be in 1s fast loop",
-                astraFastIdx > 0 && astraFastIdx < slowBranchIdx);
-        // 慢检区星流保活/拉起（含 dumpsys window）必须受 [ -n "$ASTRA_UID" ] 守卫
-        String slowPart = script.substring(slowBranchIdx);
-        int slowAstraGuard = slowPart.indexOf("if [ -n \"$ASTRA_UID\" ]; then");
-        int dumpsysIdx = slowPart.indexOf("dumpsys window");
-        assertTrue("slow-path astra branch must be guarded by ASTRA_UID",
-                slowAstraGuard > 0 && dumpsysIdx > slowAstraGuard);
-
+        // 卸载自检自删不变式
+        assertTrue(script.contains("self_cleanup_if_uninstalled()"));
+        assertTrue(script.contains("[ ! -d \"$APP_DIR\" ]"));
+        assertTrue(script.contains("pm path \"$PKG\""));
+        assertTrue(script.contains("rm -f \"$WD\" \"${WD}.tmp\""));
+        assertTrue(script.contains("exit 0"));
         assertTrue(script.contains("for p in $P; do echo -900 > /proc/$p/oom_score_adj 2>/dev/null; done"));
-        assertTrue(script.contains("for p in $AP; do echo -900 > /proc/$p/oom_score_adj 2>/dev/null; done"));
         assertFalse(script.contains("/proc/$P/oom_score_adj"));
-        assertFalse(script.contains("/proc/$AP/oom_score_adj"));
-        assertTrue(script.contains("if content query --uri content://com.astraflow.tool.proxy"));
-        assertTrue(script.contains("PREV_TID="));
-        assertTrue(script.contains("if [ -z \"$PREV_TID\" ]"));
 
-        // 多用户 UID 动态推导 WAKE 路径
-        String multiUserScript = SetupActivity.buildWatchdogScript("com.islandrelay", "1010045", "", "");
+        // 严禁任何星流前后台干预、私有代理探测、模拟 HOME 键或删任务栈逻辑
+        assertFalse(script.contains("com.astraflow.tool"));
+        assertFalse(script.contains("ASTRA_UID"));
+        assertFalse(script.contains("content://"));
+        assertFalse(script.contains("proxy"));
+        assertFalse(script.contains("KEYCODE_HOME"));
+        assertFalse(script.contains("keyevent"));
+        assertFalse(script.contains("am stack"));
+        assertFalse(script.contains("dumpsys window"));
+
+        // 多用户 UID 动态推导 APP_DIR 与 WAKE 路径
+        String multiUserScript = SetupActivity.buildWatchdogScript("com.islandrelay", "1010045", "");
+        assertTrue(multiUserScript.contains("APP_DIR=/data/user/10/com.islandrelay"));
         assertTrue(multiUserScript.contains("WAKE=/data/user/10/com.islandrelay/files/wake_qq"));
 
-        // 安装命令：.tmp + mv -f 原子写 + 按整行匹配覆盖 busybox sh 等并排除 self 与 awk 自身
-        String wd = "/data/adb/service.d/01-islandrelay-watchdog.sh";
+        // 安装命令：heredoc + .tmp + mv -f 原子写 + 停旧进程
+        String wd = SetupActivity.WATCHDOG_PATH;
         String install = SetupActivity.buildWatchdogInstallCmd(wd, "ZHVtbXk=");
-        assertTrue(install.contains(wd + ".tmp"));
+        assertTrue(install.contains("base64 -d <<'__ILR_WD_EOF__' > " + wd + ".tmp"));
+        assertFalse(install.contains("echo 'ZHVtbXk='"));
         assertTrue(install.contains("mv -f " + wd + ".tmp " + wd));
         assertTrue(install.contains("index($0, wd)>0"));
         assertTrue(install.contains("$1!=self"));
         assertTrue(install.contains("index($0, \"awk\")==0"));
+
+        // 移除命令：停旧进程并删除脚本与临时文件
+        String remove = SetupActivity.buildWatchdogRemoveCmd(wd);
+        assertTrue(remove.contains("kill $OLD"));
+        assertTrue(remove.contains("rm -f " + wd + " " + wd + ".tmp"));
+    }
+
+    @Test
+    public void setupActivity_permissionAndScopeCompliance() {
+        // 自身基础权限：绝不静默授敏感通知、绝不碰星流、绝不静默写看门狗
+        String selfGrant = SetupActivity.buildSelfGrantCmd("com.islandrelay");
+        assertTrue(selfGrant.contains("allow_listener com.islandrelay/com.islandrelay.RelayListener"));
+        assertFalse(selfGrant.contains("RECEIVE_SENSITIVE_NOTIFICATIONS"));
+        assertFalse(selfGrant.contains("com.astraflow.tool"));
+        assertFalse(selfGrant.contains("watchdog"));
+        assertFalse(selfGrant.contains("/data/adb/service.d"));
+
+        // 重启作用域：仅 SystemUI 与 QQ，绝不硬编码拉起 .LauncherBlueLight 或星流
+        String restart = SetupActivity.buildRestartScopeCmd();
+        assertTrue(restart.contains("com.android.systemui"));
+        assertTrue(restart.contains("com.tencent.mobileqq"));
+        assertFalse(restart.contains("LauncherBlueLight"));
+        assertFalse(restart.contains("com.astraflow.tool"));
+
+        // 风险与权限告知正文覆盖核心合规披露
+        String disclosure = SetupActivity.riskDisclosureText();
+        assertTrue(disclosure.contains("com.tencent.mobileqq"));
+        assertTrue(disclosure.contains("https://astraflow.cc/island/"));
+        assertTrue(disclosure.contains("Root"));
+        assertTrue(disclosure.contains("LSPosed"));
+        assertTrue(disclosure.contains("环境伪装"));
+        assertTrue(disclosure.contains("INTERNET"));
+        assertTrue(disclosure.contains("敏感通知权限"));
+        assertTrue(disclosure.contains("看门狗"));
     }
 
     @Test
