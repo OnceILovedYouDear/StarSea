@@ -2,7 +2,7 @@ Copyright (c) 2026. All Rights Reserved.
 
 PROPRIETARY / CLOSED-SOURCE SOFTWARE
 
-The StarSea (IslandRelay) source code is made publicly readable for reference
+The Astralshore (formerly StarSea / IslandRelay) source code is made publicly readable for reference
 and transparency only. Public readability is NOT an open source license and
 grants you no right to build, modify, or redistribute.
 
@@ -32,7 +32,7 @@ authorized for installation. Any other build of this software is unauthorized.
 THIRD-PARTY COMPONENTS
 
 The files under app/libs/ are third-party components and are NOT covered by the
-StarSea proprietary license above. Each component remains subject to its own
+Astralshore proprietary license above. Each component remains subject to its own
 upstream license and notices:
 
   1. astraisland-sdk-0.1.3.aar (AstraIsland SDK)
@@ -48,7 +48,7 @@ upstream license and notices:
      License, Version 2.0 (https://www.apache.org/licenses/LICENSE-2.0).
 
 Inclusion of these third-party components in this repository does not relax or
-modify the proprietary restrictions on the StarSea source code and builds.
+modify the proprietary restrictions on the Astralshore source code and builds.
 
 NO WARRANTY
 

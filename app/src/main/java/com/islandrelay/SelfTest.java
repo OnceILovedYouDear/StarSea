@@ -42,7 +42,7 @@ final class SelfTest {
         if (nm == null) return null;
 
         String chId = "relay_test";
-        NotificationChannel c = new NotificationChannel(chId, "StarSea 自检",
+        NotificationChannel c = new NotificationChannel(chId, "Astralshore 自检",
                 NotificationManager.IMPORTANCE_HIGH);
         c.setShowBadge(false);
         nm.createNotificationChannel(c);

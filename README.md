@@ -1,4 +1,4 @@
-# StarSea（岛中继 IslandRelay）
+# Astralshore（原 StarSea / 岛中继 IslandRelay）
 
 把 QQ 通知接管到星河岛（AstraFlow / `com.astraflow.tool`）上，在岛上内联回复；通过 LSPosed 模块把 SystemUI 侧的通知回复通道直接接回 QQ 内核，绕开 ColorOS 后台冻结。
 
@@ -7,7 +7,8 @@
 | 项 | 值 |
 |---|---|
 | 包名 | `com.islandrelay` |
-| 当前版本 | **v2.31**（versionCode 34） |
+| 当前版本 | **v2.32**（versionCode 35） |
+| 官方签名指纹（SHA-256） | `87:E3:FD:4E:4C:A5:F6:C3:2A:0D:E2:4D:9C:C2:C5:2D:6A:C0:C1:7A:B6:86:A1:D6:0A:18:97:D3:BC:75:DA:24` |
 | 运行环境 | Android 15+ / ColorOS（依赖 Hans 冻结行为）/ KernelSU + LSPosed 2.2.2 |
 | 网络权限 | **不申请** `INTERNET`（应用进程不联网） |
 | 支持范围 | **仅 QQ**；微信原生不带 `RemoteInput` 且无内核通道，暂不支持（见「已知限制」） |
@@ -16,9 +17,9 @@
 
 | 项 | 状态 |
 |---|---|
-| 真机回归 | v2.31 装机 5 项专项回归通过（ColorOS / Android 17，覆盖 KeepAlive FGS 无崩溃 / 敏感通知与看门狗 / SystemUI 接收器 nonce 鉴权 / 通道零写盘与 47721 健壮性 / 隐蔽零日志） |
+| 真机回归 | v2.32 正式签名版换签重装与全链路实测通过（RMX3800 / ColorOS / Android 17：顶栏 `Astralshore` + 新少女图标正常无黑边、6 项状态全绿、47721 `AUTH+PING` 通过且未认证静默断开、KeepAlive FGS 存活零崩溃、SystemUI 接收器在线、看门狗 1 进程正常、LSPosed 与 logcat 零错零特征词） |
 | 单元测试 | 67/67 通过（8 个纯 JVM 测试类，0 fail / 0 err / 0 skip） |
-| Lint | 0 errors / 29 warnings（较 v2.30 减少 27 条，`abortOnError = true`） |
+| Lint | 0 errors / 29 warnings（`abortOnError = true`） |
 | CI | 通过（含 R8 release 构建门） |
 | REQ 协议 | 8 字段：op / chatType / peer / b64 / hint / uid / resolvedType / notifId |
 
@@ -93,12 +94,12 @@ ColorOS 自己的「浮窗回复」action 的 creator 也是 `com.android.system
 | `app/proguard-rules.pro` | R8：去整包 keep、包扁平化、release 日志抑制 |
 | `.github/workflows/ci.yml` | CI：单测 + Lint + R8 release 构建门 |
 
-依赖（`app/libs/`，随仓库提供），均不受 StarSea 专有许可条款覆盖，各自遵循上游协议与版权声明：
+依赖（`app/libs/`，随仓库提供），均不受 Astralshore 专有许可条款覆盖，各自遵循上游协议与版权声明：
 
 - `astraisland-sdk-0.1.3.aar`（AstraIsland SDK）：采用 **PolyForm Noncommercial License 1.0.0**（<https://polyformproject.org/licenses/noncommercial/1.0.0>），仅限非商业用途；保留上游声明 `Required Notice: Copyright 2026 MuYuanXing / AstraIsland`。
 - `libxposed-api-102.jar`、`libxposed-interface-102.jar`：源自开源项目 **`io.github.libxposed`**（<https://github.com/libxposed/libxposed>），采用 **Apache License 2.0**（<https://www.apache.org/licenses/LICENSE-2.0>）。
 
-> 上述第三方组件随仓库提供用于官方构建，其上游许可与 notices 原样保留；StarSea 本体源码与产物的专有使用限制仍以 [LICENSE](LICENSE) 为准。
+> 上述第三方组件随仓库提供用于官方构建，其上游许可与 notices 原样保留；Astralshore 本体源码与产物的专有使用限制仍以 [LICENSE](LICENSE) 为准。
 
 ## 构建（仅限作者）
 
@@ -126,8 +127,8 @@ sdkmanager --install "platform-tools" "platforms;android-35" "build-tools;35.0.0
 
 ## 安装与启用
 
-1. 安装 APK，打开 StarSea 引导页，按提示授予通知使用权与后台权限。
-2. LSPosed 中启用「StarSea（`com.islandrelay`）」，作用域勾选 `com.android.systemui` 与 `com.tencent.mobileqq`。
+1. 安装 APK，打开 Astralshore 引导页，按提示授予通知使用权与后台权限。
+2. LSPosed 中启用「Astralshore（`com.islandrelay`）」，作用域勾选 `com.android.systemui` 与 `com.tencent.mobileqq`。
 3. 重启 SystemUI（或应用内「重启作用域」），等待 QQ 内核 47721 端口恢复。
 4. **重装 APK 后** `/data/app/...` 路径变化，必须更新 LSPosed `modules_config.db` 的 `apk_path`，否则模块不加载。
 
@@ -176,7 +177,8 @@ adb shell "logcat -d | grep -acE 'IslandQQSend|IslandRelay|com.islandrelay.qqsen
 
 | 版本 | 版本码 | 关键变更 | APK | SHA-256 前缀 |
 |---|---|---|---|---|
-| **v2.31** | 34 | `KeepAlive` 修复 `ForegroundServiceDidNotStartInTimeException` 并裁剪 release 调试分支；`IslandRelayModule` 改用 16B `reply_nonce` + 不可变内存记录（全局 `auth_token` 绝不进通知 `PendingIntent`）、透传 `UNKNOWN` 防重、`sActionCache` 标题核验与移除回调清理、彻底删除废弃 `SYSUI_SEND`；`Sender`/`CommandServer`/`QqSocketSender` 全链路打通内核回调 3s 超时 `UNKNOWN` 防重与 `su` 超时保护、`RecentProbe` 重名 fail-closed 与 `private_<uin>` 补查 `peerUin`、`NotifIntentStore` `stripUnreadSuffix` 保留冒号群名及 60s/5s 精确窗复用修复；`EnvSpoof` 加固 `matchRootCmd` 路径/包装拦截与 `hookPackageLookups`；`module.prop` 恢复 `protective`、`proguard` 保留 `LineNumberTable` 并统一擦除 `SourceFile`；`ChannelAuth` 动态多用户路径与属主/600 权限自愈；`SetupActivity` 看门狗 `ASTRA_UID` 1s 解冻 + `RECEIVE_SENSITIVE_NOTIFICATIONS` + release 零日志激活判定；`IslandContent` 版本快照防 ABA；新增 `dataExtractionRules` 排除 `channel_auth.xml`、清理冗余图标、升 `kotlin-stdlib:2.2.0` 并关闭冗余 APK 元数据、CI 与 `-PstrictReleaseSigning=true` 加固 | 546,345 B | `fb269709` |
+| **v2.32** | 35 | 品牌焕新：应用显示名称更名为 `Astralshore`（`AndroidManifest` / `SetupActivity` / `KeepAlive` / `SelfTest` / `SelfTestFlow` / `README` / `LICENSE` 全仓同步，包名保持 `com.islandrelay`）；替换全套 5 密度 `ic_launcher` / `ic_launcher_round` 启动图标（原图去黑边 1:1 居中裁剪 + 4x 超采样抗锯齿圆形蒙版）；正式版独立签名发布（RSA 4096 v2+v3 签名，证书 SHA-256 指纹 `87:E3:FD:4E:4C:A5:F6:C3:2A:0D:E2:4D:9C:C2:C5:2D:6A:C0:C1:7A:B6:86:A1:D6:0A:18:97:D3:BC:75:DA:24`），从 v2.31 及更早测试签名版升级需先卸载旧版再安装 | 691,113 B | `98f2f232` |
+| v2.31 | 34 | `KeepAlive` 修复 `ForegroundServiceDidNotStartInTimeException` 并裁剪 release 调试分支；`IslandRelayModule` 改用 16B `reply_nonce` + 不可变内存记录（全局 `auth_token` 绝不进通知 `PendingIntent`）、透传 `UNKNOWN` 防重、`sActionCache` 标题核验与移除回调清理、彻底删除废弃 `SYSUI_SEND`；`Sender`/`CommandServer`/`QqSocketSender` 全链路打通内核回调 3s 超时 `UNKNOWN` 防重与 `su` 超时保护、`RecentProbe` 重名 fail-closed 与 `private_<uin>` 补查 `peerUin`、`NotifIntentStore` `stripUnreadSuffix` 保留冒号群名及 60s/5s 精确窗复用修复；`EnvSpoof` 加固 `matchRootCmd` 路径/包装拦截与 `hookPackageLookups`；`module.prop` 恢复 `protective`、`proguard` 保留 `LineNumberTable` 并统一擦除 `SourceFile`；`ChannelAuth` 动态多用户路径与属主/600 权限自愈；`SetupActivity` 看门狗 `ASTRA_UID` 1s 解冻 + `RECEIVE_SENSITIVE_NOTIFICATIONS` + release 零日志激活判定；`IslandContent` 版本快照防 ABA；新增 `dataExtractionRules` 排除 `channel_auth.xml`、清理冗余图标、升 `kotlin-stdlib:2.2.0` 并关闭冗余 APK 元数据、CI 与 `-PstrictReleaseSigning=true` 加固 | 546,345 B | `fb269709` |
 | v2.30 | 33 | `CommandServer` 行长上限防 OOM 与静默拒未认证；`Sender` 等待 `IOperateCallback` 并去模糊匹配；`NotifIntentStore` 并发防串话与防泄漏；`RecentProbe` 线程安全与群聊直锁；`EnvSpoof` 移除 `init.svc.*` 通配误杀/路径规范化/带参 `listFiles`；`IslandRelayModule` release 日志彻底静默/LRU 缓存防污染/有界线程池/去 NMS 死代码；非 QQ 补齐 `STATUS_UNKNOWN` 防重；`ChannelAuth` 稳态零写盘；看门狗四项加固；4 线程并发回复池与有界暂存队列；修正第三方许可并预留作者专用正式签名入口 | 573,230 B | `cfc52559` |
 | v2.29 | 32 | 许可收紧：明确禁止第三方构建与重新签名；签名固定为项目密钥，移除自签名入口 | 580,326 B | `82ef9f43` |
 | v2.28 | 31 | 回执丢失判为 UNKNOWN，不再补发内核（修复重复发送） | 580,326 B | `1295faff` |

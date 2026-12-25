@@ -41,7 +41,7 @@ public class SenderValidationTest {
         assertFalse(Sender.isValidPeerUid(1, null));
         assertFalse(Sender.isValidPeerUid(1, ""));
         assertFalse(Sender.isValidPeerUid(1, "张三"));
-        assertFalse(Sender.isValidPeerUid(1, "StarSeaTestNoSuchConv"));
+        assertFalse(Sender.isValidPeerUid(1, "AstralshoreTestNoSuchConv"));
         assertFalse(Sender.isValidPeerUid(1, "1234567890"));
         assertFalse(Sender.isValidPeerUid(1, "u_"));
         assertFalse(Sender.isValidPeerUid(1, "u_ab"));

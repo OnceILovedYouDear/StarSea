@@ -119,7 +119,7 @@ public final class KeepAlive extends Service {
             // IMPORTANCE_NONE：保留前台服务（保活），但通知中心不显示「岛中继」常驻通知。
             // 用新频道 id，因为旧频道 relay_alive 已以 MIN 创建，Android 不允许应用再改低重要性。
             try { nm.deleteNotificationChannel(OLD_CH); } catch (Throwable ignored) {}
-            NotificationChannel c = new NotificationChannel(CH, "StarSea 运行中",
+            NotificationChannel c = new NotificationChannel(CH, "Astralshore 运行中",
                     NotificationManager.IMPORTANCE_NONE);
             c.setShowBadge(false);
             c.setLockscreenVisibility(Notification.VISIBILITY_SECRET);
@@ -131,7 +131,7 @@ public final class KeepAlive extends Service {
     private Notification buildAliveNotification() {
         ensureAliveChannel();
         return new Notification.Builder(this, CH)
-                .setContentTitle("StarSea")
+                .setContentTitle("Astralshore")
                 .setContentText("通知中继运行中")
                 .setSmallIcon(android.R.drawable.stat_notify_chat)
                 .setOngoing(true)
@@ -260,7 +260,7 @@ public final class KeepAlive extends Service {
         if (nm == null) return;
 
         String chId = "relay_test";
-        NotificationChannel c = new NotificationChannel(chId, "StarSea 自检",
+        NotificationChannel c = new NotificationChannel(chId, "Astralshore 自检",
                 NotificationManager.IMPORTANCE_HIGH);
         c.setShowBadge(false);
         nm.createNotificationChannel(c);
@@ -272,7 +272,7 @@ public final class KeepAlive extends Service {
 
         // 正文带时间戳：同一 tag/id 重复自投时必须换文本，
         // 否则 RelayListener 的 key+text 去重环会把后续测试全部吞掉。
-        String body = "StarSea 自检 #" + (System.currentTimeMillis() % 100000)
+        String body = "Astralshore 自检 #" + (System.currentTimeMillis() % 100000)
                 + " - 通知回调与星河岛卡片投送验证。";
 
         Notification n = new Notification.Builder(this, chId)

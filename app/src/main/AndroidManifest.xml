@@ -22,14 +22,14 @@
         android:fullBackupContent="@xml/backup_rules"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
-        android:label="StarSea"
+        android:label="Astralshore"
         android:hasCode="true"
         tools:targetApi="31">
 
         <service
             android:name=".RelayListener"
             android:exported="true"
-            android:label="StarSea"
+            android:label="Astralshore"
             android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
             <intent-filter>
                 <action android:name="android.service.notification.NotificationListenerService" />
@@ -59,7 +59,7 @@
             android:exported="true"
             android:launchMode="singleTop"
             android:theme="@android:style/Theme.Material.Light.NoActionBar"
-            android:label="StarSea">
+            android:label="Astralshore">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />

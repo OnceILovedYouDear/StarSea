@@ -42,8 +42,8 @@ android {
         applicationId = "com.islandrelay"
         minSdk = 29
         targetSdk = 34
-        versionCode = 34
-        versionName = "2.31"
+        versionCode = 35
+        versionName = "2.32"
     }
 
     compileOptions {
@@ -58,6 +58,9 @@ android {
                 storePassword = releaseStorePassword
                 keyAlias = releaseKeyAlias
                 keyPassword = releaseKeyPassword
+                enableV1Signing = false
+                enableV2Signing = true
+                enableV3Signing = true
             }
         }
     }
@@ -84,7 +87,7 @@ android {
                 )
             } else {
                 logger.warn(
-                    "StarSea: release keystore not configured; falling back to debug signing " +
+                    "Astralshore: release keystore not configured; falling back to debug signing " +
                         "(set STARSEA_* env vars or keystore.properties and pass -PstrictReleaseSigning=true for official releases)."
                 )
                 signingConfigs.getByName("debug")

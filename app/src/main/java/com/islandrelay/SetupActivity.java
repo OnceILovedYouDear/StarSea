@@ -31,7 +31,7 @@ import java.io.InputStreamReader;
 import java.util.Locale;
 
 /**
- * StarSea 主界面（白色主题 + 果冻玻璃卡片 + 雾感自适应壁纸，全屏沉浸无边）：
+ * Astralshore 主界面（白色主题 + 果冻玻璃卡片 + 雾感自适应壁纸，全屏沉浸无边）：
  *   - 进入时先检测 Root：无 Root 弹窗提示并退出；有 Root 弹窗「好」后进入，再弹公告（15 秒倒计时同意）
  *   - 状态区 6 张独立卡片，每行 2 张：LSP 模块激活 / LSP API 版本 / Hook QQ / Root 权限 / 星河岛连接 / 版本号
  *   - 操作：仅保留「重启作用域」
@@ -244,7 +244,7 @@ public final class SetupActivity extends Activity {
         box.addView(title);
 
         TextView body = new TextView(this);
-        body.setText("1. StarSea 用于把手机通知同步展示到星河岛，方便你直接在岛上查看与回复。\n\n"
+        body.setText("1. Astralshore 用于把手机通知同步展示到星河岛，方便你直接在岛上查看与回复。\n\n"
                 + "2. 为提供该功能，软件会通过 LSPosed 对系统界面与 QQ 进行本地适配，所有数据仅在本机处理，不申请联网权限。\n\n"
                 + "3. 第三方环境修改可能随系统或应用版本更新而变化，请保持软件与系统环境更新，并根据自身情况合理使用。\n\n"
                 + "4. 使用过程中如遇到问题，可随时重启作用域后重试。\n\n"
@@ -367,14 +367,14 @@ public final class SetupActivity extends Activity {
         topBar.addView(titleCol, tclp);
 
         TextView title = new TextView(this);
-        title.setText("StarSea");
+        title.setText("Astralshore");
         title.setTextSize(21f);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setTextColor(TEXT);
         titleCol.addView(title);
 
         TextView sub = new TextView(this);
-        sub.setText("STARSEA · SIGNAL DESK");
+        sub.setText("ASTRALSHORE · SIGNAL DESK");
         sub.setTextSize(9.5f);
         sub.setTypeface(Typeface.DEFAULT_BOLD);
         sub.setTextColor(ACCENT_DARK);
@@ -422,7 +422,7 @@ public final class SetupActivity extends Activity {
         r3lp.topMargin = dp(10);
         root.addView(row3, r3lp);
         islandVal = addGridCard(row3, true, "ISLAND", "星河岛连接");
-        verVal = addGridCard(row3, false, "VERSION", "星海版本号");
+        verVal = addGridCard(row3, false, "VERSION", "应用版本号");
 
         // ── 快捷操作 · ACTIONS（仅保留重启作用域） ──
         addSectionHeader(root, "快捷操作 · ACTIONS", dp(16));
@@ -445,7 +445,7 @@ public final class SetupActivity extends Activity {
 
         LinearLayout noticeCard = makeGlassCard();
         TextView notice = new TextView(this);
-        notice.setText("StarSea 仅在本机处理通知，不申请联网权限。通过 LSPosed 对系统界面与 QQ 进行本地适配，方便在星河岛查看与回复消息；如系统或应用更新后出现异常，可点击「重启作用域」后重试。");
+        notice.setText("Astralshore 仅在本机处理通知，不申请联网权限。通过 LSPosed 对系统界面与 QQ 进行本地适配，方便在星河岛查看与回复消息；如系统或应用更新后出现异常，可点击「重启作用域」后重试。");
         notice.setTextSize(12f);
         notice.setTextColor(TEXT2);
         notice.setLineSpacing(dp(2.5f), 1f);
