@@ -57,21 +57,21 @@ public final class FacePayStudioPanel {
         void onFacePayStateChanged();
     }
 
-    private static final int BG_CARD = 0xFFFFFFFF;
-    private static final int BORDER_CARD = 0xFFE2ECF5;
-    private static final int BG_SUBTLE = 0xFFF4F8FC;
-    private static final int TEXT_PRIMARY = 0xFF0F172A;
-    private static final int TEXT_SECONDARY = 0xFF475569;
-    private static final int TEXT_MUTED = 0xFF64748B;
+    private static final int BG_CARD = 0xAD0F1D3F;
+    private static final int BORDER_CARD = 0x45FFFFFF;
+    private static final int BG_SUBTLE = 0x4E111D3F;
+    private static final int TEXT_PRIMARY = 0xFFF8FAFC;
+    private static final int TEXT_SECONDARY = 0xFFDCE7F7;
+    private static final int TEXT_MUTED = 0xFFA5B8D6;
 
-    private static final int ACCENT = 0xFF0284C7;
-    private static final int ACCENT_DEEP = 0xFF0369A1;
-    private static final int ACCENT_SOFT = 0xFFE0F2FE;
-    private static final int CORAL = 0xFFE11D48;
-    private static final int OK = 0xFF15803D;
-    private static final int OK_SOFT = 0xFFDCFCE7;
-    private static final int WARN = 0xFFB45309;
-    private static final int WARN_SOFT = 0xFFFEF3C7;
+    private static final int ACCENT = 0xFF38BDF8;
+    private static final int ACCENT_DEEP = 0xFF7DD3FC;
+    private static final int ACCENT_SOFT = 0x3838BDF8;
+    private static final int CORAL = 0xFFFB7185;
+    private static final int OK = 0xFF34D399;
+    private static final int OK_SOFT = 0x3610B981;
+    private static final int WARN = 0xFFFBBF24;
+    private static final int WARN_SOFT = 0x38F59E0B;
 
     private enum FilterTab {
         CLASSIC,
@@ -739,10 +739,10 @@ public final class FacePayStudioPanel {
         GradientDrawable bg = new GradientDrawable();
         bg.setCornerRadius(dp(13));
         if (active) {
-            bg.setColor(blendWithWhite(tint, 0.90f));
+            bg.setColor(Color.argb(74, Color.red(tint), Color.green(tint), Color.blue(tint)));
             bg.setStroke(dp(1.8f), tint);
-            title.setTextColor(darkenColor(tint, 0.38f));
-            sub.setTextColor(darkenColor(tint, 0.28f));
+            title.setTextColor(Color.WHITE);
+            sub.setTextColor(0xFFE0F2FE);
             sub.setTypeface(Typeface.DEFAULT_BOLD);
 
             GradientDrawable cbBg = new GradientDrawable();
@@ -751,10 +751,10 @@ public final class FacePayStudioPanel {
             checkBadge.setBackground(cbBg);
             checkBadge.setVisibility(View.VISIBLE);
         } else {
-            bg.setColor(BG_SUBTLE);
-            bg.setStroke(dp(1), BORDER_CARD);
+            bg.setColor(0x5A111D3F);
+            bg.setStroke(dp(1), 0x42FFFFFF);
             title.setTextColor(TEXT_PRIMARY);
-            sub.setTextColor(t.isNewInV14 ? CORAL : TEXT_MUTED);
+            sub.setTextColor(t.isNewInV14 ? 0xFFF9A8D4 : TEXT_MUTED);
             sub.setTypeface(t.isNewInV14 ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
             checkBadge.setVisibility(View.INVISIBLE);
         }
@@ -1447,7 +1447,7 @@ public final class FacePayStudioPanel {
                     ring.setColor(Color.TRANSPARENT);
                     if (active) {
                         int ringCol = p == AccentPreset.THEME_DEFAULT ? ACCENT
-                                : (p == AccentPreset.PURE_WHITE ? 0xFF64748B : p.primaryColor);
+                                : (p == AccentPreset.PURE_WHITE ? 0xFFE2E8F0 : p.primaryColor);
                         ring.setStroke(dp(2), ringCol);
                         lbl.setTextColor(TEXT_PRIMARY);
                         lbl.setTypeface(Typeface.DEFAULT_BOLD);
@@ -1724,13 +1724,9 @@ public final class FacePayStudioPanel {
         LinearLayout card = new LinearLayout(activity);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setPadding(dp(15), dp(14), dp(15), dp(14));
-        GradientDrawable bg = new GradientDrawable(
-                GradientDrawable.Orientation.TL_BR,
-                new int[]{0xE6FFFFFF, 0xD6F0F9FF, 0xDCFDF2F8});
-        bg.setCornerRadius(dp(20));
-        bg.setStroke(dp(1.2f), 0xD9FFFFFF);
-        card.setBackground(bg);
-        card.setElevation(dp(4));
+        card.setBackground(VibrantGlassDrawable.card(
+                activity.getResources().getDisplayMetrics().density, 0x4E8B5CF6, 0x4638BDF8));
+        card.setElevation(dp(6));
         return card;
     }
 
@@ -1738,18 +1734,14 @@ public final class FacePayStudioPanel {
         LinearLayout wrap = new LinearLayout(activity);
         wrap.setOrientation(LinearLayout.HORIZONTAL);
         wrap.setGravity(Gravity.CENTER_VERTICAL);
-        wrap.setPadding(dp(10), dp(4.5f), dp(12), dp(4.5f));
-        GradientDrawable pillBg = new GradientDrawable(
-                GradientDrawable.Orientation.LEFT_RIGHT,
-                new int[]{0xCCFFFFFF, 0xB8F5F3FF});
-        pillBg.setCornerRadius(dp(99));
-        pillBg.setStroke(dp(1), 0xCCFFFFFF);
-        wrap.setBackground(pillBg);
+        wrap.setPadding(dp(10), dp(5), dp(12), dp(5));
+        wrap.setBackground(VibrantGlassDrawable.sectionPill(
+                activity.getResources().getDisplayMetrics().density));
 
         View bar = new View(activity);
         GradientDrawable barBg = new GradientDrawable(
                 GradientDrawable.Orientation.TOP_BOTTOM,
-                new int[]{0xFF8B5CF6, 0xFFEC4899, 0xFF38BDF8});
+                new int[]{0xFFA855F7, 0xFFF472B6, 0xFF38BDF8});
         barBg.setCornerRadius(dp(99));
         bar.setBackground(barBg);
         LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(dp(3.5f), dp(12));
@@ -1866,8 +1858,8 @@ public final class FacePayStudioPanel {
                 new int[]{android.R.attr.state_checked},
                 new int[]{-android.R.attr.state_checked}
         };
-        sw.setThumbTintList(new ColorStateList(states, new int[]{0xFF7C3AED, 0xFFF8FAFC}));
-        sw.setTrackTintList(new ColorStateList(states, new int[]{0xFFF472B6, 0xFFCBD5E1}));
+        sw.setThumbTintList(new ColorStateList(states, new int[]{0xFFF472B6, 0xFFE2E8F0}));
+        sw.setTrackTintList(new ColorStateList(states, new int[]{0x99A855F7, 0x55FFFFFF}));
         return sw;
     }
 
@@ -1926,9 +1918,9 @@ public final class FacePayStudioPanel {
         seg.setPadding(dp(4), dp(4), dp(4), dp(4));
         GradientDrawable bg = new GradientDrawable(
                 GradientDrawable.Orientation.LEFT_RIGHT,
-                new int[]{0xB8E0F2FE, 0xB8F3E8FF});
+                new int[]{0x660B1533, 0x6622164A});
         bg.setCornerRadius(dp(13));
-        bg.setStroke(dp(1), 0xB3FFFFFF);
+        bg.setStroke(dp(1), 0x45FFFFFF);
         seg.setBackground(bg);
         return seg;
     }
@@ -1945,19 +1937,20 @@ public final class FacePayStudioPanel {
     }
 
     private void styleSegment(TextView tv, boolean active) {
-        GradientDrawable bg = new GradientDrawable();
-        bg.setCornerRadius(dp(9));
         if (active) {
-            bg.setColor(Color.WHITE);
-            bg.setStroke(dp(1), 0xFFBAE6FD);
-            tv.setTextColor(ACCENT_DEEP);
-            tv.setElevation(dp(1.5f));
+            GradientDrawable bg = new GradientDrawable(
+                    GradientDrawable.Orientation.LEFT_RIGHT,
+                    new int[]{0xFF06B6D4, 0xFF8B5CF6});
+            bg.setCornerRadius(dp(9));
+            bg.setStroke(dp(1), 0x77FFFFFF);
+            tv.setBackground(bg);
+            tv.setTextColor(Color.WHITE);
+            tv.setElevation(dp(3));
         } else {
-            bg.setColor(Color.TRANSPARENT);
-            tv.setTextColor(TEXT_SECONDARY);
+            tv.setBackground(null);
+            tv.setTextColor(TEXT_MUTED);
             tv.setElevation(0f);
         }
-        tv.setBackground(bg);
     }
 
     private TextView makeActionPill(String text, int bgColor, int textColor) {
@@ -1986,7 +1979,7 @@ public final class FacePayStudioPanel {
 
     private View makeDivider() {
         View v = new View(activity);
-        v.setBackgroundColor(0xFFEBF2F9);
+        v.setBackgroundColor(0x2EFFFFFF);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(1));
         lp.topMargin = dp(10);
@@ -1997,7 +1990,7 @@ public final class FacePayStudioPanel {
 
     private View makeHairlineDivider() {
         View v = new View(activity);
-        v.setBackgroundColor(0xFFEBF2F9);
+        v.setBackgroundColor(0x2EFFFFFF);
         v.setLayoutParams(new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
         return v;
