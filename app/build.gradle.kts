@@ -52,8 +52,8 @@ android {
         // 有意维持 targetSdk 34 以保持 ColorOS Android 15/17 下 FGS 保活与后台拉起兼容行为一致
         @Suppress("ExpiredTargetSdkVersion")
         targetSdk = 34
-        versionCode = 45
-        versionName = "2.42"
+        versionCode = 46
+        versionName = "2.43"
     }
 
     compileOptions {

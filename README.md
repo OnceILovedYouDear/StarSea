@@ -1,12 +1,12 @@
 # Astralshore
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-0284C7.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/Release-v2.42-6366F1.svg)](https://github.com/OnceILovedYouDear/StarSea/releases)
+[![Release](https://img.shields.io/badge/Release-v2.43-6366F1.svg)](https://github.com/OnceILovedYouDear/StarSea/releases)
 [![API](https://img.shields.io/badge/libxposed-API_102-10B981.svg)](https://github.com/libxposed/libxposed)
 [![Android](https://img.shields.io/badge/Android-10%2B-334155.svg)](#从源码构建)
 [![CI](https://github.com/OnceILovedYouDear/StarSea/actions/workflows/ci.yml/badge.svg)](https://github.com/OnceILovedYouDear/StarSea/actions/workflows/ci.yml)
 
-**Astralshore**（原 StarSea / 岛中继，包名 `com.islandrelay`，当前版本 **`v2.42`**）是一款开源的 Android / ColorOS LSPosed 二合一模块，基于纯 Java 17 与 `libxposed API 102`（`exceptionMode=protective`）构建：
+**Astralshore**（原 StarSea / 岛中继，包名 `com.islandrelay`，当前版本 **`v2.43`**）是一款开源的 Android / ColorOS LSPosed 二合一模块，基于纯 Java 17 与 `libxposed API 102`（`exceptionMode=protective`）构建：
 
 1. **QQ 本地通知中继与内核直达回复**：严格仅面向 **QQ（`com.tencent.mobileqq`）** 的通知接管与双向回复通道；
 2. **20 套原创 60/120fps 人脸支付动效双引擎**（整合自开源项目 `Siderealocean v1.4.0`）：仅运行于 **`com.android.systemui`**，QQ 进程零加载人脸动画代码、绝不注入任何支付 App 且零密码托管。
@@ -18,7 +18,7 @@
 | 项 | 值 |
 | --- | --- |
 | 包名 | `com.islandrelay` |
-| 当前版本 | **v2.42**（`versionCode = 45`） |
+| 当前版本 | **v2.43**（`versionCode = 46`） |
 | 开源协议 | **Apache License 2.0**（原创源码）；`astraisland-sdk-0.1.3.aar` 适用 **PolyForm Noncommercial 1.0.0** |
 | 官方发布签名指纹（SHA-256） | `87:E3:FD:4E:4C:A5:F6:C3:2A:0D:E2:4D:9C:C2:C5:2D:6A:C0:C1:7A:B6:86:A1:D6:0A:18:97:D3:BC:75:DA:24` |
 | 运行环境 | Android 10+（推荐 Android 15+ / ColorOS）+ Root + LSPosed（API 102） |
@@ -244,7 +244,8 @@ adb shell "logcat -d | grep -acE 'IslandQQSend|IslandRelay|com.islandrelay.qqsen
 
 | 版本 | 版本码 | 关键变更 |
 | --- | --- | --- |
-| **v2.42** | 45 | **每次打开必播「星海初绽」开启动画**：移除一次性 `intro_anim_shown_v1` 限制，改为每次冷启动及从后台重返前台时自动播放 60/120fps「星海初绽」开屏动效（配置变更重建、存在风险/Root 门禁弹窗或应用内重播期间绝不误触发；退后台立即停播释放、播完自动卸载确保待机严格 0 帧，轻触屏幕 220ms 平滑跳过） |
+| **v2.43** | 46 | **星流官方 SDK 0.1.3 深度规范收口**：① 官方 SDK 胶囊图标替换为原创「星海支付盾牌」64×64 单色矢量 `glyph`，彻底规避系统人脸/解锁符号语义争议；② `OfficialIslandIpcClient.sendEventAsync()` 闭合 `SOURCE_DISABLED`/`NO_PERMISSION`/`RATE_LIMITED` 冷却熔断与刷新拦截（限流期仍放行收尾防卡片滞留）；③ `IslandBridge` 与 `OfficialIslandClient` 共用进程级 `clientIpcLock` 全链路串行保护底层 `IslandClient`，并移除预留消息卡上无作用的 `Priority.HIGH` |
+| v2.42 | 45 | **每次打开必播「星海初绽」开启动画**：移除一次性 `intro_anim_shown_v1` 限制，改为每次冷启动及从后台重返前台时自动播放 60/120fps「星海初绽」开屏动效（配置变更重建、存在风险/Root 门禁弹窗或应用内重播期间绝不误触发；退后台立即停播释放、播完自动卸载确保待机严格 0 帧，轻触屏幕 220ms 平滑跳过） |
 | v2.41 | 44 | **液态星海霓虹棱镜玻璃材质重制**：新增纯 Canvas 硬件加速 `VibrantGlassDrawable`，将全站卡片、弹窗、顶栏与悬浮底栏从浅白底升级为高通透星海暮光液态玻璃 + 左上/右下双色内部棱镜折射极光 + 顶部镜面高光弧 + 全周天青→紫藤→樱粉真渐变霓虹描边；底栏升级三色流光实心渐变胶囊，动效工坊 20 套瓷砖全面升级深空星夜玻璃质感并保持待机严格 0 帧 |
 | v2.40 | 43 | **星海夜樱二次元视觉焕新与首次开启动画**：① 全屏沉浸式二次元星海夜樱壁纸 + 轻薄极光柔光幕（仅主应用加载，QQ/SystemUI 零加载）；② 全局升级高透冰晶亚克力毛玻璃卡片材质、星海彩虹顶条、多巴胺双色渐变按钮/图标方章与大圆角悬浮玻璃胶囊底栏；③ 新增纯 Canvas 60/120fps「星海初绽」首次启动开启动画（支持轻触跳过，播完自动卸载确保待机 0 帧空转，并在设置页提供一键重播入口） |
 | v2.39 | 42 | **启动门禁与风险告知交互修复**：移除已获 Root 场景下每次进入重复弹出的「已获取 Root 权限」中间弹窗；无 Root 时明确阻断，有 Root 且未同意风险告知时一步直达「使用前风险与权限告知（15s）」必读弹窗，已同意后静默秒进主界面，并新增并发防重入守卫与全组合单元测试 |

@@ -76,23 +76,8 @@ public final class OfficialIslandIpcClient {
                         AuthConstants.BRIDGE_METHOD_START, sessionId, message, timeoutMs);
                 boolean accepted = out != null
                         && out.getBoolean(AuthConstants.BRIDGE_RESULT_ACCEPTED, false);
-                String state = out != null
-                        ? out.getString(AuthConstants.BRIDGE_RESULT_STATE, "UNAVAILABLE")
-                        : "UNAVAILABLE";
-                String resultCode = out != null
-                        ? out.getString(AuthConstants.BRIDGE_RESULT_CODE, "")
-                        : "UNAVAILABLE";
-                if (accepted) {
-                    cooldownUntilUptimeMs = 0L;
-                } else if (shouldEnterCooldown(state, resultCode)) {
-                    lastFailureState = (resultCode != null && !resultCode.isEmpty() && "READY".equals(state))
-                            ? resultCode : state;
-                    cooldownUntilUptimeMs = SystemClock.uptimeMillis()
-                            + cooldownDurationMs(state, resultCode);
-                }
-                notifyCallbackSafe(callback, accepted,
-                        (resultCode != null && !resultCode.isEmpty() && "READY".equals(state) && !accepted)
-                                ? resultCode : state);
+                String effectiveState = recordOutcomeForCooldown(out);
+                notifyCallbackSafe(callback, accepted, effectiveState);
             });
         } catch (Throwable t) {
             Log.w(TAG, "startAsync submit err: " + t.getMessage());
@@ -100,14 +85,68 @@ public final class OfficialIslandIpcClient {
         }
     }
 
-    /** 非阻塞发送后续状态事件（help / fail_retry / success / fail_dismiss / dismiss）。 */
+    /**
+     * 非阻塞发送后续状态事件（help / fail_retry / success / fail_dismiss / dismiss）：
+     * 1. 冷却期内拦截冗余刷新事件（help / fail_retry），并在宿主已禁用/未安装时跳过无效收尾；
+     * 2. 回写返回结果至冷却状态机，确保会话中途触发 SOURCE_DISABLED / RATE_LIMITED 时立即熔断。
+     */
     public void sendEventAsync(String method, long sessionId, String message, long timeoutMs) {
         if (method == null) return;
+        if (isInFailureCooldown() && shouldSkipEventInCooldown(method, lastFailureState)) {
+            return;
+        }
         try {
-            worker.execute(() -> invokeProviderSafe(method, sessionId, message, timeoutMs));
+            worker.execute(() -> {
+                if (isInFailureCooldown() && shouldSkipEventInCooldown(method, lastFailureState)) {
+                    return;
+                }
+                Bundle out = invokeProviderSafe(method, sessionId, message, timeoutMs);
+                recordOutcomeForCooldown(out);
+            });
         } catch (Throwable t) {
             Log.w(TAG, "sendEventAsync err: " + t.getMessage());
         }
+    }
+
+    private String recordOutcomeForCooldown(Bundle out) {
+        boolean accepted = out != null
+                && out.getBoolean(AuthConstants.BRIDGE_RESULT_ACCEPTED, false);
+        String state = out != null
+                ? out.getString(AuthConstants.BRIDGE_RESULT_STATE, "UNAVAILABLE")
+                : "UNAVAILABLE";
+        String resultCode = out != null
+                ? out.getString(AuthConstants.BRIDGE_RESULT_CODE, "")
+                : "UNAVAILABLE";
+        if (accepted) {
+            cooldownUntilUptimeMs = 0L;
+        } else if (shouldEnterCooldown(state, resultCode)) {
+            lastFailureState = (resultCode != null && !resultCode.isEmpty() && "READY".equals(state))
+                    ? resultCode : state;
+            cooldownUntilUptimeMs = SystemClock.uptimeMillis()
+                    + cooldownDurationMs(state, resultCode);
+        }
+        return (resultCode != null && !resultCode.isEmpty() && "READY".equals(state) && !accepted)
+                ? resultCode : state;
+    }
+
+    /**
+     * 冷却期内对后续事件的门控策略（纯静态可测）：
+     * - 刷新类事件（help / fail_retry）在任何冷却期内均跳过，避免违背 SOURCE_DISABLED / RATE_LIMITED；
+     * - 收尾类事件（success / fail_dismiss / dismiss）在 RATE_LIMITED 瞬时限流期放行收尾防卡片滞留，
+     *   仅在宿主明确不可用或用户已关闭接入（SOURCE_DISABLED / NO_PERMISSION / NOT_INSTALLED / REJECTED）时跳过。
+     */
+    public static boolean shouldSkipEventInCooldown(String method, String failureState) {
+        if (method == null) return true;
+        boolean isEndEvent = AuthConstants.BRIDGE_METHOD_SUCCESS.equals(method)
+                || AuthConstants.BRIDGE_METHOD_FAIL_DISMISS.equals(method)
+                || AuthConstants.BRIDGE_METHOD_DISMISS.equals(method);
+        if (!isEndEvent) {
+            return true;
+        }
+        return "SOURCE_DISABLED".equals(failureState)
+                || "NO_PERMISSION".equals(failureState)
+                || "NOT_INSTALLED".equals(failureState)
+                || "REJECTED".equals(failureState);
     }
 
     public static boolean shouldEnterCooldown(String state) {

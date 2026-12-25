@@ -6,10 +6,12 @@ import com.astraisland.sdk.CapsuleTrailing;
 import com.astraisland.sdk.IslandActivity;
 import com.astraisland.sdk.IslandImage;
 import com.astraisland.sdk.IslandResult;
+import com.astraisland.sdk.LockScreenVisibility;
 import com.facepayisland.core.AuthConstants;
 
 import org.junit.Test;
 
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotNull;
@@ -47,12 +49,15 @@ public class OfficialIslandClientTest {
         IslandActivity detectSym = OfficialIslandClient.buildDetectingActivity(null, "测试卡片", 9000L);
         assertNotNull(detectSym);
         assertNotNull(detectSym.getContentDescription());
+        assertEquals(LockScreenVisibility.HIDDEN, detectSym.getLockScreenVisibility());
         IslandActivity helpSym = OfficialIslandClient.buildHelpActivity(null, "请正对屏幕");
         assertNotNull(helpSym);
         assertNotNull(helpSym.getContentDescription());
+        assertEquals(LockScreenVisibility.HIDDEN, helpSym.getLockScreenVisibility());
         IslandActivity failSym = OfficialIslandClient.buildFailRetryActivity(null, "请重试");
         assertNotNull(failSym);
         assertNotNull(failSym.getContentDescription());
+        assertEquals(LockScreenVisibility.HIDDEN, failSym.getLockScreenVisibility());
 
         // sanitizeShort 不得在 UTF-16 代理对中间切半（emoji 安全）
         StringBuilder emojis = new StringBuilder();

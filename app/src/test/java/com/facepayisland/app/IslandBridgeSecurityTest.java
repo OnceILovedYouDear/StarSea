@@ -1,5 +1,6 @@
 package com.facepayisland.app;
 
+import com.facepayisland.core.AuthConstants;
 import com.facepayisland.ui.OfficialIslandIpcClient;
 import com.facepayisland.xposed.CameraFaceMonitor;
 
@@ -56,6 +57,24 @@ public class IslandBridgeSecurityTest {
         assertEquals(30_000L, OfficialIslandIpcClient.cooldownDurationMs("READY", "NO_PERMISSION"));
         assertEquals(10_000L, OfficialIslandIpcClient.cooldownDurationMs("READY", "RATE_LIMITED"));
         assertEquals(10_000L, OfficialIslandIpcClient.cooldownDurationMs("NOT_INSTALLED", null));
+
+        // 冷却期后续事件门控：刷新类事件一律拦截；禁用态收尾拦截；瞬时限流态放行收尾防卡片滞留
+        assertTrue(OfficialIslandIpcClient.shouldSkipEventInCooldown(
+                AuthConstants.BRIDGE_METHOD_HELP, "RATE_LIMITED"));
+        assertTrue(OfficialIslandIpcClient.shouldSkipEventInCooldown(
+                AuthConstants.BRIDGE_METHOD_FAIL_RETRY, "SOURCE_DISABLED"));
+        assertTrue(OfficialIslandIpcClient.shouldSkipEventInCooldown(
+                AuthConstants.BRIDGE_METHOD_SUCCESS, "SOURCE_DISABLED"));
+        assertTrue(OfficialIslandIpcClient.shouldSkipEventInCooldown(
+                AuthConstants.BRIDGE_METHOD_DISMISS, "NO_PERMISSION"));
+        assertTrue(OfficialIslandIpcClient.shouldSkipEventInCooldown(
+                AuthConstants.BRIDGE_METHOD_FAIL_DISMISS, "NOT_INSTALLED"));
+        assertFalse(OfficialIslandIpcClient.shouldSkipEventInCooldown(
+                AuthConstants.BRIDGE_METHOD_SUCCESS, "RATE_LIMITED"));
+        assertFalse(OfficialIslandIpcClient.shouldSkipEventInCooldown(
+                AuthConstants.BRIDGE_METHOD_DISMISS, "RATE_LIMITED"));
+        assertFalse(OfficialIslandIpcClient.shouldSkipEventInCooldown(
+                AuthConstants.BRIDGE_METHOD_FAIL_DISMISS, "UNAVAILABLE"));
     }
 
     @Test

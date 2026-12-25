@@ -75,12 +75,6 @@ public final class OfficialIslandClient {
 
     private final Context appContext;
     private final Object lock = new Object();
-    /**
-     * 串行化同一 activityId（facepay_auth）的全部官方 SDK Binder IPC 与会话写入，
-     * 避免 demoExecutor 与 SystemUI Binder 线程并发造成 start/end 乱序覆盖。
-     * 锁序约定：始终先 ipcLock 后 lock，且 waitBrieflyIfWaiting 绝不在 ipcLock 内执行。
-     */
-    private final Object ipcLock = new Object();
     private final CopyOnWriteArrayList<Runnable> stateListeners = new CopyOnWriteArrayList<>();
     private final ExecutorService demoExecutor = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "island-sdk-demo");
@@ -91,9 +85,18 @@ public final class OfficialIslandClient {
     private volatile boolean attachedToBridge = false;
     private volatile IslandClient.State currentState = IslandClient.State.WAITING;
     private volatile CountDownLatch readyLatch = new CountDownLatch(1);
-    private volatile Bitmap cachedFaceGlyphBitmap;
+    private volatile Bitmap cachedPayShieldGlyphBitmap;
     private long activeSessionId = -1L;
     private long lastHelpUpdateAtMs = 0L;
+
+    /**
+     * 复用 IslandBridge 进程级共享 IPC 锁，串行化同一 IslandClient 实例的全部 Binder IPC，
+     * 避免 IslandBridge 后台线程、demoExecutor 与 SystemUI Binder 线程并发造成乱序。
+     * 锁序约定：始终先 ipcLock() 后 lock，且 waitBrieflyIfWaiting 绝不在 ipcLock() 内执行。
+     */
+    private Object ipcLock() {
+        return IslandBridge.get(appContext).clientIpcLock();
+    }
 
     private OfficialIslandClient(Context context) {
         this.appContext = context.getApplicationContext() != null
@@ -263,14 +266,14 @@ public final class OfficialIslandClient {
                 return new DispatchOutcome(false, currentState.name(), "NOT_READY",
                         "星河岛未就绪（当前状态：" + currentState.name() + "）");
             }
-            synchronized (ipcLock) {
+            synchronized (ipcLock()) {
                 IslandClient c = sharedClient();
                 if (c == null || !c.isReady()) {
                     return new DispatchOutcome(false, currentState.name(), "NOT_CONNECTED",
                             "尚未连接到星河岛服务");
                 }
 
-                IslandImage glyph = createFaceGlyphImageSafe();
+                IslandImage glyph = createPayShieldGlyphImageSafe();
                 IslandActivity activity = buildDetectingActivity(glyph, subtitle, timeoutMs);
                 IslandResult result = c.start(activity);
                 boolean ok = isAccepted(result);
@@ -291,7 +294,7 @@ public final class OfficialIslandClient {
 
     public DispatchOutcome updateHelp(long sessionId, String helpText) {
         try {
-            synchronized (ipcLock) {
+            synchronized (ipcLock()) {
                 synchronized (lock) {
                     if (activeSessionId != sessionId) {
                         return new DispatchOutcome(false, currentState.name(), "STALE");
@@ -308,7 +311,7 @@ public final class OfficialIslandClient {
                     return new DispatchOutcome(false, currentState.name(), "NOT_CONNECTED");
                 }
 
-                IslandActivity activity = buildHelpActivity(createFaceGlyphImageSafe(), helpText);
+                IslandActivity activity = buildHelpActivity(createPayShieldGlyphImageSafe(), helpText);
                 IslandResult result = c.update(activity);
                 return new DispatchOutcome(isAccepted(result), currentState.name(),
                         result == null ? "NULL" : result.name(), explainResult(result));
@@ -321,7 +324,7 @@ public final class OfficialIslandClient {
 
     public DispatchOutcome showFailRetry(long sessionId, String msg) {
         try {
-            synchronized (ipcLock) {
+            synchronized (ipcLock()) {
                 synchronized (lock) {
                     if (activeSessionId != sessionId) {
                         return new DispatchOutcome(false, currentState.name(), "STALE");
@@ -332,7 +335,7 @@ public final class OfficialIslandClient {
                     return new DispatchOutcome(false, currentState.name(), "NOT_CONNECTED");
                 }
 
-                IslandActivity activity = buildFailRetryActivity(createFaceGlyphImageSafe(), msg);
+                IslandActivity activity = buildFailRetryActivity(createPayShieldGlyphImageSafe(), msg);
                 IslandResult result = c.update(activity);
                 return new DispatchOutcome(isAccepted(result), currentState.name(),
                         result == null ? "NULL" : result.name(), explainResult(result));
@@ -400,7 +403,7 @@ public final class OfficialIslandClient {
 
     private DispatchOutcome endInternal(long sessionId, Outro outro) {
         try {
-            synchronized (ipcLock) {
+            synchronized (ipcLock()) {
                 synchronized (lock) {
                     if (isStaleSession(activeSessionId, sessionId)) {
                         return new DispatchOutcome(false, currentState.name(), "STALE");
@@ -461,7 +464,7 @@ public final class OfficialIslandClient {
                     bridge.addReadyMineListener(mine -> {
                         // 按官方 SDK 0.1.3 规范：重连 READY 后核对 listMine()，若无活跃会话但宿主残留旧卡片则安静清理
                         if (mine == null || !mine.contains(AuthConstants.ISLAND_ACTIVITY_ID)) return;
-                        synchronized (ipcLock) {
+                        synchronized (ipcLock()) {
                             boolean orphan;
                             synchronized (lock) {
                                 orphan = (activeSessionId == -1L);
@@ -523,7 +526,7 @@ public final class OfficialIslandClient {
     }
 
     private static boolean isAccepted(IslandResult result) {
-        return result == IslandResult.OK || result == IslandResult.IMAGE_REJECTED;
+        return result != null && result.getAccepted();
     }
 
     static String explainResult(IslandResult result) {
@@ -572,76 +575,69 @@ public final class OfficialIslandClient {
         return clipped.isEmpty() ? fallback : clipped;
     }
 
-    private IslandImage createFaceGlyphImageSafe() {
+    /**
+     * 原创纯白单色「星海支付盾牌」64×64 glyph（圆角安全盾牌 + 中央四芒星棱镜星核）。
+     * 严格遵守星河岛官方设计边界，不冒充系统内置人脸/解锁符号，且与 Astralshore 品牌视觉统一。
+     */
+    private IslandImage createPayShieldGlyphImageSafe() {
         try {
-            Bitmap bmp = getOrCreateFaceGlyph();
+            Bitmap bmp = getOrCreatePayShieldGlyph();
             return bmp != null ? IslandImage.glyph(bmp) : null;
         } catch (Throwable ignored) {
             return null;
         }
     }
 
-    private Bitmap getOrCreateFaceGlyph() {
-        Bitmap bmp = cachedFaceGlyphBitmap;
+    private Bitmap getOrCreatePayShieldGlyph() {
+        Bitmap bmp = cachedPayShieldGlyphBitmap;
         if (bmp != null && !bmp.isRecycled()) {
             return bmp;
         }
         synchronized (lock) {
-            if (cachedFaceGlyphBitmap != null && !cachedFaceGlyphBitmap.isRecycled()) {
-                return cachedFaceGlyphBitmap;
+            if (cachedPayShieldGlyphBitmap != null && !cachedPayShieldGlyphBitmap.isRecycled()) {
+                return cachedPayShieldGlyphBitmap;
             }
             int size = 64;
             Bitmap out = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
             Canvas canvas = new Canvas(out);
-            Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
-            p.setColor(Color.WHITE);
-            p.setStyle(Paint.Style.STROKE);
-            p.setStrokeWidth(4.5f);
-            p.setStrokeCap(Paint.Cap.ROUND);
-            p.setStrokeJoin(Paint.Join.ROUND);
 
-            float m = 10f;
-            float arm = 12f;
-            float cr = 7f;
-            float r = size - m;
+            Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
+            stroke.setColor(Color.WHITE);
+            stroke.setStyle(Paint.Style.STROKE);
+            stroke.setStrokeWidth(4.4f);
+            stroke.setStrokeCap(Paint.Cap.ROUND);
+            stroke.setStrokeJoin(Paint.Join.ROUND);
 
-            Path box = new Path();
-            box.moveTo(m, m + arm);
-            box.lineTo(m, m + cr);
-            box.quadTo(m, m, m + cr, m);
-            box.lineTo(m + arm, m);
+            // 圆角安全支付盾牌轮廓
+            Path shield = new Path();
+            shield.moveTo(32f, 8f);
+            shield.cubicTo(40f, 11.5f, 47f, 13.5f, 51f, 14.5f);
+            shield.lineTo(51f, 30.5f);
+            shield.cubicTo(51f, 43.5f, 42.5f, 51.5f, 32f, 56f);
+            shield.cubicTo(21.5f, 51.5f, 13f, 43.5f, 13f, 30.5f);
+            shield.lineTo(13f, 14.5f);
+            shield.cubicTo(17f, 13.5f, 24f, 11.5f, 32f, 8f);
+            shield.close();
+            canvas.drawPath(shield, stroke);
 
-            box.moveTo(r - arm, m);
-            box.lineTo(r - cr, m);
-            box.quadTo(r, m, r, m + cr);
-            box.lineTo(r, m + arm);
+            // 中央实心四芒星棱镜星核（Astralshore 品牌徽记）
+            Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
+            fill.setColor(Color.WHITE);
+            fill.setStyle(Paint.Style.FILL);
+            float cx = 32f;
+            float cy = 31.5f;
+            float r = 11.5f;
+            float q = 2.4f;
+            Path star = new Path();
+            star.moveTo(cx, cy - r);
+            star.quadTo(cx + q, cy - q, cx + r, cy);
+            star.quadTo(cx + q, cy + q, cx, cy + r);
+            star.quadTo(cx - q, cy + q, cx - r, cy);
+            star.quadTo(cx - q, cy - q, cx, cy - r);
+            star.close();
+            canvas.drawPath(star, fill);
 
-            box.moveTo(r, r - arm);
-            box.lineTo(r, r - cr);
-            box.quadTo(r, r, r - cr, r);
-            box.lineTo(r - arm, r);
-
-            box.moveTo(m + arm, r);
-            box.lineTo(m + cr, r);
-            box.quadTo(m, r, m, r - cr);
-            box.lineTo(m, r - arm);
-            canvas.drawPath(box, p);
-
-            canvas.drawLine(23f, 22f, 23f, 29f, p);
-            canvas.drawLine(41f, 22f, 41f, 29f, p);
-
-            Path face = new Path();
-            face.moveTo(32f, 23f);
-            face.lineTo(32f, 35f);
-            face.lineTo(29f, 35f);
-            canvas.drawPath(face, p);
-
-            Path mouth = new Path();
-            mouth.moveTo(23f, 42f);
-            mouth.quadTo(32f, 48f, 41f, 42f);
-            canvas.drawPath(mouth, p);
-
-            cachedFaceGlyphBitmap = out;
+            cachedPayShieldGlyphBitmap = out;
             return out;
         }
     }

@@ -22,7 +22,6 @@ import com.astraisland.sdk.IslandResult;
 import com.astraisland.sdk.LockScreenVisibility;
 import com.astraisland.sdk.MessageCard;
 import com.astraisland.sdk.Outro;
-import com.astraisland.sdk.Priority;
 import com.astraisland.sdk.TextButton;
 
 import java.util.List;
@@ -66,6 +65,8 @@ public final class IslandBridge {
     final Context ctx;
     private final Handler bg;
     private final ThreadPoolExecutor replyPool;
+    /** 串行化全应用唯一 IslandClient 实例的全部 Binder IPC（含 listMine/start/update/end/endAll/disconnect）。 */
+    private final Object clientIpcLock = new Object();
     private IslandClient client;
     private volatile IslandClient.State state = IslandClient.State.NOT_INSTALLED;
     private volatile boolean disconnected = false;
@@ -191,6 +192,11 @@ public final class IslandBridge {
         return client;
     }
 
+    /** 全应用共享的 IslandClient IPC 串行锁，防止底层无锁 SDK 多线程并发乱序。 */
+    public Object clientIpcLock() {
+        return clientIpcLock;
+    }
+
     public synchronized void ensureConnected() {
         IslandClient c = client;
         if (c == null) {
@@ -255,7 +261,9 @@ public final class IslandBridge {
         disconnected = true;
         bg.post(() -> {
             try {
-                c.disconnect();
+                synchronized (clientIpcLock) {
+                    c.disconnect();
+                }
             } catch (Throwable t) {
                 Log.w(TAG, "disconnect fail", t);
             }
@@ -329,7 +337,10 @@ public final class IslandBridge {
         if (c == null) return;
         bg.post(() -> {
             try {
-                List<String> mine = c.listMine();
+                final List<String> mine;
+                synchronized (clientIpcLock) {
+                    mine = c.listMine();
+                }
                 Log.d(TAG, "island ready listMine count=" + (mine == null ? 0 : mine.size()));
                 for (ReadyMineListener l : readyMineListeners) {
                     try {
@@ -342,7 +353,9 @@ public final class IslandBridge {
                     for (IslandContent.Item it : local) {
                         if (it != null && (mine == null || !mine.contains(it.activityId))) {
                             try {
-                                c.start(build(it));
+                                synchronized (clientIpcLock) {
+                                    c.start(build(it));
+                                }
                             } catch (Throwable ignored) {
                             }
                         }
@@ -367,7 +380,10 @@ public final class IslandBridge {
         }
         bg.post(() -> {
             try {
-                IslandResult r = client.start(build(it));
+                final IslandResult r;
+                synchronized (clientIpcLock) {
+                    r = client.start(build(it));
+                }
                 Log.i(TAG, "start " + it.activityId + " -> " + r);
                 if (r.getAccepted()) return;
 
@@ -376,7 +392,10 @@ public final class IslandBridge {
                     String victim = content().evictOldestExcept(it.activityId);
                     if (victim != null) {
                         Log.i(TAG, "evict for retry: " + victim);
-                        IslandResult r2 = client.start(build(it));
+                        final IslandResult r2;
+                        synchronized (clientIpcLock) {
+                            r2 = client.start(build(it));
+                        }
                         Log.i(TAG, "start retry " + it.activityId + " -> " + r2);
                         if (r2.getAccepted()) return;
                     }
@@ -394,7 +413,9 @@ public final class IslandBridge {
         if (client == null || !ready()) return;
         bg.post(() -> {
             try {
-                Log.i(TAG, "update " + it.activityId + " -> " + client.update(build(it)));
+                synchronized (clientIpcLock) {
+                    Log.i(TAG, "update " + it.activityId + " -> " + client.update(build(it)));
+                }
             } catch (Throwable t) {
                 Log.w(TAG, "update fail", t);
             }
@@ -405,7 +426,11 @@ public final class IslandBridge {
         if (!OWN_CARD_ENABLED) return;
         if (client == null) return;
         bg.post(() -> {
-            try { client.end(activityId); } catch (Throwable ignored) {}
+            try {
+                synchronized (clientIpcLock) {
+                    client.end(activityId);
+                }
+            } catch (Throwable ignored) {}
         });
     }
 
@@ -413,7 +438,11 @@ public final class IslandBridge {
         if (!OWN_CARD_ENABLED) return;
         if (client == null) return;
         bg.post(() -> {
-            try { client.endAll(); } catch (Throwable ignored) {}
+            try {
+                synchronized (clientIpcLock) {
+                    client.endAll();
+                }
+            } catch (Throwable ignored) {}
         });
     }
 
@@ -424,7 +453,9 @@ public final class IslandBridge {
         bg.post(() -> {
             try {
                 String summary = buildOutroSummary(ok, text);
-                client.end(snap.activityId, new Outro(ok, summary));
+                synchronized (clientIpcLock) {
+                    client.end(snap.activityId, new Outro(ok, summary));
+                }
             } catch (Throwable t) {
                 Log.w(TAG, "result outro fail", t);
             }
@@ -484,10 +515,10 @@ public final class IslandBridge {
         String desc = IslandContent.nonBlank(
                 IslandContent.clipUtf8Safe(safeLabel + "：" + title, 256, 600), title);
 
+        // 官方 SDK 规范：MessageCard 按新消息自动排位，不适用 Priority
         IslandActivity.Builder ab = new IslandActivity.Builder(
                 IslandContent.nonBlank(it.activityId, "relay-item"), cap, card)
                 .setPostedAt(it.postedAt > 0 ? it.postedAt : System.currentTimeMillis())
-                .setPriority(Priority.HIGH)
                 .setAlertOnStart(true)
                 .setAlertOnUpdate(true)
                 .setLockScreenVisibility(LockScreenVisibility.TITLE_ONLY)
