@@ -27,6 +27,7 @@ import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowManager;
+import android.view.animation.DecelerateInterpolator;
 import android.view.animation.OvershootInterpolator;
 import android.widget.Button;
 import android.widget.FrameLayout;
@@ -60,6 +61,7 @@ public final class SetupActivity extends Activity {
     private static final String TAG = com.islandrelay.BuildConfig.DEBUG ? "IslandRelay" : "System";
     private static final String PREFS = "islandrelay_ui";
     static final String KEY_ACK = "risk_ack_v2";
+    static final String KEY_INTRO_SHOWN = "intro_anim_shown_v1";
     static final String KEY_WATCHDOG_ENABLED = "watchdog_enabled";
     static final String WATCHDOG_PATH = "/data/adb/service.d/01-islandrelay-watchdog.sh";
 
@@ -67,25 +69,27 @@ public final class SetupActivity extends Activity {
     static final String OFFICIAL_CERT_SHA256 =
             "87:E3:FD:4E:4C:A5:F6:C3:2A:0D:E2:4D:9C:C2:C5:2D:6A:C0:C1:7A:B6:86:A1:D6:0A:18:97:D3:BC:75:DA:24";
 
-    // 清晰高对比浅海工具配色
+    // 星海夜樱 · 活力冰晶毛玻璃色板（高对比深墨字 + 通透亚克力玻璃 + 多巴胺霓虹点缀）
     private static final int BG_TOP = 0xFFF4F8FC;
     private static final int BG_BOTTOM = 0xFFEAF1F9;
-    private static final int BAR_BG = 0xFAFFFFFF;
-    private static final int CARD_BG = 0xFFFFFFFF;
-    private static final int CARD_BORDER = 0xFFE2ECF5;
-    private static final int DIVIDER = 0xFFEBF2F9;
+    private static final int BAR_BG = 0xDCFFFFFF;
+    private static final int CARD_BG = 0xE3FFFFFF;
+    private static final int CARD_BORDER = 0xD9FFFFFF;
+    private static final int DIVIDER = 0x266366F1;
     private static final int TEXT = 0xFF0F172A;
-    private static final int TEXT2 = 0xFF475569;
-    private static final int TEXT3 = 0xFF64748B;
-    private static final int ACCENT = 0xFF0284C7;
+    private static final int TEXT2 = 0xFF334155;
+    private static final int TEXT3 = 0xFF475569;
+    private static final int ACCENT = 0xFF0EA5E9;
     private static final int ACCENT_DARK = 0xFF0369A1;
     private static final int ACCENT_SOFT = 0xFFE0F2FE;
-    private static final int OK = 0xFF15803D;
-    private static final int OK_SOFT = 0xFFDCFCE7;
-    private static final int WARN = 0xFFB45309;
+    private static final int VIOLET = 0xFF7C3AED;
+    private static final int SAKURA = 0xFFEC4899;
+    private static final int OK = 0xFF059669;
+    private static final int OK_SOFT = 0xFFD1FAE5;
+    private static final int WARN = 0xFFD97706;
     private static final int WARN_SOFT = 0xFFFEF3C7;
-    private static final int DANGER = 0xFFDC2626;
-    private static final int DANGER_SOFT = 0xFFFEE2E2;
+    private static final int DANGER = 0xFFE11D48;
+    private static final int DANGER_SOFT = 0xFFFFE4E6;
 
     // 导航页面标识：0..2 为底栏一级页；10..12 为二级子页
     private static final int PAGE_RELAY = 0;
@@ -100,7 +104,10 @@ public final class SetupActivity extends Activity {
 
     private final Handler ui = new Handler(Looper.getMainLooper());
 
-    // 顶栏与底栏容器
+    // 根沉浸画布、开启动画浮层、顶栏与底栏容器
+    private FrameLayout rootHost;
+    private LinearLayout mainShell;
+    private LaunchIntroOverlayView introOverlay;
     private LinearLayout topBarShell;
     private LinearLayout topBarPrimaryRow;
     private LinearLayout topBarSubRow;
@@ -157,6 +164,12 @@ public final class SetupActivity extends Activity {
     private boolean rootGateChecking = false;
     private boolean rootDialogShowing = false;
     private boolean riskDialogShowing = false;
+    private boolean introPlaying = false;
+
+    /** 是否应播放首次启动开启动画（纯静态可测）。 */
+    static boolean shouldPlayLaunchIntro(boolean shownBefore) {
+        return !shownBefore;
+    }
 
     /** 启动门禁决策动作（纯静态可测）。 */
     enum StartupGateAction {
@@ -189,7 +202,12 @@ public final class SetupActivity extends Activity {
         IslandBridge.get(this).addStateListener(islandStateListener);
         refresh();
         ui.postDelayed(this::refresh, 2500);
-        checkRootGate();
+        if (shouldPlayLaunchIntro(isIntroShown())) {
+            uiPrefs().edit().putBoolean(KEY_INTRO_SHOWN, true).apply();
+            playLaunchIntro(true);
+        } else {
+            checkRootGate();
+        }
     }
 
     private void setupWindow() {
@@ -231,7 +249,7 @@ public final class SetupActivity extends Activity {
             facePayPanel.onResume();
             syncFacePaySummaries();
         }
-        if (!rootGateChecked && !rootGateChecking) checkRootGate();
+        if (!introPlaying && !rootGateChecked && !rootGateChecking) checkRootGate();
         if (isRiskAcked()) {
             applySelfPermissionsIfAgreed(false);
         }
@@ -247,6 +265,10 @@ public final class SetupActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        if (introOverlay != null) {
+            introOverlay.stopAndRelease();
+            introOverlay = null;
+        }
         IslandBridge.get(this).removeStateListener(islandStateListener);
         if (facePayPanel != null) {
             facePayPanel.onDestroy();
@@ -291,6 +313,56 @@ public final class SetupActivity extends Activity {
 
     private boolean isWatchdogPrefEnabled() {
         return uiPrefs().getBoolean(KEY_WATCHDOG_ENABLED, false);
+    }
+
+    private boolean isIntroShown() {
+        return uiPrefs().getBoolean(KEY_INTRO_SHOWN, false);
+    }
+
+    /** 播放首次启动（或用户手动重播）的星海初绽开启动画，结束后自动移除视图确保待机 0 帧。 */
+    private void playLaunchIntro(boolean runGateAfter) {
+        if (rootHost == null || isFinishing() || isDestroyed()) {
+            if (runGateAfter) checkRootGate();
+            return;
+        }
+        if (introOverlay != null) {
+            introOverlay.stopAndRelease();
+            rootHost.removeView(introOverlay);
+            introOverlay = null;
+        }
+        introPlaying = true;
+        final LaunchIntroOverlayView overlay = new LaunchIntroOverlayView(this);
+        overlay.setElevation(dp(24));
+        introOverlay = overlay;
+        rootHost.addView(overlay, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        if (mainShell != null) {
+            mainShell.setScaleX(0.975f);
+            mainShell.setScaleY(0.975f);
+        }
+
+        overlay.play(() -> {
+            introPlaying = false;
+            if (introOverlay == overlay) {
+                introOverlay = null;
+            }
+            if (rootHost != null) {
+                rootHost.removeView(overlay);
+            }
+            if (mainShell != null && !isFinishing() && !isDestroyed()) {
+                mainShell.animate().cancel();
+                mainShell.animate()
+                        .scaleX(1f)
+                        .scaleY(1f)
+                        .setDuration(240L)
+                        .setInterpolator(new DecelerateInterpolator(1.6f))
+                        .start();
+            }
+            if (runGateAfter && !isFinishing() && !isDestroyed()) {
+                checkRootGate();
+            }
+        });
     }
 
     // ───────────────────── 启动门禁（无 Root 阻断 / 未同意直达风险告知 / 已同意静默进入） ─────────────────────
@@ -576,13 +648,26 @@ public final class SetupActivity extends Activity {
     private LinearLayout makeDialogCard() {
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(dp(20), dp(20), dp(20), dp(18));
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(0xFFFFFFFF);
-        bg.setCornerRadius(dp(18));
-        bg.setStroke(dp(1), CARD_BORDER);
+        box.setPadding(dp(20), dp(18), dp(20), dp(18));
+        GradientDrawable bg = new GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                new int[]{0xF5FFFFFF, 0xF0F0F9FF, 0xF2FDF2F8});
+        bg.setCornerRadius(dp(22));
+        bg.setStroke(dp(1.2f), 0xE6FFFFFF);
         box.setBackground(bg);
-        box.setElevation(dp(8));
+        box.setElevation(dp(12));
+
+        // 顶部柔和星海彩虹微光条
+        View accentStrip = new View(this);
+        GradientDrawable stripBg = new GradientDrawable(
+                GradientDrawable.Orientation.LEFT_RIGHT,
+                new int[]{0xFF38BDF8, 0xFF8B5CF6, 0xFFEC4899});
+        stripBg.setCornerRadius(dp(99));
+        accentStrip.setBackground(stripBg);
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(dp(44), dp(4));
+        slp.gravity = Gravity.CENTER_HORIZONTAL;
+        slp.bottomMargin = dp(12);
+        box.addView(accentStrip, slp);
         return box;
     }
 
@@ -592,10 +677,21 @@ public final class SetupActivity extends Activity {
         b.setTextSize(14f);
         b.setTypeface(Typeface.DEFAULT_BOLD);
         b.setTextColor(Color.WHITE);
-        GradientDrawable abg = new GradientDrawable();
-        abg.setColor(color);
-        abg.setCornerRadius(dp(12));
+        int endColor;
+        if (color == DANGER) {
+            endColor = 0xFFFB7185;
+        } else if (color == OK) {
+            endColor = 0xFF06B6D4;
+        } else {
+            endColor = 0xFF6366F1;
+        }
+        GradientDrawable abg = new GradientDrawable(
+                GradientDrawable.Orientation.LEFT_RIGHT,
+                new int[]{color, endColor});
+        abg.setCornerRadius(dp(14));
+        abg.setStroke(dp(1), 0x55FFFFFF);
         b.setBackground(abg);
+        b.setElevation(dp(4));
         b.setText(label);
         return b;
     }
@@ -610,17 +706,33 @@ public final class SetupActivity extends Activity {
         }
     }
 
-    // ───────────────────── 主框架：固定顶栏 + 独立页面区 + 固定底栏 ─────────────────────
+    // ───────────────────── 主框架：全屏二次元壁纸 + 星海氛围幕 + 玻璃顶栏/内容/悬浮底栏 ─────────────────────
 
     private void buildUi() {
+        rootHost = new FrameLayout(this);
+
+        // 0. 底层全屏二次元夜樱星海壁纸（仅主 App 进程加载，QQ/SystemUI 零加载）
+        ImageView wallpaper = new ImageView(this);
+        wallpaper.setImageResource(R.drawable.bg_wallpaper);
+        wallpaper.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        rootHost.addView(wallpaper, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // 0.5 梦幻星海柔光薄雾幕（平衡高反差，保留二次元壁纸通透立体感）
+        View scrim = new View(this);
+        GradientDrawable scrimBg = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0x38E0F2FE, 0x2BFCE7F3, 0x36DDD6FE, 0x480F172A});
+        scrim.setBackground(scrimBg);
+        rootHost.addView(scrim, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
         LinearLayout shell = new LinearLayout(this);
         shell.setOrientation(LinearLayout.VERTICAL);
-        GradientDrawable shellBg = new GradientDrawable(
-                GradientDrawable.Orientation.TOP_BOTTOM,
-                new int[]{BG_TOP, BG_BOTTOM});
-        shell.setBackground(shellBg);
+        shell.setBackgroundColor(Color.TRANSPARENT);
+        mainShell = shell;
 
-        // 1. 固定顶栏（自动保护 statusBar 安全区，绝不随内容滚飞或穿入状态栏）
+        // 1. 固定通透冰晶玻璃顶栏（自动保护 statusBar 安全区）
         topBarShell = buildTopAppBar();
         shell.addView(topBarShell, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -664,13 +776,16 @@ public final class SetupActivity extends Activity {
         shell.addView(pageContainer, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        // 3. 固定底栏（自动保护手势条/导航栏安全区，进入二级页时自动隐藏）
+        // 3. 悬浮玻璃胶囊底栏（自动保护手势条/导航栏安全区，进入二级页时自动隐藏）
         bottomNavShell = buildBottomNavigationBar();
         shell.addView(bottomNavShell, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        // 统一监听系统 Insets，实时刷新顶栏与底栏安全区内边距
-        shell.setOnApplyWindowInsetsListener((v, insets) -> {
+        rootHost.addView(shell, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // 统一监听系统 Insets，实时刷新顶栏与悬浮底栏安全区内边距
+        rootHost.setOnApplyWindowInsetsListener((v, insets) -> {
             int top = extractStatusBarInset(insets);
             int bottom = extractNavBarInset(insets);
             applySystemBarInsets(top > 0 ? top : statusBarHeight(), bottom >= 0 ? bottom : navBarHeight());
@@ -680,7 +795,7 @@ public final class SetupActivity extends Activity {
 
         syncFacePaySummaries();
         renderNavigationState();
-        setContentView(shell);
+        setContentView(rootHost);
     }
 
     private void applySystemBarInsets(int topInset, int bottomInset) {
@@ -688,21 +803,33 @@ public final class SetupActivity extends Activity {
             topBarShell.setPadding(0, topInset, 0, 0);
         }
         if (bottomNavShell != null) {
-            bottomNavShell.setPadding(0, 0, 0, bottomInset);
+            bottomNavShell.setPadding(dp(14), dp(4), dp(14), bottomInset + dp(10));
         }
     }
 
     private LinearLayout buildTopAppBar() {
         LinearLayout bar = new LinearLayout(this);
         bar.setOrientation(LinearLayout.VERTICAL);
-        bar.setBackgroundColor(BAR_BG);
-        bar.setElevation(dp(2));
+        GradientDrawable barBg = new GradientDrawable(
+                GradientDrawable.Orientation.LEFT_RIGHT,
+                new int[]{0xDEFFFFFF, 0xD4F0F9FF, 0xD8FDF2F8});
+        bar.setBackground(barBg);
+        bar.setElevation(dp(4));
 
         // 一级页顶栏内容
         topBarPrimaryRow = new LinearLayout(this);
         topBarPrimaryRow.setOrientation(LinearLayout.HORIZONTAL);
         topBarPrimaryRow.setGravity(Gravity.CENTER_VERTICAL);
         topBarPrimaryRow.setPadding(dp(16), dp(10), dp(16), dp(10));
+
+        // 品牌图标外层炫彩微光环
+        FrameLayout brandRing = new FrameLayout(this);
+        GradientDrawable ringBg = new GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                new int[]{0xFF38BDF8, 0xFF8B5CF6, 0xFFEC4899});
+        ringBg.setCornerRadius(dp(12));
+        brandRing.setBackground(ringBg);
+        brandRing.setPadding(dp(2), dp(2), dp(2), dp(2));
 
         ImageView brand = new ImageView(this);
         brand.setImageResource(R.mipmap.ic_launcher);
@@ -712,7 +839,9 @@ public final class SetupActivity extends Activity {
         bbg.setCornerRadius(dp(10));
         brand.setBackground(bbg);
         brand.setClipToOutline(true);
-        topBarPrimaryRow.addView(brand, new LinearLayout.LayoutParams(dp(34), dp(34)));
+        brandRing.addView(brand, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        topBarPrimaryRow.addView(brandRing, new LinearLayout.LayoutParams(dp(38), dp(38)));
 
         LinearLayout titleCol = new LinearLayout(this);
         titleCol.setOrientation(LinearLayout.VERTICAL);
@@ -736,11 +865,11 @@ public final class SetupActivity extends Activity {
 
         topBarRefreshBtn = new FrameLayout(this);
         GradientDrawable rbg = new GradientDrawable();
-        rbg.setColor(BG_TOP);
+        rbg.setColor(0xD9FFFFFF);
         rbg.setShape(GradientDrawable.OVAL);
-        rbg.setStroke(dp(1), CARD_BORDER);
+        rbg.setStroke(dp(1), 0x6638BDF8);
         topBarRefreshBtn.setBackground(rbg);
-        UiVectorIconView refIcon = new UiVectorIconView(this, UiVectorIconView.Kind.REFRESH, TEXT2);
+        UiVectorIconView refIcon = new UiVectorIconView(this, UiVectorIconView.Kind.REFRESH, ACCENT_DARK);
         FrameLayout.LayoutParams rIconLp = new FrameLayout.LayoutParams(dp(16), dp(16));
         rIconLp.gravity = Gravity.CENTER;
         topBarRefreshBtn.addView(refIcon, rIconLp);
@@ -757,10 +886,11 @@ public final class SetupActivity extends Activity {
         topBarVersionPill.setText("v" + getVersionName());
         topBarVersionPill.setTextSize(11f);
         topBarVersionPill.setTypeface(Typeface.DEFAULT_BOLD);
-        topBarVersionPill.setTextColor(ACCENT_DARK);
-        topBarVersionPill.setPadding(dp(10), dp(4), dp(10), dp(4));
-        GradientDrawable pbg = new GradientDrawable();
-        pbg.setColor(ACCENT_SOFT);
+        topBarVersionPill.setTextColor(Color.WHITE);
+        topBarVersionPill.setPadding(dp(11), dp(4.5f), dp(11), dp(4.5f));
+        GradientDrawable pbg = new GradientDrawable(
+                GradientDrawable.Orientation.LEFT_RIGHT,
+                new int[]{0xFF0EA5E9, 0xFF8B5CF6, 0xFFEC4899});
         pbg.setCornerRadius(dp(99));
         topBarVersionPill.setBackground(pbg);
         topBarPrimaryRow.addView(topBarVersionPill);
@@ -776,9 +906,9 @@ public final class SetupActivity extends Activity {
 
         FrameLayout backBtn = new FrameLayout(this);
         GradientDrawable backBg = new GradientDrawable();
-        backBg.setColor(BG_TOP);
+        backBg.setColor(0xE6FFFFFF);
         backBg.setShape(GradientDrawable.OVAL);
-        backBg.setStroke(dp(1), CARD_BORDER);
+        backBg.setStroke(dp(1), 0x668B5CF6);
         backBtn.setBackground(backBg);
         UiVectorIconView backIcon = new UiVectorIconView(this, UiVectorIconView.Kind.BACK_ARROW, TEXT);
         FrameLayout.LayoutParams bIconLp = new FrameLayout.LayoutParams(dp(18), dp(18));
@@ -811,35 +941,41 @@ public final class SetupActivity extends Activity {
 
         bar.addView(topBarSubRow);
 
+        // 底部彩虹极光微光分隔线
         View bottomLine = new View(this);
-        bottomLine.setBackgroundColor(CARD_BORDER);
+        GradientDrawable lineGrad = new GradientDrawable(
+                GradientDrawable.Orientation.LEFT_RIGHT,
+                new int[]{0x5538BDF8, 0x668B5CF6, 0x55EC4899});
+        bottomLine.setBackground(lineGrad);
         bar.addView(bottomLine, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(1.5f)));
         return bar;
     }
 
     private LinearLayout buildBottomNavigationBar() {
-        LinearLayout container = new LinearLayout(this);
-        container.setOrientation(LinearLayout.VERTICAL);
-        container.setBackgroundColor(BAR_BG);
-        container.setElevation(dp(8));
+        // 外层透明安全区包装，内部为大圆角悬浮毛玻璃胶囊 Dock
+        LinearLayout outer = new LinearLayout(this);
+        outer.setOrientation(LinearLayout.VERTICAL);
+        outer.setBackgroundColor(Color.TRANSPARENT);
 
-        View topLine = new View(this);
-        topLine.setBackgroundColor(CARD_BORDER);
-        container.addView(topLine, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
+        LinearLayout dock = new LinearLayout(this);
+        dock.setOrientation(LinearLayout.HORIZONTAL);
+        dock.setPadding(dp(8), dp(6), dp(8), dp(6));
+        GradientDrawable dockBg = new GradientDrawable(
+                GradientDrawable.Orientation.LEFT_RIGHT,
+                new int[]{0xE3FFFFFF, 0xDCF5F3FF, 0xE0FDF2F8});
+        dockBg.setCornerRadius(dp(26));
+        dockBg.setStroke(dp(1.2f), 0xE6FFFFFF);
+        dock.setBackground(dockBg);
+        dock.setElevation(dp(10));
 
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setPadding(dp(10), dp(6), dp(10), dp(6));
+        addBottomNavItem(dock, PAGE_RELAY, UiVectorIconView.Kind.ISLAND_CAPSULE, "中继");
+        addBottomNavItem(dock, PAGE_FACEPAY, UiVectorIconView.Kind.FACE_SCAN, "动效");
+        addBottomNavItem(dock, PAGE_SETTINGS, UiVectorIconView.Kind.SETTINGS_GEAR, "设置");
 
-        addBottomNavItem(row, PAGE_RELAY, UiVectorIconView.Kind.ISLAND_CAPSULE, "中继");
-        addBottomNavItem(row, PAGE_FACEPAY, UiVectorIconView.Kind.FACE_SCAN, "动效");
-        addBottomNavItem(row, PAGE_SETTINGS, UiVectorIconView.Kind.SETTINGS_GEAR, "设置");
-
-        container.addView(row, new LinearLayout.LayoutParams(
+        outer.addView(dock, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        return container;
+        return outer;
     }
 
     private void addBottomNavItem(LinearLayout row, int tabIndex, UiVectorIconView.Kind iconKind, String label) {
@@ -908,6 +1044,7 @@ public final class SetupActivity extends Activity {
             }
         }
         renderNavigationState();
+        animatePageEnter(scrollForPage(currentPage));
         if (tab == PAGE_RELAY || tab == PAGE_SETTINGS) {
             syncFacePaySummaries();
         }
@@ -931,6 +1068,7 @@ public final class SetupActivity extends Activity {
         ScrollView target = scrollForPage(subPage);
         if (target != null) {
             target.scrollTo(0, 0);
+            animatePageEnter(target);
         }
     }
 
@@ -948,7 +1086,22 @@ public final class SetupActivity extends Activity {
             }
         }
         renderNavigationState();
+        animatePageEnter(scrollForPage(currentPage));
         syncFacePaySummaries();
+    }
+
+    /** 一次性轻快淡入上浮入场（190ms 结束，不产生常驻帧渲染）。 */
+    private void animatePageEnter(View page) {
+        if (page == null) return;
+        page.animate().cancel();
+        page.setAlpha(0f);
+        page.setTranslationY(dp(10));
+        page.animate()
+                .alpha(1f)
+                .translationY(0f)
+                .setDuration(190L)
+                .setInterpolator(new DecelerateInterpolator(1.6f))
+                .start();
     }
 
     private ScrollView scrollForPage(int page) {
@@ -990,14 +1143,26 @@ public final class SetupActivity extends Activity {
                 topBarSubtitle.setText("保活策略 · 隐蔽保护 · 合规告知");
                 topBarRefreshBtn.setVisibility(View.GONE);
             }
+            int[][] tabPillGrads = new int[][]{
+                    new int[]{0xFFBAE6FD, 0xFFE0E7FF}, // 中继：天青→蔚蓝
+                    new int[]{0xFFE9D5FF, 0xFFFCE7F3}, // 动效：紫藤→樱粉
+                    new int[]{0xFFA7F3D0, 0xFFCFFAFE}, // 设置：翡翠→薄荷
+            };
+            int[] tabFgColors = new int[]{0xFF0369A1, 0xFF7E22CE, 0xFF047857};
             for (int i = 0; i < 3; i++) {
                 boolean selected = (i == activeTab);
-                GradientDrawable pbg = new GradientDrawable();
-                pbg.setCornerRadius(dp(99));
-                pbg.setColor(selected ? ACCENT_SOFT : Color.TRANSPARENT);
-                navIconPills[i].setBackground(pbg);
-                navIcons[i].setTintColor(selected ? ACCENT_DARK : TEXT3);
-                navLabels[i].setTextColor(selected ? ACCENT_DARK : TEXT3);
+                if (selected) {
+                    GradientDrawable pbg = new GradientDrawable(
+                            GradientDrawable.Orientation.LEFT_RIGHT,
+                            tabPillGrads[i]);
+                    pbg.setCornerRadius(dp(99));
+                    pbg.setStroke(dp(1), 0xB3FFFFFF);
+                    navIconPills[i].setBackground(pbg);
+                } else {
+                    navIconPills[i].setBackground(null);
+                }
+                navIcons[i].setTintColor(selected ? tabFgColors[i] : TEXT3);
+                navLabels[i].setTextColor(selected ? tabFgColors[i] : TEXT3);
                 navLabels[i].setTypeface(selected ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
             }
         } else {
@@ -1020,8 +1185,19 @@ public final class SetupActivity extends Activity {
         LinearLayout page = new LinearLayout(this);
         page.setOrientation(LinearLayout.VERTICAL);
 
-        // 1. 运行健康总览卡（零冗余英文 kicker，清晰 4 项核心链路）
+        // 1. 运行健康总览卡（星海彩虹流光顶条 + 高透水晶亚克力材质）
         LinearLayout overviewCard = makeCleanCard();
+
+        View heroStrip = new View(this);
+        GradientDrawable heroStripBg = new GradientDrawable(
+                GradientDrawable.Orientation.LEFT_RIGHT,
+                new int[]{0xFF38BDF8, 0xFF8B5CF6, 0xFFEC4899, 0xFFF59E0B});
+        heroStripBg.setCornerRadius(dp(99));
+        heroStrip.setBackground(heroStripBg);
+        LinearLayout.LayoutParams stripLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(3.5f));
+        stripLp.bottomMargin = dp(12);
+        overviewCard.addView(heroStrip, stripLp);
 
         LinearLayout head = new LinearLayout(this);
         head.setOrientation(LinearLayout.HORIZONTAL);
@@ -1312,6 +1488,14 @@ public final class SetupActivity extends Activity {
         addStaticKvRow(aboutCard, "网络权限", "零 INTERNET 权限（纯本机运行）");
         aboutCard.addView(makeHairlineDivider());
         addStaticKvRow(aboutCard, "安装包签名", formatSignatureSummary(readCurrentApkCertSha256()));
+        aboutCard.addView(makeHairlineDivider());
+        addNavListRow(
+                aboutCard,
+                UiVectorIconView.Kind.SPARKLE_DICE,
+                SAKURA,
+                "重播首次开启动画",
+                "欣赏「星海初绽」60/120fps 全屏开屏动效（轻触可跳过）",
+                () -> playLaunchIntro(false));
         page.addView(aboutCard);
 
         return page;
@@ -1408,28 +1592,52 @@ public final class SetupActivity extends Activity {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setPadding(dp(15), dp(14), dp(15), dp(14));
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(CARD_BG);
-        bg.setCornerRadius(dp(18));
-        bg.setStroke(dp(1), CARD_BORDER);
+        GradientDrawable bg = new GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                new int[]{0xE6FFFFFF, 0xD6F0F9FF, 0xDCFDF2F8});
+        bg.setCornerRadius(dp(20));
+        bg.setStroke(dp(1.2f), CARD_BORDER);
         card.setBackground(bg);
-        card.setElevation(dp(1.5f));
+        card.setElevation(dp(4));
         return card;
     }
 
-    private TextView makeGroupLabel(String label, int topMarginDp) {
+    private View makeGroupLabel(String label, int topMarginDp) {
+        LinearLayout wrap = new LinearLayout(this);
+        wrap.setOrientation(LinearLayout.HORIZONTAL);
+        wrap.setGravity(Gravity.CENTER_VERTICAL);
+        wrap.setPadding(dp(10), dp(4.5f), dp(12), dp(4.5f));
+        GradientDrawable pillBg = new GradientDrawable(
+                GradientDrawable.Orientation.LEFT_RIGHT,
+                new int[]{0xCCFFFFFF, 0xB8F0F9FF});
+        pillBg.setCornerRadius(dp(99));
+        pillBg.setStroke(dp(1), 0xCCFFFFFF);
+        wrap.setBackground(pillBg);
+
+        View bar = new View(this);
+        GradientDrawable barBg = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0xFF0EA5E9, 0xFF8B5CF6, 0xFFEC4899});
+        barBg.setCornerRadius(dp(99));
+        bar.setBackground(barBg);
+        LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(dp(3.5f), dp(12));
+        bLp.rightMargin = dp(7);
+        wrap.addView(bar, bLp);
+
         TextView h = new TextView(this);
         h.setText(label);
-        h.setTextSize(12.5f);
+        h.setTextSize(12.2f);
         h.setTypeface(Typeface.DEFAULT_BOLD);
-        h.setTextColor(TEXT2);
+        h.setTextColor(TEXT);
+        wrap.addView(h);
+
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.leftMargin = dp(4);
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.leftMargin = dp(2);
         lp.topMargin = dp(topMarginDp);
         lp.bottomMargin = dp(8);
-        h.setLayoutParams(lp);
-        return h;
+        wrap.setLayoutParams(lp);
+        return wrap;
     }
 
     private TextView addStatusKvRow(LinearLayout parent, String label) {
@@ -1476,15 +1684,30 @@ public final class SetupActivity extends Activity {
         row.setPadding(0, dp(12), 0, dp(12));
 
         FrameLayout iconBox = new FrameLayout(this);
-        GradientDrawable ibg = new GradientDrawable();
-        ibg.setColor(blendWithWhite(iconColor, 0.88f));
-        ibg.setCornerRadius(dp(10));
+        int endIconColor;
+        if (iconColor == 0xFF6366F1 || iconColor == VIOLET) {
+            endIconColor = 0xFFEC4899;
+        } else if (iconColor == 0xFF0D9488 || iconColor == OK) {
+            endIconColor = 0xFF0EA5E9;
+        } else if (iconColor == WARN) {
+            endIconColor = 0xFFF97316;
+        } else if (iconColor == SAKURA) {
+            endIconColor = 0xFF8B5CF6;
+        } else {
+            endIconColor = 0xFF6366F1;
+        }
+        GradientDrawable ibg = new GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                new int[]{iconColor, endIconColor});
+        ibg.setCornerRadius(dp(11));
+        ibg.setStroke(dp(1), 0x66FFFFFF);
         iconBox.setBackground(ibg);
-        UiVectorIconView icon = new UiVectorIconView(this, iconKind, iconColor);
+        iconBox.setElevation(dp(2));
+        UiVectorIconView icon = new UiVectorIconView(this, iconKind, Color.WHITE);
         FrameLayout.LayoutParams iLp = new FrameLayout.LayoutParams(dp(18), dp(18));
         iLp.gravity = Gravity.CENTER;
         iconBox.addView(icon, iLp);
-        LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(dp(34), dp(34));
+        LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(dp(36), dp(36));
         bLp.rightMargin = dp(11);
         row.addView(iconBox, bLp);
 
@@ -1565,8 +1788,8 @@ public final class SetupActivity extends Activity {
                 new int[]{android.R.attr.state_checked},
                 new int[]{-android.R.attr.state_checked}
         };
-        sw.setThumbTintList(new ColorStateList(states, new int[]{ACCENT, 0xFFF8FAFC}));
-        sw.setTrackTintList(new ColorStateList(states, new int[]{0xFF7DD3FC, 0xFFCBD5E1}));
+        sw.setThumbTintList(new ColorStateList(states, new int[]{VIOLET, 0xFFF8FAFC}));
+        sw.setTrackTintList(new ColorStateList(states, new int[]{0xFFF472B6, 0xFFCBD5E1}));
         return sw;
     }
 
@@ -1577,10 +1800,11 @@ public final class SetupActivity extends Activity {
         b.setTextSize(13.8f);
         b.setTypeface(Typeface.DEFAULT_BOLD);
         b.setTextColor(ACCENT_DARK);
-        GradientDrawable rbg = new GradientDrawable();
-        rbg.setColor(BG_TOP);
-        rbg.setCornerRadius(dp(12));
-        rbg.setStroke(dp(1), CARD_BORDER);
+        GradientDrawable rbg = new GradientDrawable(
+                GradientDrawable.Orientation.LEFT_RIGHT,
+                new int[]{0xCCFFFFFF, 0xCCF0F9FF});
+        rbg.setCornerRadius(dp(13));
+        rbg.setStroke(dp(1), 0x8038BDF8);
         b.setBackground(rbg);
         b.setPadding(dp(16), dp(11), dp(16), dp(11));
         b.setLayoutParams(new LinearLayout.LayoutParams(

@@ -290,6 +290,10 @@ public class AppLogicTest {
         assertEquals(SetupActivity.StartupGateAction.ENTER_SILENTLY,
                 SetupActivity.resolveStartupGate(true, true));
 
+        // 首次启动开启动画：仅首次未播过返回 true，播过后静默跳过
+        assertTrue(SetupActivity.shouldPlayLaunchIntro(false));
+        assertFalse(SetupActivity.shouldPlayLaunchIntro(true));
+
         // 未同意风险告知前绝不执行 Root 写盘同步通道凭据
         assertFalse(QqSocketSender.shouldSyncChannelToDisk(false));
         assertTrue(QqSocketSender.shouldSyncChannelToDisk(true));

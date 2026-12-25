@@ -1724,27 +1724,51 @@ public final class FacePayStudioPanel {
         LinearLayout card = new LinearLayout(activity);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setPadding(dp(15), dp(14), dp(15), dp(14));
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(BG_CARD);
-        bg.setCornerRadius(dp(18));
-        bg.setStroke(dp(1), BORDER_CARD);
+        GradientDrawable bg = new GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                new int[]{0xE6FFFFFF, 0xD6F0F9FF, 0xDCFDF2F8});
+        bg.setCornerRadius(dp(20));
+        bg.setStroke(dp(1.2f), 0xD9FFFFFF);
         card.setBackground(bg);
-        card.setElevation(dp(1.5f));
+        card.setElevation(dp(4));
         return card;
     }
 
-    private TextView makeGroupLabel(String text) {
+    private View makeGroupLabel(String text) {
+        LinearLayout wrap = new LinearLayout(activity);
+        wrap.setOrientation(LinearLayout.HORIZONTAL);
+        wrap.setGravity(Gravity.CENTER_VERTICAL);
+        wrap.setPadding(dp(10), dp(4.5f), dp(12), dp(4.5f));
+        GradientDrawable pillBg = new GradientDrawable(
+                GradientDrawable.Orientation.LEFT_RIGHT,
+                new int[]{0xCCFFFFFF, 0xB8F5F3FF});
+        pillBg.setCornerRadius(dp(99));
+        pillBg.setStroke(dp(1), 0xCCFFFFFF);
+        wrap.setBackground(pillBg);
+
+        View bar = new View(activity);
+        GradientDrawable barBg = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0xFF8B5CF6, 0xFFEC4899, 0xFF38BDF8});
+        barBg.setCornerRadius(dp(99));
+        bar.setBackground(barBg);
+        LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(dp(3.5f), dp(12));
+        bLp.rightMargin = dp(7);
+        wrap.addView(bar, bLp);
+
         TextView tv = new TextView(activity);
         tv.setText(text);
-        tv.setTextColor(TEXT_SECONDARY);
-        tv.setTextSize(12.5f);
+        tv.setTextColor(TEXT_PRIMARY);
+        tv.setTextSize(12.2f);
         tv.setTypeface(Typeface.DEFAULT_BOLD);
+        wrap.addView(tv);
+
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.leftMargin = dp(4);
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.leftMargin = dp(2);
         lp.bottomMargin = dp(8);
-        tv.setLayoutParams(lp);
-        return tv;
+        wrap.setLayoutParams(lp);
+        return wrap;
     }
 
     private TextView makeCardTitle(String text) {
@@ -1768,15 +1792,19 @@ public final class FacePayStudioPanel {
         row.setPadding(0, dp(12), 0, dp(12));
 
         FrameLayout iconWrap = new FrameLayout(activity);
-        GradientDrawable ibg = new GradientDrawable();
-        ibg.setColor(blendWithWhite(iconColor, 0.88f));
-        ibg.setCornerRadius(dp(10));
+        int endCol = (iconColor == 0xFF0D9488 || iconColor == OK) ? 0xFF0EA5E9 : 0xFFEC4899;
+        GradientDrawable ibg = new GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                new int[]{iconColor, endCol});
+        ibg.setCornerRadius(dp(11));
+        ibg.setStroke(dp(1), 0x66FFFFFF);
         iconWrap.setBackground(ibg);
-        UiVectorIconView icon = new UiVectorIconView(activity, iconKind, iconColor);
+        iconWrap.setElevation(dp(2));
+        UiVectorIconView icon = new UiVectorIconView(activity, iconKind, Color.WHITE);
         FrameLayout.LayoutParams iLp = new FrameLayout.LayoutParams(dp(18), dp(18));
         iLp.gravity = Gravity.CENTER;
         iconWrap.addView(icon, iLp);
-        LinearLayout.LayoutParams wLp = new LinearLayout.LayoutParams(dp(34), dp(34));
+        LinearLayout.LayoutParams wLp = new LinearLayout.LayoutParams(dp(36), dp(36));
         wLp.rightMargin = dp(11);
         row.addView(iconWrap, wLp);
 
@@ -1838,8 +1866,8 @@ public final class FacePayStudioPanel {
                 new int[]{android.R.attr.state_checked},
                 new int[]{-android.R.attr.state_checked}
         };
-        sw.setThumbTintList(new ColorStateList(states, new int[]{0xFF0284C7, 0xFFF8FAFC}));
-        sw.setTrackTintList(new ColorStateList(states, new int[]{0xFF7DD3FC, 0xFFCBD5E1}));
+        sw.setThumbTintList(new ColorStateList(states, new int[]{0xFF7C3AED, 0xFFF8FAFC}));
+        sw.setTrackTintList(new ColorStateList(states, new int[]{0xFFF472B6, 0xFFCBD5E1}));
         return sw;
     }
 
@@ -1896,9 +1924,11 @@ public final class FacePayStudioPanel {
         LinearLayout seg = new LinearLayout(activity);
         seg.setOrientation(LinearLayout.HORIZONTAL);
         seg.setPadding(dp(4), dp(4), dp(4), dp(4));
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(0xFFEAF1F9);
-        bg.setCornerRadius(dp(12));
+        GradientDrawable bg = new GradientDrawable(
+                GradientDrawable.Orientation.LEFT_RIGHT,
+                new int[]{0xB8E0F2FE, 0xB8F3E8FF});
+        bg.setCornerRadius(dp(13));
+        bg.setStroke(dp(1), 0xB3FFFFFF);
         seg.setBackground(bg);
         return seg;
     }
