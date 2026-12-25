@@ -12,6 +12,7 @@ import android.util.Log;
 final class RootUi {
 
     private static final String TAG = com.islandrelay.BuildConfig.DEBUG ? "IslandRelay" : "System";
+    private static final long EXEC_TIMEOUT_MS = 5000L;
 
     private RootUi() {}
 
@@ -23,7 +24,7 @@ final class RootUi {
         return ok;
     }
 
-    /** 跑一条 root 命令，返回输出文本（失败返回 null）。 */
+    /** 跑一条 root 命令，返回输出文本（带 5s 超时，失败返回 null）。 */
     private static String exec(String cmd) {
         String[][] cands = {
                 { "/system/bin/su", "-c", cmd },
@@ -33,13 +34,24 @@ final class RootUi {
             Process p = null;
             try {
                 p = new ProcessBuilder(c).redirectErrorStream(true).start();
-                StringBuilder sb = new StringBuilder();
-                try (java.io.BufferedReader r =
-                             new java.io.BufferedReader(new java.io.InputStreamReader(p.getInputStream()))) {
-                    String line;
-                    while ((line = r.readLine()) != null) sb.append(line).append('\n');
+                final Process fp = p;
+                final StringBuilder sb = new StringBuilder();
+                Thread reader = new Thread(() -> {
+                    try (java.io.BufferedReader r = new java.io.BufferedReader(
+                            new java.io.InputStreamReader(
+                                    fp.getInputStream(), java.nio.charset.StandardCharsets.UTF_8))) {
+                        String line;
+                        while ((line = r.readLine()) != null) sb.append(line).append('\n');
+                    } catch (Throwable ignored) {}
+                });
+                reader.setDaemon(true);
+                reader.start();
+                if (!p.waitFor(EXEC_TIMEOUT_MS, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                    p.destroyForcibly();
+                    Log.w(TAG, "root exec timeout, killed: " + c[0]);
+                    return null;
                 }
-                p.waitFor();
+                reader.join(500);
                 String out = sb.toString();
                 if (out.length() > 0) return out;
             } catch (Throwable t) {

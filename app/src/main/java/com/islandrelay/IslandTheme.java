@@ -1,7 +1,6 @@
 package com.islandrelay;
 
 import android.content.Context;
-import android.content.SharedPreferences;
 import android.graphics.Color;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
@@ -9,8 +8,9 @@ import android.graphics.drawable.GradientDrawable;
 import android.util.Log;
 
 import java.io.BufferedReader;
-import java.io.File;
 import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
+import java.util.concurrent.TimeUnit;
 
 /**
  * 从星流（AstraFlow）读取视觉参数，让我们的回复面板跟着星的风格走。
@@ -28,6 +28,7 @@ public final class IslandTheme {
 
     private static final String TAG = com.islandrelay.BuildConfig.DEBUG ? "IslandRelay" : "System";
     private static final String HOST_DIR = "/data/data/com.astraflow.tool/shared_prefs/";
+    private static final long READ_TIMEOUT_MS = 2000L;
 
     /** 星流岛默认强调色（与 AstraIsland 深色卡匹配）。 */
     private static final int DEFAULT_ACCENT = 0xFF0A84FF;
@@ -67,39 +68,55 @@ public final class IslandTheme {
         }
     }
 
-    /** 用 su 读单个 pref 值。读不到返回 null。 */
+    /** 用 /system/bin/su -M 读单个 pref 值（2s 超时 + destroyForcibly）。读不到返回 null。 */
     private static String readPrefKey(String file, String key) {
         Process p = null;
         try {
-            p = Runtime.getRuntime().exec(new String[]{
-                    "su", "-c", "cat " + HOST_DIR + file
+            p = new ProcessBuilder("/system/bin/su", "-M", "-c", "cat " + HOST_DIR + file)
+                    .redirectErrorStream(true)
+                    .start();
+            final Process fp = p;
+            final StringBuilder sb = new StringBuilder();
+            Thread reader = new Thread(() -> {
+                try (BufferedReader r = new BufferedReader(
+                        new InputStreamReader(fp.getInputStream(), StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = r.readLine()) != null) sb.append(line).append('\n');
+                } catch (Throwable ignored) {}
             });
-            BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream()));
-            StringBuilder sb = new StringBuilder();
-            String line;
-            while ((line = r.readLine()) != null) sb.append(line).append('\n');
-            r.close();
-            p.waitFor();
+            reader.setDaemon(true);
+            reader.start();
+            if (!p.waitFor(READ_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+                p.destroyForcibly();
+                Log.w(TAG, "readPrefKey timeout: " + file + "/" + key);
+                return null;
+            }
+            reader.join(300);
             String xml = sb.toString();
             if (xml.isEmpty()) return null;
-            // <string name="key">VALUE</string>
-            String open = "<string name=\"" + key + "\">";
-            int i = xml.indexOf(open);
-            if (i < 0) return null;
-            int s = i + open.length();
-            int e = xml.indexOf("</string>", s);
-            if (e < 0) return null;
-            return xml.substring(s, e)
-                    .replace("&amp;", "&")
-                    .replace("&lt;", "<")
-                    .replace("&gt;", ">")
-                    .replace("&quot;", "\"");
+            return parseXmlString(xml, key);
         } catch (Throwable t) {
             Log.w(TAG, "readPrefKey " + file + "/" + key + " fail", t);
             return null;
         } finally {
             if (p != null) try { p.destroy(); } catch (Throwable ignored) {}
         }
+    }
+
+    /** 从 Android SharedPreferences XML 中提取指定 string 键值（纯静态方法，便于单测）。 */
+    static String parseXmlString(String xml, String key) {
+        if (xml == null || xml.isEmpty() || key == null || key.isEmpty()) return null;
+        String open = "<string name=\"" + key + "\">";
+        int i = xml.indexOf(open);
+        if (i < 0) return null;
+        int s = i + open.length();
+        int e = xml.indexOf("</string>", s);
+        if (e < 0) return null;
+        return xml.substring(s, e)
+                .replace("&amp;", "&")
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&quot;", "\"");
     }
 
     // ───────────────────── 绘制用 ─────────────────────

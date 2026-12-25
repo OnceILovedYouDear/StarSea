@@ -5,13 +5,15 @@ import com.islandrelay.Secure;
 
 import android.util.Log;
 
-import java.io.BufferedReader;
+import java.io.BufferedInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
-import java.io.InputStreamReader;
+import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
-import java.io.PrintWriter;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
@@ -56,8 +58,26 @@ public final class CommandServer {
     /** 目录与文件的期望属主（QQ uid）与最大允许权限位。 */
     private static final int TOKEN_MAX_SIZE = 256;
 
+    /** 单行命令最大字节数（64 KiB），超限直接断开连接，防恶意本机 App 灌爆堆内存 OOM。 */
+    static final int MAX_LINE_BYTES = 65536;
+
     private static final int AUTH_TIMEOUT_MS = 2000;
     private static final int SESSION_TIMEOUT_MS = 5000;
+
+    /** 单行字节数超限时抛出的异常。 */
+    static final class LineTooLongException extends IOException {
+        LineTooLongException(String message) {
+            super(message);
+        }
+    }
+
+    /** 会话首行认证结果。 */
+    enum AuthOutcome {
+        OK,
+        EOF,
+        NO_TOKEN,
+        UNAUTHORIZED
+    }
 
     private static final AtomicBoolean sStarted = new AtomicBoolean(false);
     private static volatile ServerSocket sServer;
@@ -123,13 +143,101 @@ public final class CommandServer {
         }
     }
 
+    /** 绑定本机回环监听 Socket，绑定前启用 SO_REUSEADDR 防止重启 TIME_WAIT 阻塞。 */
+    static ServerSocket openLoopbackServer(int port, int backlog) throws IOException {
+        ServerSocket ss = new ServerSocket();
+        try {
+            ss.setReuseAddress(true);
+            ss.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), port), backlog);
+            return ss;
+        } catch (IOException | RuntimeException e) {
+            try { ss.close(); } catch (Throwable ignored) {}
+            throw e;
+        }
+    }
+
+    /** 仅允许明确为本机回环地址的连接（addr == null 一律 fail-closed 拒绝）。 */
+    static boolean isAllowedPeer(InetAddress addr) {
+        return addr != null && addr.isLoopbackAddress();
+    }
+
+    /**
+     * 受控行长读取：按 UTF-8 逐字节读到 '\n' 或 EOF，去掉末尾可选的 '\r'。
+     * 超过 maxBytes 直接抛出 LineTooLongException，由调用方断开连接，避免无上限缓冲导致 OOM。
+     * 正常 EOF（未读到任何字节）返回 null。
+     */
+    static String readBoundedLine(InputStream in, int maxBytes) throws IOException {
+        if (in == null) throw new IllegalArgumentException("in == null");
+        if (maxBytes <= 0) throw new IllegalArgumentException("maxBytes <= 0");
+        ByteArrayOutputStream baos = new ByteArrayOutputStream(Math.min(maxBytes, 256));
+        int count = 0;
+        boolean sawAny = false;
+        int b;
+        while ((b = in.read()) != -1) {
+            sawAny = true;
+            if (b == '\n') {
+                break;
+            }
+            if (count >= maxBytes) {
+                throw new LineTooLongException("line exceeds " + maxBytes + " bytes");
+            }
+            baos.write(b);
+            count++;
+        }
+        if (!sawAny) {
+            return null;
+        }
+        byte[] bytes = baos.toByteArray();
+        int len = bytes.length;
+        if (len > 0 && bytes[len - 1] == '\r') {
+            len--;
+        }
+        return new String(bytes, 0, len, StandardCharsets.UTF_8);
+    }
+
+    /** 校验首行 AUTH 命令（恒定时间比较）；expectedToken 为空或格式不符一律拒绝。 */
+    static boolean verifyAuthLine(String authLine, String expectedToken) {
+        if (authLine == null || expectedToken == null || expectedToken.isEmpty()) {
+            return false;
+        }
+        if (!authLine.startsWith("AUTH\t")) {
+            return false;
+        }
+        String provided = authLine.substring("AUTH\t".length()).trim();
+        if (provided.isEmpty()) {
+            return false;
+        }
+        return Secure.equals(expectedToken, provided);
+    }
+
+    /**
+     * 执行会话首行认证：未配置 token 或未认证时静默返回（不向对端输出明文协议指纹），
+     * 仅认证通过时写出 "OK\tauthed\n"。
+     */
+    static AuthOutcome authenticateSession(InputStream in, OutputStream out,
+                                           String expectedToken, int maxLineBytes) throws IOException {
+        String authLine = readBoundedLine(in, maxLineBytes);
+        if (authLine == null) {
+            return AuthOutcome.EOF;
+        }
+        if (expectedToken == null || expectedToken.isEmpty()) {
+            return AuthOutcome.NO_TOKEN;
+        }
+        if (!verifyAuthLine(authLine, expectedToken)) {
+            return AuthOutcome.UNAUTHORIZED;
+        }
+        out.write("OK\tauthed\n".getBytes(StandardCharsets.UTF_8));
+        out.flush();
+        return AuthOutcome.OK;
+    }
+
     private static ServerSocket bindWithFallback() {
         int[] ports = new int[FALLBACK_PORTS.length + 1];
         ports[0] = PREFERRED_PORT;
         System.arraycopy(FALLBACK_PORTS, 0, ports, 1, FALLBACK_PORTS.length);
         for (int port : ports) {
             try {
-                ServerSocket ss = new ServerSocket(port, 4, InetAddress.getByName("127.0.0.1"));
+                ServerSocket ss = openLoopbackServer(port, 4);
                 sPort = port;
                 writePortFile(port);
                 Log.i(TAG, "listening 127.0.0.1:" + port + " (auth=on debug=" + BuildConfig.DEBUG + ")");
@@ -158,9 +266,10 @@ public final class CommandServer {
                     Log.w(TAG, "accept fail: " + t);
                     continue;
                 }
-                if (s.getInetAddress() != null && !s.getInetAddress().isLoopbackAddress()) {
+                InetAddress addr = s.getInetAddress();
+                if (!isAllowedPeer(addr)) {
                     try { s.close(); } catch (Throwable ignored) {}
-                    Log.w(TAG, "reject non-loopback peer: " + s.getInetAddress());
+                    Log.w(TAG, "reject non-loopback peer: " + addr);
                     continue;
                 }
                 try {
@@ -180,36 +289,26 @@ public final class CommandServer {
     private static void handle(Socket s) {
         try (Socket sock = s) {
             sock.setSoTimeout(AUTH_TIMEOUT_MS);
-            BufferedReader in = new BufferedReader(
-                    new InputStreamReader(sock.getInputStream(), StandardCharsets.UTF_8));
+            InputStream in = new BufferedInputStream(sock.getInputStream(), 4096);
             OutputStream rawOut = sock.getOutputStream();
-            PrintWriter out = new PrintWriter(
-                    new java.io.OutputStreamWriter(rawOut, StandardCharsets.UTF_8), true);
 
-            // 第一行必须认证；未认证连接不执行任何命令。
-            String authLine = in.readLine();
-            if (authLine == null) return;
-            String expected = loadToken();
-            if (expected == null || expected.isEmpty()) {
-                out.println("ERR\tno-token-configured");
+            // 第一行必须认证；未配置 token 或未认证时直接静默关闭，不输出明文协议指纹。
+            AuthOutcome auth = authenticateSession(in, rawOut, loadToken(), MAX_LINE_BYTES);
+            if (auth == AuthOutcome.NO_TOKEN) {
                 Log.w(TAG, "reject conn: server token not configured");
                 return;
             }
-            boolean authed = false;
-            if (authLine.startsWith("AUTH\t")) {
-                String provided = authLine.substring("AUTH\t".length()).trim();
-                authed = Secure.equals(expected, provided);
-            }
-            if (!authed) {
-                out.println("ERR\tunauthorized");
+            if (auth == AuthOutcome.UNAUTHORIZED) {
                 Log.w(TAG, "reject unauthorized conn");
                 return;
             }
-            out.println("OK\tauthed");
+            if (auth != AuthOutcome.OK) {
+                return;
+            }
             sock.setSoTimeout(SESSION_TIMEOUT_MS);
 
             String line;
-            while ((line = in.readLine()) != null) {
+            while ((line = readBoundedLine(in, MAX_LINE_BYTES)) != null) {
                 if (line.isEmpty()) continue;
                 String resp;
                 try {
@@ -218,7 +317,8 @@ public final class CommandServer {
                     Log.w(TAG, "dispatch fail: " + t);
                     resp = "ERR\t" + t.getClass().getSimpleName();
                 }
-                out.println(resp);
+                rawOut.write((resp + "\n").getBytes(StandardCharsets.UTF_8));
+                rawOut.flush();
             }
         } catch (Throwable t) {
             Log.d(TAG, "conn closed: " + t.getClass().getSimpleName());

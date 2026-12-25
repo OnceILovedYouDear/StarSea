@@ -31,12 +31,24 @@ authorized for installation. Any other build of this software is unauthorized.
 
 THIRD-PARTY COMPONENTS
 
-This repository includes three third-party closed-source binaries so that the
-official build can be produced: astraisland-sdk-0.1.3.aar, libxposed-api-102.jar
-and libxposed-interface-102.jar (under app/libs/). They are NOT covered by this
-notice and remain the property of their respective owners; all rights in them
-are reserved by those owners. Their presence here grants you no right to use,
-redistribute, or reverse engineer them.
+The files under app/libs/ are third-party components and are NOT covered by the
+StarSea proprietary license above. Each component remains subject to its own
+upstream license and notices:
+
+  1. astraisland-sdk-0.1.3.aar (AstraIsland SDK)
+     Licensed under the PolyForm Noncommercial License 1.0.0
+     (https://polyformproject.org/licenses/noncommercial/1.0.0).
+     Required Notice: Copyright 2026 MuYuanXing / AstraIsland
+     All upstream license terms and Required Notice lines are preserved and
+     continue to apply to this component.
+
+  2. libxposed-api-102.jar and libxposed-interface-102.jar
+     Originating from the open-source project io.github.libxposed
+     (https://github.com/libxposed/libxposed), licensed under the Apache
+     License, Version 2.0 (https://www.apache.org/licenses/LICENSE-2.0).
+
+Inclusion of these third-party components in this repository does not relax or
+modify the proprietary restrictions on the StarSea source code and builds.
 
 NO WARRANTY
 

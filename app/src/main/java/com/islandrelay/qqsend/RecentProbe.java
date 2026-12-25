@@ -4,7 +4,12 @@ import android.util.Log;
 
 import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 /**
  * 最近会话快照：一次性拿到「标题 → (chatType, contactId)」的映射。
@@ -34,7 +39,7 @@ final class RecentProbe {
         /** 最后消息时间（毫秒，若内核给秒级会自动换算）；0=未知。 */
         long lastTime;
         String sendNick;
-        /** 备注名（通知标题有时用备注而不是 peerName，如 Chizuru）。 */
+        /** 备注名（通知标题有时用备注而不是 peerName）。 */
         String remark;
         /** 最后一条消息摘要文本（用于与通知正文比对，区分同名会话）。 */
         String abstractText;
@@ -94,23 +99,33 @@ final class RecentProbe {
             if (target == null) return raw;
 
             Class<?> cbIface = target.getParameterTypes()[1];
-            final List<Object> results = new ArrayList<>();
+            final CopyOnWriteArrayList<Object> results = new CopyOnWriteArrayList<>();
+            final CountDownLatch latch = new CountDownLatch(1);
             Object proxy = java.lang.reflect.Proxy.newProxyInstance(
                     Sender.loaderPub(), new Class<?>[]{cbIface},
                     (p, method, args) -> {
+                        if (method.getDeclaringClass() == Object.class) {
+                            String mn = method.getName();
+                            if ("toString".equals(mn)) return "RecentSnapshotCallbackProxy";
+                            if ("hashCode".equals(mn)) return System.identityHashCode(p);
+                            if ("equals".equals(mn)) return args != null && args.length == 1 && p == args[0];
+                            return null;
+                        }
                         if (args != null) {
                             for (Object a : args) {
                                 if (a != null) results.add(a);
                             }
                         }
+                        latch.countDown();
                         return defaultReturn(method.getReturnType());
                     });
 
             target.invoke(rc, 100, proxy);
 
-            long deadline = System.currentTimeMillis() + 3000;
-            while (results.isEmpty() && System.currentTimeMillis() < deadline) {
-                Thread.sleep(80);
+            try {
+                latch.await(3000L, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
             }
 
             for (Object r : results) {
@@ -196,7 +211,7 @@ final class RecentProbe {
      * 重名会话锁定：在多个同名条目里挑出「刚刚发来消息」的那一条。
      *
      * 关键：通知到达瞬间内核的最近会话缓存可能还没刷新（实测通知 postedAt 后 171ms 查询时
-     * 三条同名「导演」的 lastTime 仍是 19 分钟前的旧值），所以必须轮询重试，
+     * 多条同名会话的 lastTime 仍是较早的旧值），所以必须轮询重试，
      * 直到出现 lastTime 与 postedAt 接近的条目。
      *
      * 优先级：
@@ -219,51 +234,98 @@ final class RecentProbe {
         return findTopEx(title, refTimeMs, notifText, 0);
     }
 
+    /**
+     * 当目标会话暂不在 recent 列表中时，直接从 PendingIntent extras 构造高置信度 Entry。
+     *   - 群聊（key_chat_type == 2）：从 key_peerId / key_peerUin / troop_uin 提取群号，
+     *     需满足 Sender.isValidPeerUid(2, grp)。
+     *   - 私聊：key_peerId 需满足 Sender.isValidPeerUid(1, piUid)。
+     */
+    static Entry entryFromPiExtras(String piExtras, String title, long refTimeMs) {
+        if (piExtras == null || piExtras.isEmpty()) return null;
+        long piUin = parseLongKey(piExtras, "key_peerUin=");
+        int piType = (int) parseLongKey(piExtras, "key_chat_type=");
+        String piUid = parseStrKey(piExtras, "key_peerId=");
+
+        if (piType == 2) {
+            String grp = (piUid != null && Sender.isValidPeerUid(2, piUid)) ? piUid
+                    : (piUin > 0 ? String.valueOf(piUin) : null);
+            if (!Sender.isValidPeerUid(2, grp)) {
+                grp = parseStrKey(piExtras, "troop_uin=");
+            }
+            if (Sender.isValidPeerUid(2, grp)) {
+                Entry e = new Entry();
+                e.chatType = 2;
+                e.peerUid = grp;
+                e.contactId = grp;
+                if (piUin > 0) {
+                    e.peerUin = piUin;
+                } else {
+                    try { e.peerUin = Long.parseLong(grp); } catch (Throwable ignored) {}
+                }
+                e.peerName = title;
+                e.lastTime = refTimeMs;
+                return e;
+            }
+            return null;
+        }
+
+        if (piUid != null && Sender.isValidPeerUid(1, piUid)) {
+            Entry e = new Entry();
+            e.chatType = 1;
+            e.peerUid = piUid;
+            e.peerUin = piUin;
+            e.peerName = title;
+            e.lastTime = refTimeMs;
+            return e;
+        }
+        return null;
+    }
+
     static TopResult findTopEx(String title, long refTimeMs, String notifText, int notifId) {
         if (title == null || title.trim().isEmpty()) return null;
         String t = title.trim();
         String want = notifText == null ? "" : notifText.trim();
-        // ⓪ 通知 PendingIntent 里携带的 key_peerUin 是最可靠的目标标识（重名完全免疫）
+        // ⓪ 通知 PendingIntent 里携带的 key_peerUin / key_peerId 是最可靠的目标标识（重名完全免疫）
         String piExtras = NotifIntentStore.lookup(notifId, t, want);
-        long piUin = parseLongKey(piExtras, "key_peerUin=");
-        if (piUin > 0) {
-            for (Entry e : fetch()) {
-                if (e.peerUin == piUin) {
-                    Log.i(TAG, "RecentProbe: TOP '" + t + "' by PI key_peerUin=" + piUin
-                            + " -> chatType=" + e.chatType + " uid=" + e.peerUid
-                            + " contactId=" + e.contactId + " peerName=" + e.peerName);
-                    return new TopResult(e, true);
+        if (piExtras != null && !piExtras.isEmpty()) {
+            long piUin = parseLongKey(piExtras, "key_peerUin=");
+            int piType = (int) parseLongKey(piExtras, "key_chat_type=");
+            if (piUin > 0) {
+                for (Entry e : fetch()) {
+                    if (e.peerUin == piUin) {
+                        Log.i(TAG, "RecentProbe: TOP '" + t + "' by PI key_peerUin=" + piUin
+                                + " -> chatType=" + e.chatType + " uid=" + e.peerUid
+                                + " contactId=" + e.contactId + " peerName=" + e.peerName);
+                        return new TopResult(e, true);
+                    }
                 }
             }
             // 会话不在最近列表（新消息刚来、缓存未刷新）：PI extras 里往往直接带
-            // key_peerId=u_xxx（NT 内核 uid）与 key_chat_type，可跳过 recent 直接锁定。
-            String piUid = parseStrKey(piExtras, "key_peerId=");
-            if (piUid != null && piUid.startsWith("u_")) {
-                Entry e = new Entry();
-                e.peerUid = piUid;
-                e.peerUin = piUin;
-                e.chatType = (int) parseLongKey(piExtras, "key_chat_type=");
-                if (e.chatType <= 0) e.chatType = 1;
-                e.peerName = t;
-                e.lastTime = refTimeMs;
-                Log.i(TAG, "RecentProbe: TOP '" + t + "' by PI key_peerId=" + piUid
-                        + " chatType=" + e.chatType + " (not in recent, direct)");
-                return new TopResult(e, true);
+            // 私聊 key_peerId=u_xxx 或群聊 key_chat_type=2 + 群号，可跳过 recent 直接锁定。
+            Entry direct = entryFromPiExtras(piExtras, t, refTimeMs);
+            if (direct != null) {
+                Log.i(TAG, "RecentProbe: TOP '" + t + "' by PI direct uid=" + direct.peerUid
+                        + " chatType=" + direct.chatType + " (not in recent, direct)");
+                return new TopResult(direct, true);
             }
-            // 没有 key_peerId：用 uin 走 IRelationNTUinAndUidApi 换 uid。
-            String byUin = Sender.resolveFor(String.valueOf(piUin));
-            if (byUin != null && byUin.startsWith("u_")) {
-                Entry e = new Entry();
-                e.peerUid = byUin;
-                e.peerUin = piUin;
-                e.chatType = 1;
-                e.peerName = t;
-                e.lastTime = refTimeMs;
-                Log.i(TAG, "RecentProbe: TOP '" + t + "' by PI uin->uid " + piUin
-                        + " -> " + byUin + " (not in recent, resolved)");
-                return new TopResult(e, true);
+            // 私聊且没有 key_peerId：用 uin 走 IRelationNTUinAndUidApi 换 uid。
+            if (piUin > 0 && piType != 2) {
+                String byUin = Sender.resolveFor(String.valueOf(piUin));
+                if (Sender.isValidPeerUid(1, byUin)) {
+                    Entry e = new Entry();
+                    e.peerUid = byUin;
+                    e.peerUin = piUin;
+                    e.chatType = 1;
+                    e.peerName = t;
+                    e.lastTime = refTimeMs;
+                    Log.i(TAG, "RecentProbe: TOP '" + t + "' by PI uin->uid " + piUin
+                            + " -> " + byUin + " (not in recent, resolved)");
+                    return new TopResult(e, true);
+                }
             }
-            Log.w(TAG, "RecentProbe: TOP '" + t + "' PI uin=" + piUin + " not in recent, fallback");
+            if (piUin > 0) {
+                Log.w(TAG, "RecentProbe: TOP '" + t + "' PI uin=" + piUin + " not in recent, fallback");
+            }
         }
         long deadline = System.currentTimeMillis() + POLL_TOTAL_MS;
         Entry bestIncomingByDiff = null;
@@ -454,14 +516,37 @@ final class RecentProbe {
     /** 最近一次 fetchRaw 拿到的 CompleteRecentContactInfo（诊断用）。 */
     private static volatile Object sLastComplete;
 
-    /** 诊断：输出同名条目的原始 getter 值（确认 lastTime 等字段名）。 */
+    /** 诊断：输出重名条目及样例条目的原始 getter 值（确认 lastTime 等字段名）。 */
     static String entryDump() {
         List<Entry> all = fetch();
+        Map<String, Integer> nameCounts = new HashMap<>();
+        for (Entry e : all) {
+            if (e.peerName != null && !e.peerName.isEmpty()) {
+                Integer c = nameCounts.get(e.peerName);
+                nameCounts.put(e.peerName, c == null ? 1 : c + 1);
+            }
+        }
         StringBuilder sb = new StringBuilder();
         sb.append("count=").append(all.size()).append('\n');
+        int matched = 0;
         for (Entry e : all) {
-            if (e.peerName != null && e.peerName.equals("导演")) {
-                sb.append("MATCH chatType=").append(e.chatType)
+            Integer c = e.peerName == null ? null : nameCounts.get(e.peerName);
+            if (c != null && c > 1) {
+                sb.append("DUP chatType=").append(e.chatType)
+                  .append(" contactId=").append(e.contactId)
+                  .append(" peerUid=").append(e.peerUid)
+                  .append(" id=").append(e.id)
+                  .append(" lastTime=").append(e.lastTime)
+                  .append(" sendNick=").append(e.sendNick)
+                  .append(" peerName=").append(e.peerName).append('\n');
+                matched++;
+            }
+        }
+        if (matched == 0) {
+            int limit = Math.min(3, all.size());
+            for (int i = 0; i < limit; i++) {
+                Entry e = all.get(i);
+                sb.append("SAMPLE chatType=").append(e.chatType)
                   .append(" contactId=").append(e.contactId)
                   .append(" peerUid=").append(e.peerUid)
                   .append(" id=").append(e.id)
@@ -470,12 +555,15 @@ final class RecentProbe {
                   .append(" peerName=").append(e.peerName).append('\n');
             }
         }
-        // 原始对象全部 getter（确认内核返回了哪些时间字段）
+        // 原始对象全部 getter（确认内核返回了哪些时间字段；限制条数避免过长）
         int shown = 0;
         for (Object raw : fetchRaw()) {
+            if (shown >= 5) break;
             String pn = strOf(raw, "getPeerName");
             String rm = strOf(raw, "getRemark");
-            if ((pn != null && pn.equals("导演")) || (rm != null && !rm.isEmpty())) {
+            Integer c = pn == null ? null : nameCounts.get(pn);
+            boolean isDup = c != null && c > 1;
+            if (isDup || (rm != null && !rm.isEmpty())) {
                 sb.append("--- RAW #").append(shown++).append(" peerName=").append(pn)
                   .append(" remark=").append(rm).append(" ---\n");
                 sb.append(rawGetters(raw));

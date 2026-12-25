@@ -1,7 +1,10 @@
-# LSPosed / libxposed 入口（java_init.list 按类名反射加载，不能改名）
--keep class com.islandrelay.xposed.IslandRelayModule { *; }
--keepnames class com.islandrelay.xposed.**
--keepclassmembers class com.islandrelay.xposed.** { *; }
+# LSPosed / libxposed 入口（java_init.list 按类名反射加载，仅保留入口类及其构造与生命周期方法；
+# 不再通配 com.islandrelay.xposed.**，避免暴露内部类 IslandRelayModule$1 等名字）
+-keep class com.islandrelay.xposed.IslandRelayModule {
+    public <init>();
+    public void onModuleLoaded(io.github.libxposed.api.XposedModuleInterface$ModuleLoadedParam);
+    public void onPackageLoaded(io.github.libxposed.api.XposedModuleInterface$PackageLoadedParam);
+}
 
 # QQ 进程内本地通道。
 # v2.26：删掉 QQEntry / CommandServer 的 keep。

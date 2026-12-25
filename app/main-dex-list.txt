@@ -1,3 +1,0 @@
-com/islandrelay/qqsend/QQEntry.class
-com/islandrelay/qqsend/CommandServer.class
-com/islandrelay/qqsend/Sender.class

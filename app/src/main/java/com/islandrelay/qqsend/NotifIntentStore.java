@@ -1,7 +1,11 @@
 package com.islandrelay.qqsend;
 
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * QQ 通知 contentIntent（action=com.tencent.mobileqq.action.MAINACTIVITY）的 extras 缓存。
@@ -12,7 +16,13 @@ import java.util.Map;
  */
 public final class NotifIntentStore {
 
-    private static final int MAX = 64;
+    static final int MAX = 64;
+
+    /** 无 param_notifyid 兜底绑定时允许的最大时间窗（ms），防止并发通知串话。 */
+    static final long FALLBACK_WINDOW_MS = 3_000L;
+
+    /** 携带匹配 param_notifyid 时允许绑定通知的最大时间窗（ms）。 */
+    static final long EXACT_WINDOW_MS = 60_000L;
 
     /** 最近一次 PendingIntent.getActivity 捕获的 extras（未关联通知前暂存）。 */
     private static volatile String sLastExtras;
@@ -29,13 +39,21 @@ public final class NotifIntentStore {
      * 这里记住绑定时的标题，lookup 时先核对标题一致才采用。
      */
     private static final LinkedHashMap<Integer, String> sTitleById = new LinkedHashMap<>();
+    /** 已通过 extras 内 param_notifyid 精确建档的通知 id 集合，禁止被不相关 sLastExtras 覆盖。 */
+    private static final Set<Integer> sExactIds = new HashSet<>();
+    /** id 最近一次写入 sById 的时间戳，用于判断精确建档后的短窗标题补录。 */
+    private static final Map<Integer, Long> sIdAt = new HashMap<>();
 
     private NotifIntentStore() {}
 
     public static synchronized void rememberIntent(String extras) {
+        rememberIntent(extras, System.currentTimeMillis());
+    }
+
+    static synchronized void rememberIntent(String extras, long nowMs) {
         if (extras == null || extras.isEmpty()) return;
         sLastExtras = extras;
-        sLastExtrasAt = System.currentTimeMillis();
+        sLastExtrasAt = nowMs;
         // extras 自带 param_notifyid=<id>，直接按通知 id 建档（不等 notify hook）
         long nid = parseLong(extras, "param_notifyid=");
         if (nid > 0 && nid < Integer.MAX_VALUE) {
@@ -43,10 +61,21 @@ public final class NotifIntentStore {
             sById.remove(id);
             sTitleById.remove(id);
             sById.put(id, extras);
-            if (sById.size() > MAX) {
-                java.util.Iterator<Integer> it = sById.keySet().iterator();
-                while (it.hasNext() && sById.size() > MAX) { it.next(); it.remove(); }
-            }
+            sExactIds.add(id);
+            sIdAt.put(id, nowMs);
+            evictIdIfNeeded();
+        }
+    }
+
+    private static void evictIdIfNeeded() {
+        if (sById.size() <= MAX) return;
+        Iterator<Integer> it = sById.keySet().iterator();
+        while (it.hasNext() && sById.size() > MAX) {
+            Integer evictedId = it.next();
+            it.remove();
+            sTitleById.remove(evictedId);
+            sExactIds.remove(evictedId);
+            sIdAt.remove(evictedId);
         }
     }
 
@@ -70,62 +99,105 @@ public final class NotifIntentStore {
 
     /** 通知 notify 时调用：把最近捕获的 MAINACTIVITY extras 绑定到该通知的标题/正文与通知 id。 */
     public static synchronized void bindNotification(int id, String title, String text, long when) {
-        String ex = sLastExtras;
-        long at = sLastExtrasAt;
-        if (ex == null || ex.isEmpty()) return;
-        // 只接受 60 秒内捕获的 intent，避免把旧会话的 extras 绑到新通知
-        if (System.currentTimeMillis() - at > 60_000L) return;
+        bindNotification(id, title, text, when, System.currentTimeMillis());
+    }
+
+    static synchronized void bindNotification(int id, String title, String text, long when, long nowMs) {
         String t = com.islandrelay.ReplyKeys.normalizeTitle(title == null ? "" : title);
         String b = text == null ? "" : text.trim();
-        String key = t + "|" + b;
-        sByNotif.remove(key);
-        sByNotif.put(key, ex);
-        if (id > 0) {
-            sById.remove(id);
-            sById.put(id, ex);
-            sTitleById.remove(id);
-            if (!t.isEmpty()) sTitleById.put(id, t);
-            if (sById.size() > MAX) {
-                java.util.Iterator<Integer> it = sById.keySet().iterator();
-                while (it.hasNext() && sById.size() > MAX) { it.next(); it.remove(); }
+
+        String ex = sLastExtras;
+        long at = sLastExtrasAt;
+        long lastNid = (ex != null && !ex.isEmpty()) ? parseLong(ex, "param_notifyid=") : 0;
+
+        boolean hasExact = id > 0 && sExactIds.contains(id) && sById.containsKey(id);
+        String chosen = null;
+        boolean updateById = false;
+
+        if (id > 0 && ex != null && !ex.isEmpty() && lastNid == id) {
+            // sLastExtras 携带的 param_notifyid 与当前 id 精确一致
+            if (nowMs - at <= EXACT_WINDOW_MS) {
+                chosen = ex;
+                updateById = true;
+            }
+        } else if (hasExact) {
+            // 已有精确 param_notifyid 映射时禁止被不相关的 sLastExtras 覆盖；
+            // 仅当该精确映射刚刚建档（<= FALLBACK_WINDOW_MS）且尚未记录标题时，用其自身 extras 补录标题/正文。
+            Long idAt = sIdAt.get(id);
+            if (!sTitleById.containsKey(id) && idAt != null && nowMs - idAt <= FALLBACK_WINDOW_MS) {
+                chosen = sById.get(id);
+                if (!t.isEmpty()) {
+                    sTitleById.put(id, t);
+                }
+            } else {
+                return;
+            }
+        } else if (ex != null && !ex.isEmpty() && lastNid == 0) {
+            // 目标 id 尚未由 param_notifyid 精确建档，且 sLastExtras 未归属其他 notifyId，
+            // 仅在极短时间窗（<= 3000ms）内允许兜底绑定。
+            if (nowMs - at <= FALLBACK_WINDOW_MS) {
+                chosen = ex;
+                updateById = (id > 0);
             }
         }
-        if (sByNotif.size() > MAX) {
-            java.util.Iterator<Map.Entry<String, String>> it = sByNotif.entrySet().iterator();
-            while (it.hasNext() && sByNotif.size() > MAX) { it.next(); it.remove(); }
+
+        if (chosen == null || chosen.isEmpty()) return;
+
+        if (!t.isEmpty()) {
+            String key = t + "|" + b;
+            sByNotif.remove(key);
+            sByNotif.put(key, chosen);
+            if (sByNotif.size() > MAX) {
+                Iterator<Map.Entry<String, String>> it = sByNotif.entrySet().iterator();
+                while (it.hasNext() && sByNotif.size() > MAX) { it.next(); it.remove(); }
+            }
+        }
+
+        if (updateById && id > 0) {
+            sById.remove(id);
+            sById.put(id, chosen);
+            sIdAt.put(id, nowMs);
+            if (lastNid == id) {
+                sExactIds.add(id);
+            }
+            sTitleById.remove(id);
+            if (!t.isEmpty()) sTitleById.put(id, t);
+            evictIdIfNeeded();
         }
     }
 
     /**
      * 按通知 id 优先，其次按标题+正文取最近一次绑定的 extras。
      *
-     * v2.27：id 命中还要求「绑定时记录的标题」与本次一致，否则视为通知 id 已被
-     * 另一个会话复用，跳过 id 分支走标题匹配。bound==null 或 want 为空时保守采用。
+     * id 命中时若存在已绑定标题记录，必须与本次查询标题严格一致（查询标题为空亦视为不一致），
+     * 否则视为通知 id 已被另一个会话复用，直接跳过 id 分支走标题匹配。
      */
     public static synchronized String lookup(int id, String title, String text) {
         String want = com.islandrelay.ReplyKeys.normalizeTitle(title == null ? "" : title);
         if (id > 0) {
             String bound = sTitleById.get(id);
-            if (bound == null || want.isEmpty() || bound.equals(want)) {
+            if (bound == null || (!want.isEmpty() && bound.equals(want))) {
                 String v = sById.get(id);
                 if (v != null) return v;
             }
         }
+        if (want.isEmpty()) return null;
         return lookup(title, text);
     }
 
-    /** 按通知标题+正文取最近一次绑定的 extras。 */
+    /** 按通知标题+正文取最近一次绑定的 extras；空标题直接返回 null，不走模糊兜底。 */
     public static synchronized String lookup(String title, String text) {
         String t = com.islandrelay.ReplyKeys.normalizeTitle(title == null ? "" : title);
+        if (t.isEmpty()) return null;
         String b = text == null ? "" : text.trim();
         String key = t + "|" + b;
         String v = sByNotif.get(key);
         if (v != null) return v;
         // 标题匹配兜底（正文可能被 QQ 截断/带后缀）
         String best = null;
+        String prefix = t + "|";
         for (Map.Entry<String, String> e : sByNotif.entrySet()) {
-            String k = e.getKey();
-            if (k.startsWith(t + "|")) best = e.getValue();
+            if (e.getKey().startsWith(prefix)) best = e.getValue();
         }
         return best;
     }
@@ -140,5 +212,31 @@ public final class NotifIntentStore {
             sb.append(e.getKey()).append(" => ").append(e.getValue()).append('\n');
         }
         return sb.toString();
+    }
+
+    /** 仅测试用：清空静态缓存。 */
+    static synchronized void resetForTest() {
+        sLastExtras = null;
+        sLastExtrasAt = 0L;
+        sByNotif.clear();
+        sById.clear();
+        sTitleById.clear();
+        sExactIds.clear();
+        sIdAt.clear();
+    }
+
+    /** 仅测试用：当前 sById 条目数。 */
+    static synchronized int byIdSizeForTest() {
+        return sById.size();
+    }
+
+    /** 仅测试用：当前 sTitleById 条目数。 */
+    static synchronized int titleByIdSizeForTest() {
+        return sTitleById.size();
+    }
+
+    /** 仅测试用：查询指定 id 当前绑定的标题。 */
+    static synchronized String boundTitleForTest(int id) {
+        return sTitleById.get(id);
     }
 }

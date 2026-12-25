@@ -1,10 +1,8 @@
 package com.islandrelay;
 
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.app.Dialog;
 import android.content.Intent;
-import android.content.SharedPreferences;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
@@ -58,7 +56,7 @@ public final class SetupActivity extends Activity {
     private final Handler ui = new Handler(Looper.getMainLooper());
     private TextView modVal, apiVal, hookVal, rootVal, islandVal, verVal, actionResult;
     private Button restartBtn;
-    private boolean granting = false;
+    private volatile boolean granting = false;
     private boolean rootGateShown = false;
     private boolean rootDialogShowing = false;
 
@@ -125,16 +123,9 @@ public final class SetupActivity extends Activity {
         new Thread(() -> {
             boolean root = RootUi.available();
             ui.post(() -> {
-                if (root) {
-                    if (!rootGateShown) {
-                        rootGateShown = true;
-                        showRootDialog(true);
-                    }
-                } else {
-                    if (!rootGateShown) {
-                        rootGateShown = true;
-                        showRootDialog(false);
-                    }
+                if (!rootGateShown) {
+                    rootGateShown = true;
+                    showRootDialog(root);
                 }
             });
         }).start();
@@ -601,10 +592,10 @@ public final class SetupActivity extends Activity {
 
     private String getVersionName() {
         try {
-            return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
-        } catch (Throwable t) {
-            return "2.2";
-        }
+            String v = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+            if (v != null && !v.isEmpty()) return v;
+        } catch (Throwable ignored) {}
+        return BuildConfig.VERSION_NAME;
     }
 
     private boolean isIslandInstalled() {
@@ -694,8 +685,10 @@ public final class SetupActivity extends Activity {
     }
 
     private void autoGrantIfRoot() {
-        if (granting) return;
-        granting = true;
+        synchronized (this) {
+            if (granting) return;
+            granting = true;
+        }
         new Thread(() -> {
             try {
                 if (!RootUi.available()) return;
@@ -727,60 +720,11 @@ public final class SetupActivity extends Activity {
                 String qqUid = detectUid("com.tencent.mobileqq");
                 String astraUid = detectUid(astra);
                 String wd = "/data/adb/service.d/01-islandrelay-watchdog.sh";
-                String script = "#!/system/bin/sh\n"
-                        + "WAKE=/data/user/0/" + pkg + "/files/wake_qq\n"
-                        + "APP_UID=" + appUid + "\n"
-                        + "QQ_UID=" + qqUid + "\n"
-                        + "ASTRA_UID=" + astraUid + "\n"
-                        // v2.27：boot 等待必须在 while 之外。放在循环体内等于每秒 fork 一次
-                        // getprop（开机阶段 AMS 未就绪，unfreeze 也没意义）。
-                        + "while [ \"$(getprop sys.boot_completed 2>/dev/null)\" != \"1\" ]; do sleep 2; done\n"
-                        // 快检（1s）：wake_qq 需要秒级响应，cgroup 解冻只是写文件。
-                        // 慢检（10s）：cmd activity unfreeze 与保活巡检会 fork 多个进程。
-                        + "TICK=0\n"
-                        + "while true; do\n"
-                        + "  for f in /sys/fs/cgroup/apps/uid_${APP_UID}/pid_*/cgroup.freeze; do [ -f \"$f\" ] && echo 0 > \"$f\" 2>/dev/null; done\n"
-                        + "  if [ -f \"$WAKE\" ]; then rm -f \"$WAKE\" 2>/dev/null; "
-                        + "for f in /sys/fs/cgroup/apps/uid_${QQ_UID}/pid_*/cgroup.freeze; do [ -f \"$f\" ] && echo 0 > \"$f\" 2>/dev/null; done; fi\n"
-                        + "  if [ $((TICK % 10)) -eq 0 ]; then\n"
-                        // 每轮重申 sticky unfreeze：Hans 会随进程状态重新冻结，不重申广播会被挂起。
-                        + "    cmd activity unfreeze --sticky " + pkg + " >/dev/null 2>&1\n"
-                        + "    cmd activity unfreeze --sticky " + astra + " >/dev/null 2>&1\n"
-                        + "    P=$(pidof " + pkg + " 2>/dev/null)\n"
-                        + "    if [ -z \"$P\" ]; then am start-foreground-service -n " + pkg + "/.KeepAlive >/dev/null 2>&1; "
-                        + "else echo -900 > /proc/$P/oom_score_adj 2>/dev/null; fi\n"
-                        // 星流保活：进程不在就用 provider 无界面拉起，再按 HOME 压回并清最近任务。
-                        + "    AP=$(pidof " + astra + " 2>/dev/null)\n"
-                        + "    if [ -z \"$AP\" ]; then\n"
-                        + "      FOCUS=$(dumpsys window 2>/dev/null | grep mCurrentFocus)\n"
-                        + "      case \"$FOCUS\" in\n"
-                        + "        *com.astraflow.tool*) ;;\n"
-                        + "        *)\n"
-                        + "          content query --uri content://com.astraflow.tool.proxy >/dev/null 2>&1\n"
-                        + "          sleep 1\n"
-                        + "          FOCUS2=$(dumpsys window 2>/dev/null | grep mCurrentFocus)\n"
-                        + "          case \"$FOCUS2\" in\n"
-                        + "            *com.astraflow.tool*)\n"
-                        + "              input keyevent KEYCODE_HOME\n"
-                        + "              TID=$(am stack list 2>/dev/null | grep com.astraflow.tool | grep -o 'taskId=[0-9]*' | head -1 | cut -d= -f2)\n"
-                        + "              [ -n \"$TID\" ] && am stack remove $TID >/dev/null 2>&1\n"
-                        + "              ;;\n"
-                        + "          esac\n"
-                        + "          ;;\n"
-                        + "      esac\n"
-                        + "    else echo -900 > /proc/$AP/oom_score_adj 2>/dev/null; "
-                        + "for f in /sys/fs/cgroup/apps/uid_${ASTRA_UID}/pid_*/cgroup.freeze; do [ -f \"$f\" ] && echo 0 > \"$f\" 2>/dev/null; done; fi\n"
-                        + "  fi\n"
-                        + "  TICK=$(( (TICK + 1) % 10 ))\n"
-                        + "  sleep 1\ndone\n";
+                String script = buildWatchdogScript(pkg, appUid, qqUid, astraUid);
                 String b64 = android.util.Base64.encodeToString(
                         script.getBytes(java.nio.charset.StandardCharsets.UTF_8),
                         android.util.Base64.NO_WRAP);
-                execRoot("mkdir -p /data/adb/service.d; "
-                        + "echo '" + b64 + "' | base64 -d > " + wd + "; chmod 755 " + wd + "; "
-                        + "OLD=$(ps -A -o PID,ARGS | awk '$2==\"sh\" && $3==\"" + wd + "\" {print $1}'); "
-                        + "[ -n \"$OLD\" ] && kill $OLD 2>/dev/null; "
-                        + "setsid sh " + wd + " </dev/null >/dev/null 2>&1 &");
+                execRoot(buildWatchdogInstallCmd(wd, b64));
                 Log.i(TAG, "autoGrant completed appUid=" + appUid + " qqUid=" + qqUid);
             } catch (Throwable t) {
                 Log.w(TAG, "autoGrant fail: " + t);
@@ -788,7 +732,107 @@ public final class SetupActivity extends Activity {
                 granting = false;
                 ui.post(this::refresh);
             }
-            }).start();
+        }).start();
+    }
+
+    /**
+     * 构造 root 保活看门狗脚本（纯静态方法，便于单元测试校验安全不变式）：
+     *   - 所有 uid_ 路径展开均受 [ -n "$..._UID" ] 保护，防止空 UID 误展开为 uid_；
+     *   - pidof 结果按空白逐 PID 遍历设置 oom_score_adj；
+     *   - 星流拉起后仅当原本明确不在前台、确实由本次 content query 成功拉起并误弹前景时才切回桌面，
+     *     且仅在确认原本无星流任务栈且已退居后台后才移除新建任务栈，避免误杀正在使用的任务。
+     */
+    static String buildWatchdogScript(String pkg, String appUid, String qqUid, String astraUid) {
+        String astra = "com.astraflow.tool";
+        String safeApp = appUid == null ? "" : appUid.trim();
+        String safeQq = qqUid == null ? "" : qqUid.trim();
+        String safeAstra = astraUid == null ? "" : astraUid.trim();
+        return "#!/system/bin/sh\n"
+                + "WAKE=/data/user/0/" + pkg + "/files/wake_qq\n"
+                + "APP_UID=" + safeApp + "\n"
+                + "QQ_UID=" + safeQq + "\n"
+                + "ASTRA_UID=" + safeAstra + "\n"
+                // v2.27：boot 等待必须在 while 之外。放在循环体内等于每秒 fork 一次
+                // getprop（开机阶段 AMS 未就绪，unfreeze 也没意义）。
+                + "while [ \"$(getprop sys.boot_completed 2>/dev/null)\" != \"1\" ]; do sleep 2; done\n"
+                // 快检（1s）：wake_qq 需要秒级响应，cgroup 解冻只是写文件。
+                // 慢检（10s）：cmd activity unfreeze 与保活巡检会 fork 多个进程。
+                + "TICK=0\n"
+                + "while true; do\n"
+                + "  if [ -n \"$APP_UID\" ]; then\n"
+                + "    for f in /sys/fs/cgroup/apps/uid_${APP_UID}/pid_*/cgroup.freeze; do [ -f \"$f\" ] && echo 0 > \"$f\" 2>/dev/null; done\n"
+                + "  fi\n"
+                + "  if [ -f \"$WAKE\" ]; then\n"
+                + "    rm -f \"$WAKE\" 2>/dev/null\n"
+                + "    if [ -n \"$QQ_UID\" ]; then\n"
+                + "      for f in /sys/fs/cgroup/apps/uid_${QQ_UID}/pid_*/cgroup.freeze; do [ -f \"$f\" ] && echo 0 > \"$f\" 2>/dev/null; done\n"
+                + "    fi\n"
+                + "  fi\n"
+                + "  if [ $((TICK % 10)) -eq 0 ]; then\n"
+                // 每轮重申 sticky unfreeze：Hans 会随进程状态重新冻结，不重申广播会被挂起。
+                + "    cmd activity unfreeze --sticky " + pkg + " >/dev/null 2>&1\n"
+                + "    cmd activity unfreeze --sticky " + astra + " >/dev/null 2>&1\n"
+                + "    P=$(pidof " + pkg + " 2>/dev/null)\n"
+                + "    if [ -z \"$P\" ]; then\n"
+                + "      am start-foreground-service -n " + pkg + "/.KeepAlive >/dev/null 2>&1\n"
+                + "    else\n"
+                + "      for p in $P; do echo -900 > /proc/$p/oom_score_adj 2>/dev/null; done\n"
+                + "    fi\n"
+                // 星流保活：进程不在且确认当前前台非星流时才用 provider 拉起；
+                // 仅在本次 content query 成功并意外弹前台时切回桌面，且仅移除本次新建的后台任务栈。
+                + "    AP=$(pidof " + astra + " 2>/dev/null)\n"
+                + "    if [ -z \"$AP\" ]; then\n"
+                + "      FOCUS=$(dumpsys window 2>/dev/null | grep mCurrentFocus)\n"
+                + "      case \"$FOCUS\" in\n"
+                + "        \"\"|*com.astraflow.tool*) ;;\n"
+                + "        *)\n"
+                + "          PREV_TID=$(am stack list 2>/dev/null | grep com.astraflow.tool | grep -o 'taskId=[0-9]*' | head -1 | cut -d= -f2)\n"
+                + "          if content query --uri content://com.astraflow.tool.proxy >/dev/null 2>&1; then\n"
+                + "            sleep 1\n"
+                + "            FOCUS2=$(dumpsys window 2>/dev/null | grep mCurrentFocus)\n"
+                + "            case \"$FOCUS2\" in\n"
+                + "              *com.astraflow.tool*)\n"
+                + "                input keyevent KEYCODE_HOME\n"
+                + "                sleep 1\n"
+                + "                FOCUS3=$(dumpsys window 2>/dev/null | grep mCurrentFocus)\n"
+                + "                case \"$FOCUS3\" in\n"
+                + "                  *com.astraflow.tool*) ;;\n"
+                + "                  *)\n"
+                + "                    if [ -z \"$PREV_TID\" ]; then\n"
+                + "                      TID=$(am stack list 2>/dev/null | grep com.astraflow.tool | grep -o 'taskId=[0-9]*' | head -1 | cut -d= -f2)\n"
+                + "                      [ -n \"$TID\" ] && am stack remove \"$TID\" >/dev/null 2>&1\n"
+                + "                    fi\n"
+                + "                    ;;\n"
+                + "                esac\n"
+                + "                ;;\n"
+                + "            esac\n"
+                + "          fi\n"
+                + "          ;;\n"
+                + "      esac\n"
+                + "    else\n"
+                + "      for p in $AP; do echo -900 > /proc/$p/oom_score_adj 2>/dev/null; done\n"
+                + "      if [ -n \"$ASTRA_UID\" ]; then\n"
+                + "        for f in /sys/fs/cgroup/apps/uid_${ASTRA_UID}/pid_*/cgroup.freeze; do [ -f \"$f\" ] && echo 0 > \"$f\" 2>/dev/null; done\n"
+                + "      fi\n"
+                + "    fi\n"
+                + "  fi\n"
+                + "  TICK=$(( (TICK + 1) % 10 ))\n"
+                + "  sleep 1\n"
+                + "done\n";
+    }
+
+    /**
+     * 构造写入并重启看门狗的 shell 命令：
+     * awk 同时匹配 sh / /system/bin/sh / 直接执行 wd，并排除当前执行壳进程（self=$$），
+     * 防止开机自启（/system/bin/sh）与前台重拉（sh）叠加多个看门狗进程。
+     */
+    static String buildWatchdogInstallCmd(String wd, String b64) {
+        return "mkdir -p /data/adb/service.d; "
+                + "echo '" + b64 + "' | base64 -d > " + wd + "; chmod 755 " + wd + "; "
+                + "OLD=$(ps -A -o PID,ARGS | awk -v wd=\"" + wd + "\" -v self=\"$$\" "
+                + "'($2==wd || (($2==\"sh\" || $2==\"/system/bin/sh\") && $3==wd)) && $1!=self {print $1}'); "
+                + "[ -n \"$OLD\" ] && kill $OLD 2>/dev/null; "
+                + "setsid /system/bin/sh " + wd + " </dev/null >/dev/null 2>&1 &";
     }
 
     /**

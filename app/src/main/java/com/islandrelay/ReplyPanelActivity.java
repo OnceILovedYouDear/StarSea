@@ -36,6 +36,14 @@ public final class ReplyPanelActivity extends Activity {
 
     private String activityId;
     private IslandTheme theme;
+    private float density;
+    private LinearLayout panelView;
+    private TextView appNameView;
+    private TextView titleView;
+    private TextView closeView;
+    private TextView bodyView;
+    private TextView cancelView;
+    private TextView sendView;
     private EditText input;
 
     static void open(Context ctx, String activityId) {
@@ -56,12 +64,44 @@ public final class ReplyPanelActivity extends Activity {
         activityId = getIntent() == null ? null : getIntent().getStringExtra(EXTRA_ID);
         if (activityId == null) { finish(); return; }
 
-        theme = IslandTheme.load(this);
+        // 先用默认主题立即渲染，绝不阻塞主线程等待 su；后台异步读星流主题后平滑刷新样式。
+        theme = IslandTheme.defaults(this);
         IslandContent.Item it = IslandBridge.get(this).content().find(activityId);
         if (it == null) { finish(); return; }
 
         setupWindow();
         setContentView(buildUi(it));
+        loadThemeAsync();
+    }
+
+    private void loadThemeAsync() {
+        final Context appCtx = getApplicationContext();
+        Thread t = new Thread(() -> {
+            IslandTheme loaded = IslandTheme.load(appCtx);
+            if (loaded == null || loaded.rawStyle == null) return;
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                theme = loaded;
+                applyTheme(loaded);
+            });
+        });
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private void applyTheme(IslandTheme t) {
+        if (panelView != null) panelView.setBackground(t.panelBackground(density));
+        if (appNameView != null) appNameView.setTextColor(t.textSecondary());
+        if (titleView != null) titleView.setTextColor(t.textPrimary());
+        if (closeView != null) closeView.setTextColor(t.textSecondary());
+        if (bodyView != null) bodyView.setTextColor(t.textSecondary());
+        if (cancelView != null) cancelView.setTextColor(t.textSecondary());
+        if (sendView != null) sendView.setBackground(t.accentBackground(density));
+        if (input != null) {
+            input.setHintTextColor(t.textSecondary());
+            input.setTextColor(t.textPrimary());
+            input.setBackground(t.inputBackground(density));
+        }
     }
 
     private void setupWindow() {
@@ -80,12 +120,14 @@ public final class ReplyPanelActivity extends Activity {
 
     private View buildUi(IslandContent.Item it) {
         final float d = getResources().getDisplayMetrics().density;
+        this.density = d;
 
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(0x66000000);
         root.setOnClickListener(v -> finish());
 
         LinearLayout panel = new LinearLayout(this);
+        this.panelView = panel;
         panel.setOrientation(LinearLayout.VERTICAL);
         int padH = px(20, d);
         int padV = px(16, d);
@@ -111,12 +153,14 @@ public final class ReplyPanelActivity extends Activity {
         titles.setPadding(px(12, d), 0, 0, 0);
 
         TextView appName = new TextView(this);
+        this.appNameView = appName;
         appName.setText(it.appLabel);
         appName.setTextSize(12f);
         appName.setTextColor(theme.textSecondary());
         titles.addView(appName);
 
         TextView title = new TextView(this);
+        this.titleView = title;
         title.setText(it.title);
         title.setTextSize(15f);
         title.setTypeface(Typeface.DEFAULT_BOLD);
@@ -129,6 +173,7 @@ public final class ReplyPanelActivity extends Activity {
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         TextView close = new TextView(this);
+        this.closeView = close;
         close.setText("✕");
         close.setTextSize(18f);
         close.setTextColor(theme.textSecondary());
@@ -141,6 +186,7 @@ public final class ReplyPanelActivity extends Activity {
 
         // 原消息正文
         TextView body = new TextView(this);
+        this.bodyView = body;
         body.setText(it.body);
         body.setTextSize(14f);
         body.setTextColor(theme.textSecondary());
@@ -176,6 +222,7 @@ public final class ReplyPanelActivity extends Activity {
         barLp.topMargin = px(12, d);
 
         TextView cancel = new TextView(this);
+        this.cancelView = cancel;
         cancel.setText("取消");
         cancel.setTextSize(14f);
         cancel.setTextColor(theme.textSecondary());
@@ -184,6 +231,7 @@ public final class ReplyPanelActivity extends Activity {
         bar.addView(cancel);
 
         TextView send = new TextView(this);
+        this.sendView = send;
         send.setText("发送");
         send.setTextSize(14f);
         send.setTypeface(Typeface.DEFAULT_BOLD);

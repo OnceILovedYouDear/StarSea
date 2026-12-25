@@ -98,11 +98,13 @@ public final class RelayListener extends NotificationListenerService {
         if (sbn == null) return;
         String pkg = sbn.getPackageName();
         Log.v(TAG, "onPosted via=" + via + " pkg=" + pkg + " id=" + sbn.getId() + " tag=" + sbn.getTag());
-        // 诊断：所有通知都打 action / RemoteInput 计数，拿到真实数据后再收紧
-        Notification probe = sbn.getNotification();
-        if (probe != null) {
-            Log.v(TAG, "PROBE " + pkg + "/" + sbn.getId()
-                    + " actions=" + actionCount(probe) + " ri=" + remoteInputCount(probe));
+        // 诊断：仅 debug 构建记录 action / RemoteInput 计数
+        if (BuildConfig.DEBUG) {
+            Notification probe = sbn.getNotification();
+            if (probe != null) {
+                Log.v(TAG, "PROBE " + pkg + "/" + sbn.getId()
+                        + " actions=" + actionCount(probe) + " ri=" + remoteInputCount(probe));
+            }
         }
         if (!wanted(sbn)) return;
 
@@ -213,7 +215,8 @@ public final class RelayListener extends NotificationListenerService {
     }
 
     /** 白名单 + 自投测试通知的特殊放行。 */
-    static boolean wanted(StatusBarNotification sbn) {        if (sbn == null) return false;
+    static boolean wanted(StatusBarNotification sbn) {
+        if (sbn == null) return false;
         String pkg = sbn.getPackageName();
         if (SELF_PKG.equals(pkg)) return TEST_TAG.equals(sbn.getTag());
         if (PKG_FILTER.length == 0) return true;
@@ -284,16 +287,5 @@ public final class RelayListener extends NotificationListenerService {
         } catch (Throwable t) {
             return -1;
         }
-    }
-
-    /** 最近投过的 key+text 签名环，用于 sweep 与回调之间的去重。 */
-    private static final java.util.ArrayDeque<String> sSigs = new java.util.ArrayDeque<>();
-    private static final int SIG_MAX = 64;
-
-    private static synchronized boolean seen(String sig) {
-        if (sSigs.contains(sig)) return true;
-        sSigs.addLast(sig);
-        while (sSigs.size() > SIG_MAX) sSigs.removeFirst();
-        return false;
     }
 }

@@ -9,7 +9,6 @@ import android.os.HandlerThread;
 import android.util.Log;
 
 import com.astraisland.sdk.ButtonLayout;
-import com.astraisland.sdk.ButtonStyle;
 import com.astraisland.sdk.Capsule;
 import com.astraisland.sdk.CapsuleTrailing;
 import com.astraisland.sdk.EndReason;
@@ -22,6 +21,12 @@ import com.astraisland.sdk.LockScreenVisibility;
 import com.astraisland.sdk.MessageCard;
 import com.astraisland.sdk.Priority;
 import com.astraisland.sdk.TextButton;
+
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * 星河岛投送桥。运行在 com.islandrelay 自身进程。
@@ -49,8 +54,13 @@ public final class IslandBridge {
 
     private static IslandBridge sInstance;
 
+    /** 回复并发线程池参数：避免单条回复超时队头阻塞其他会话。 */
+    private static final int REPLY_POOL_THREADS = 4;
+    private static final int REPLY_QUEUE_CAP = 32;
+
     final Context ctx;
     private final Handler bg;
+    private final ThreadPoolExecutor replyPool;
     private IslandClient client;
     private volatile IslandClient.State state = IslandClient.State.NOT_INSTALLED;
     private IslandContent content;
@@ -79,6 +89,20 @@ public final class IslandBridge {
         HandlerThread t = new HandlerThread("bg");
         t.start();
         this.bg = new Handler(t.getLooper());
+        AtomicInteger workerIdx = new AtomicInteger(1);
+        ThreadPoolExecutor pool = new ThreadPoolExecutor(
+                REPLY_POOL_THREADS,
+                REPLY_POOL_THREADS,
+                60L,
+                TimeUnit.SECONDS,
+                new LinkedBlockingQueue<>(REPLY_QUEUE_CAP),
+                r -> {
+                    Thread w = new Thread(r, "reply-io-" + workerIdx.getAndIncrement());
+                    w.setDaemon(true);
+                    return w;
+                });
+        pool.allowCoreThreadTimeOut(true);
+        this.replyPool = pool;
         connect();
     }
 
@@ -89,8 +113,20 @@ public final class IslandBridge {
 
     public Context context() { return ctx; }
 
-    /** 后台线程 Handler，供投递等阻塞操作使用。 */
+    /** 后台线程 Handler，供岛卡片有序投递使用。 */
     public Handler bg() { return bg; }
+
+    /** 有界并发回复线程池，避免单条回复超时队头阻塞其他会话。 */
+    public boolean postReply(Runnable task) {
+        if (task == null) return false;
+        try {
+            replyPool.execute(task);
+            return true;
+        } catch (RejectedExecutionException e) {
+            Log.w(TAG, "reply pool saturated, rejected");
+            return false;
+        }
+    }
 
     public IslandContent content() {
         if (content == null) content = IslandContent.get(this);
@@ -215,7 +251,7 @@ public final class IslandBridge {
                 MessageCard card = new MessageCard.Builder(
                         it.title,
                         ok ? "已发出：" + IslandContent.shorten(text, 60)
-                           : "文字已复制，会话页已打开")
+                           : "回复可能未送达，请检查后重试")
                         .build();
                 client.update(new IslandActivity.Builder(it.activityId, cap, card)
                         .setOwnNotification(it.notifId, it.notifTag)

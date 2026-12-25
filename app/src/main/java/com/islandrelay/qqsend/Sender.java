@@ -5,6 +5,9 @@ import android.util.Log;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 /**
  * 消息发送器 —— 全程反射。
@@ -238,8 +241,13 @@ public final class Sender {
                 Log.w(TAG, "sendDirect abort: no valid msgId");
                 return -1;
             }
-            Object cb = makeCallback("sendMsg");
-            boolean ok = callSendMsg(msgService, msgId, contact, elements, cb);
+            CallbackWaiter waiter = new CallbackWaiter();
+            Object cb = makeCallback("sendMsg", waiter);
+            if (cb == null) {
+                Log.w(TAG, "sendDirect abort: cannot build IOperateCallback");
+                return -1;
+            }
+            boolean ok = callSendMsg(msgService, msgId, contact, elements, cb, waiter);
             Log.i(TAG, "sendDirect chatType=" + chatType + " uid=" + peerUid
                     + " msgId=" + msgId + " ok=" + ok);
             return ok ? msgId : -1;
@@ -315,8 +323,8 @@ public final class Sender {
                 }
             }
 
-            // ⓪ 通知 hint 最可靠：group_<群号> / private_<uin>
-            if (hint != null && !hint.isEmpty()) {
+            // ⓪ 通知 hint 仅在 ⓪-0 未解析出 peerUid 时作为次选：group_<群号> / private_<uin>
+            if ((peerUid == null || peerUid.isEmpty()) && hint != null && !hint.isEmpty()) {
                 if (hint.startsWith("group_")) {
                     String groupNo = hint.substring("group_".length()).trim();
                     if (isValidPeerUid(2, groupNo)) {
@@ -354,8 +362,8 @@ public final class Sender {
                     useChatType = 2;
                     peerUid = cleanPeer;
                 } else {
-                    useChatType = chatType;
                     peerUid = resolvePeerUid(app, kernelService, chatType, cleanPeer);
+                    useChatType = isValidPeerUid(1, peerUid) ? 1 : chatType;
                 }
             }
             if (!isValidPeerUid(useChatType, peerUid)) {
@@ -379,8 +387,13 @@ public final class Sender {
                 return -1;
             }
 
-            Object cb = makeCallback("sendMsg");
-            boolean ok = callSendMsg(msgService, msgId, contact, elements, cb);
+            CallbackWaiter waiter = new CallbackWaiter();
+            Object cb = makeCallback("sendMsg", waiter);
+            if (cb == null) {
+                Log.w(TAG, "send abort: cannot build IOperateCallback");
+                return -1;
+            }
+            boolean ok = callSendMsg(msgService, msgId, contact, elements, cb, waiter);
             Log.i(TAG, "send chatType=" + useChatType + " peer=" + peer
                     + " uid=" + peerUid + " msgId=" + msgId + " ok=" + ok);
             return ok ? msgId : -1;
@@ -538,7 +551,7 @@ public final class Sender {
         return false;
     }
 
-    /** 去掉 QQ 通知标题里的未读计数后缀：「穆远星(2条新消息)」→「穆远星」。 */
+    /** 去掉 QQ 通知标题里的未读计数后缀：「张三(2条新消息)」→「张三」。 */
     private static String normalizeConvName(String s) {
         if (s == null) return "";
         String t = s.trim();
@@ -559,11 +572,45 @@ public final class Sender {
     }
 
     /**
-     * 从 recentContactService 按标题匹配 peerUid。
+     * 最近会话候选的精确匹配与唯一性消歧（包级可见，便于纯 JVM 单测）：
+     * 仅接受 peerName 或 remark 与目标完全相等的条目；仅唯一命中时返回其合法 uid，
+     * 多命中（同名会话）fail-closed 返回 null。
+     */
+    static String matchUniqueRecentPeer(List<String[]> candidates, String peer) {
+        if (candidates == null || peer == null || peer.isEmpty()) return null;
+        String matchedUid = null;
+        int hits = 0;
+        for (String[] row : candidates) {
+            if (row == null || row.length < 3) continue;
+            String peerName = row[0];
+            String remark = row[1];
+            String uid = row[2];
+            if (peer.equals(peerName) || peer.equals(remark)) {
+                if (hits > 0 && matchedUid != null && matchedUid.equals(uid)) {
+                    // 同一会话在列表里重复出现，不视为冲突
+                    continue;
+                }
+                hits++;
+                if (hits > 1) {
+                    return null;
+                }
+                matchedUid = uid;
+            }
+        }
+        if (hits == 1 && isValidPeerUid(1, matchedUid)) {
+            return matchedUid;
+        }
+        return null;
+    }
+
+    /**
+     * 从 recentContactService 按标题精确匹配 peerUid（仅认 peerName / remark 精确一致，
+     * 且仅唯一命中才返回；多命中 fail-closed 返回 null）。
      * 关键：从 KernelServiceImpl 字段拿，不走 getRuntimeService。
      */
     private static String resolveFromRecent(Object kernelService, String peer) {
         try {
+            if (peer == null || peer.isEmpty()) return null;
             Object rcWrap = getField(kernelService, "recentContactService");
             if (rcWrap == null) { Log.w(TAG, "no recentContactService field"); return null; }
             Object rc = Lazy.unwrap(rcWrap);
@@ -586,20 +633,35 @@ public final class Sender {
                 if (!(r instanceof Iterable)) continue;
 
                 int scanned = 0;
+                int hits = 0;
+                String matchedUid = null;
+                List<String[]> rows = new ArrayList<>();
                 for (Object it : (Iterable<?>) r) {
+                    if (it == null) continue;
                     scanned++;
-                    String title = firstStr(it, "getTitle", "getPeerName", "getNickName",
-                            "getContactName", "getSendNickName", "getSendMemberName",
-                            "getRemark");
-                    String uid = firstStr(it, "getPeerUid", "getUid", "getPeerUin", "getUin");
-                    if (title == null || uid == null) continue;
-                    if (title.equals(peer) || title.endsWith(peer) || title.startsWith(peer)) {
-                        Log.i(TAG, "recent match " + peer + " -> " + uid
-                                + " via " + m.getName() + " (scanned " + scanned + ")");
-                        return uid;
+                    String peerName = str(it, "getPeerName");
+                    String remark = str(it, "getRemark");
+                    String uid = firstStr(it, "getPeerUid", "getUid");
+                    if (peer.equals(peerName) || peer.equals(remark)) {
+                        rows.add(new String[]{peerName, remark, uid});
+                        if (!(hits > 0 && matchedUid != null && matchedUid.equals(uid))) {
+                            hits++;
+                            if (hits == 1) matchedUid = uid;
+                        }
                     }
                 }
-                Log.i(TAG, "recent(" + m.getName() + ") scanned " + scanned + ", no match for " + peer);
+                if (hits > 1) {
+                    Log.w(TAG, "recent ambiguous match count=" + hits
+                            + " via " + m.getName() + " (scanned " + scanned + "), fail-closed");
+                    return null;
+                }
+                String unique = matchUniqueRecentPeer(rows, peer);
+                if (unique != null) {
+                    Log.i(TAG, "recent exact unique match -> " + unique
+                            + " via " + m.getName() + " (scanned " + scanned + ")");
+                    return unique;
+                }
+                Log.i(TAG, "recent(" + m.getName() + ") scanned " + scanned + ", no exact unique match");
             }
             return null;
         } catch (Throwable t) {
@@ -674,13 +736,68 @@ public final class Sender {
         return -1;
     }
 
-    /** 动态代理 IOperateCallback，把内核返回码打到日志。 */
-    private static Object makeCallback(final String label) {
+    /** sendMsg 等待 IOperateCallback 回调的超时上限（毫秒）。 */
+    static final long SEND_CALLBACK_TIMEOUT_MS = 3000L;
+
+    /**
+     * IOperateCallback 结果同步等待器（包级可见，便于纯 JVM 单测）。
+     * 解析回调首个整型错误码；仅当明确收到回调且 result == 0 才判定成功。
+     */
+    static final class CallbackWaiter {
+        private final CountDownLatch latch = new CountDownLatch(1);
+        private volatile int resultCode = Integer.MIN_VALUE;
+        private volatile String errMsg = "";
+        private volatile boolean completed = false;
+
+        synchronized void onCallback(Object[] args) {
+            if (completed) return;
+            int code = Integer.MIN_VALUE;
+            String msg = "";
+            if (args != null) {
+                for (Object a : args) {
+                    if (code == Integer.MIN_VALUE && (a instanceof Integer
+                            || a instanceof Long || a instanceof Short || a instanceof Byte)) {
+                        code = ((Number) a).intValue();
+                    } else if (msg.isEmpty() && a instanceof String) {
+                        msg = (String) a;
+                    }
+                }
+            }
+            this.resultCode = code;
+            this.errMsg = msg;
+            this.completed = true;
+            latch.countDown();
+        }
+
+        boolean await(long timeoutMs) {
+            try {
+                return latch.await(timeoutMs, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+        }
+
+        boolean isCompleted() { return completed; }
+        int resultCode() { return resultCode; }
+        String errMsg() { return errMsg; }
+        boolean isSuccess() { return completed && resultCode == 0; }
+    }
+
+    /** 动态代理 IOperateCallback，记录内核返回码并唤醒等待器。 */
+    private static Object makeCallback(final String label, final CallbackWaiter waiter) {
         try {
             Class<?> cbIface = cls("com.tencent.qqnt.kernel.nativeinterface.IOperateCallback");
             return java.lang.reflect.Proxy.newProxyInstance(
                     loader(), new Class<?>[]{cbIface},
                     (proxy, method, args) -> {
+                        if (method.getDeclaringClass() == Object.class) {
+                            String mn = method.getName();
+                            if ("toString".equals(mn)) return "IOperateCallbackProxy(" + label + ")";
+                            if ("hashCode".equals(mn)) return System.identityHashCode(proxy);
+                            if ("equals".equals(mn)) return args != null && args.length == 1 && proxy == args[0];
+                            return null;
+                        }
                         StringBuilder sb = new StringBuilder();
                         sb.append("CB ").append(label).append(' ').append(method.getName()).append('(');
                         if (args != null) {
@@ -688,6 +805,9 @@ public final class Sender {
                         }
                         sb.append(')');
                         Log.i(TAG, sb.toString());
+                        if (waiter != null) {
+                            waiter.onCallback(args);
+                        }
                         Class<?> rt = method.getReturnType();
                         if (rt == boolean.class) return false;
                         if (rt == int.class) return 0;
@@ -707,7 +827,11 @@ public final class Sender {
 
     private static boolean callSendMsg(Object msgService, long msgId,
                                        Object contact, ArrayList<Object> elements,
-                                       Object callback) {
+                                       Object callback, CallbackWaiter waiter) {
+        if (callback == null || waiter == null) {
+            Log.e(TAG, "sendMsg abort: callback/waiter null");
+            return false;
+        }
         int tried = 0;
         for (Method m : msgService.getClass().getMethods()) {
             if (!"sendMsg".equals(m.getName())) continue;
@@ -720,13 +844,26 @@ public final class Sender {
             try {
                 m.setAccessible(true);
                 invokeSendMsg(m, msgService, msgId, contact, elements, callback);
-                Log.i(TAG, "sendMsg OK via sig=(" + sig + ")");
-                return true;
             } catch (java.lang.reflect.InvocationTargetException e) {
                 Log.e(TAG, "sendMsg threw: " + e.getCause());
+                continue;
             } catch (Throwable t) {
                 Log.e(TAG, "sendMsg invoke fail: " + t);
+                continue;
             }
+            boolean arrived = waiter.await(SEND_CALLBACK_TIMEOUT_MS);
+            if (!arrived) {
+                Log.w(TAG, "sendMsg callback timeout after " + SEND_CALLBACK_TIMEOUT_MS
+                        + "ms msgId=" + msgId + " sig=(" + sig + ")");
+                return false;
+            }
+            if (waiter.isSuccess()) {
+                Log.i(TAG, "sendMsg OK via sig=(" + sig + ") cbCode=0");
+                return true;
+            }
+            Log.e(TAG, "sendMsg kernel error via sig=(" + sig + ") cbCode=" + waiter.resultCode()
+                    + " err=" + waiter.errMsg());
+            return false;
         }
         Log.e(TAG, "sendMsg not called; candidates=" + tried);
         return false;

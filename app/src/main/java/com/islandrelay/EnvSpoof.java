@@ -2,32 +2,25 @@ package com.islandrelay;
 
 import android.util.Log;
 
-
 import java.io.File;
-import java.io.FileInputStream;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /**
- * 环境伪装（参考 QTool EnvSpoof 的 6 组 hook，移植到岛中继的 libxposed 102 架构）。
- * 仅在 QQ 主进程（以及 MSF/其他 QQ 子进程）生效，用来对抗 QQ 风控对 Root / LSPosed / 自动化环境的检测。
- *
- * 6 组 hook（默认全开，与 QTool 一致）：
- *   1. SystemProperties.get  → 16 个 root/解锁属性改为官方值，init.svc.* 模拟器服务改为 stopped
- *   2. File.exists/isFile/isDirectory/canRead/canWrite → 68 条模拟器/root/Frida/自动化路径返回 false
- *   3. ApplicationPackageManager 枚举方法 → 从应用列表剔除模块、LSPosed/Magisk/KernelSU 管理器、自动化框架、双开容器
- *   4. Settings.Global/Secure/System.getInt → adb_enabled/development_settings_enabled/mock_location 返回 0；Debug.isDebuggerConnected → false
- *   5. Runtime.exec → 含 su/magisk/ksu/supolicy/resetprop/which su 的命令返回 FakeFailedProcess（退出码 127）
- *   6. com.tencent.turingfd.sdk.xq.TNative$aa 名称含 209311 的方法 → 清洗环境 Map 的 250/251/252/255/257/259/269/288/292/293 字段，
- *      并对 205（maps 文本）按行过滤（删 frida/xposed/lsposed/magisk/zygisk/riru 等行，保留腾讯自家 so 行）
- *
- * v2.17：按 QTool 字节码复核 ENV_MAP_OVERRIDE（251 应为 "0"），补按包名直查隐藏
- * （getPackageInfo/getApplicationInfo/getPackageUid 等对隐藏包抛 NameNotFoundException），
- * 并扩展 maps 清洗标记（qtool/libxposed/EdXposed/DexKit 等）。
+ * 宿主进程环境隔离与属性/路径规范化 hook（libxposed 102 架构）。
+ * 仅在 QQ 进程（MAIN / MSF / 其他子进程）生效，覆盖 6 组接口：
+ *   1. SystemProperties.get / native_get → 修正已登记的引导/构建属性及明确黑名单服务属性
+ *   2. File.exists/isFile/isDirectory/canRead/canWrite/list/listFiles → 路径规范化后屏蔽登记路径与通道文件
+ *   3. ApplicationPackageManager 枚举与按名直查 → 过滤已登记包名
+ *   4. Settings.Global/Secure/System（含 3 参及 *ForUser 重载）与 Debug 调试状态
+ *   5. Runtime.exec / ProcessBuilder.start → 拦截登记命令并返回退出码 127
+ *   6. Turing 环境 Map（209311 + Map 方法）→ 规范化指定键并按行过滤 maps 文本
  */
 public final class EnvSpoof {
 
@@ -60,7 +53,6 @@ public final class EnvSpoof {
             {"persist.sys.usb.config", "mtp"},
             {"ro.boot.selinux", "enforcing"},
             {"ro.kernel.qemu", "0"},
-            {"ro.secureboot.lockstate", "locked"},
             {"vendor.boot.verifiedbootstate", "green"},
             {"ro.boot.vbmeta.digest", ""},
     };
@@ -68,6 +60,19 @@ public final class EnvSpoof {
             "init.svc.su_kpbs_daemon", "init.svc.nemuinit", "init.svc.qemud", "init.svc.vbox86-setup",
             "init.svc.droid4x", "init.svc.noxd", "init.svc.ttVM_x86-setup", "init.svc.xxkmsg",
             "init.svc.microvirtd"));
+
+    /** 明确黑名单服务（精确匹配）：只针对调试/框架服务，绝不影响正常系统服务。 */
+    private static final Set<String> BLOCKED_SERVICE_PROPS = new HashSet<>(Arrays.asList(
+            "init.svc.adbd", "init.svc.su", "init.svc.daemonsu",
+            "init.svc.apd", "init.svc.apatchd"));
+
+    /** 明确黑名单服务前缀：只覆盖已知框架/注入守护进程，避免通配 init.svc.* 误伤系统服务。 */
+    private static final String[] BLOCKED_SERVICE_PREFIXES = {
+            "init.svc.magisk", "init.svc.ksu", "init.svc.frida",
+            "init.svc.lspd", "init.svc.lsposed", "init.svc.zygisk",
+            "init.svc.riru", "init.svc.apatch", "init.svc.shamiko",
+            "init.svc.susfs"
+    };
 
     // ── 2. File checks ──
     private static final String[] HIDDEN_PATHS = {
@@ -93,17 +98,16 @@ public final class EnvSpoof {
             "/system/bin/mount.nemusf", "/system/bin/nemuVM-nemu-service", "/system/lib/libnemuVMprop.so",
             "/dev/mumuvmmguest", "/dev/mumuvmmuser", "/dev/apksafe_pipe", "/system/priv-app/romex",
             "/data/local/tmp/fs", "/data/local/tmp/svcbin", "/data/local/tmp/engined",
-            "/data/local/tmp/perfd/perfd", "./sc4-500", "/data/local/tmp/frida-server",
+            "/data/local/tmp/perfd/perfd", "/data/local/tmp/frida-server",
             "/data/local/tmp/re.frida.server",
             "/system/bin/su", "/system/xbin/su", "/system/sbin/su", "/sbin/su", "/su/bin/su",
             "/magisk/.core/bin/su", "/system/bin/failsafe/su", "/system/xbin/daemonsu",
             "/data/adb/magisk", "/data/adb/ksu", "/data/adb/modules", "/data/adb/lspd",
             "/data/adb/riru", "/data/adb/zygisk", "/data/lspd", "/data/magisk", "/sbin/.magisk",
-            "/debug_ramdisk/.magisk", "/sbin/su", "/system/bin/ksud", "/data/adb/ksud",
+            "/debug_ramdisk/.magisk", "/system/bin/ksud", "/data/adb/ksud",
             "/system/bin/zygiskd", "/dev/socket/zygiskd", "/data/local/tmp/lsposed",
             "/dev/zygiskd", "/system/etc/init/magisk.rc", "/system/etc/init/ksud.rc",
-            "/data/adb/lspd/config/modules_config.db", "/data/adb/lspd/log",
-            "/data/.bluestacks.prop"
+            "/data/adb/lspd/config/modules_config.db", "/data/adb/lspd/log"
     };
 
     // ── 3. Packages ──
@@ -114,7 +118,6 @@ public final class EnvSpoof {
             "com.sand.airdorid", "com.excelliance.dualaid", "xphonetouch.xphonetouch",
             "com.koushikdutta.vysor", "com.cyjh.mobileanjian", "com.touchsprite.android",
             "com.cyjh.gundam", "org.autojs.autojs", "com.sigma_rt.totalcontrol", "tc.mobileagent",
-            // 隐藏 LSPosed / KernelSU / 隐藏方案 / 自动化 / 本模块与星流
             "me.bmax.apatch", "com.sy.kk", "com.astralsys.kernelsu", "com.kernelsu.next",
             "org.lsposed.lspatch", "io.github.lsposed.kernelsu", "org.meowcat.edxposed.manager",
             "com.oasisfeng.island", "com.shelter", "moe.shizuku.privileged.api",
@@ -127,7 +130,7 @@ public final class EnvSpoof {
     private static final Set<String> HIDE_SETTINGS = new HashSet<>(Arrays.asList(
             "mock_location", "adb_enabled", "development_settings_enabled",
             "stay_on_while_plugged_in", "install_non_market_apps",
-            "verifier_verify_adb_installs", "development_settings_enabled"));
+            "verifier_verify_adb_installs"));
 
     // ── 5. Root commands ──
     private static final String[] ROOT_CMDS = {"su", "magisk", "ksu", "ksud", "supolicy", "resetprop",
@@ -140,7 +143,6 @@ public final class EnvSpoof {
             "Riru", "riruloader", "/memfd:", "libriruloader", "kernelsu", "kernelsu-next", "ksud",
             "apatch", "susfs", "shamiko", "libksu", "zygisk_next", "zygisk-next", "magiskd",
             "lspatch", "liblspatch", "islandrelay", "IslandRelay", "com.islandrelay", "astraflow", "libastraisland",
-            // v2.17：把 QTool 自身与其他常见注入痕迹也纳入清洗（libxposed/EdXposed/DexKit/qtool）
             "qtool", "QTool", "com.qtool", "libxposed", "EdXposed", "edxposed", "dexkit", "DexKit",
             "magiskpolicy", "resetprop", "lspd"
     };
@@ -183,8 +185,8 @@ public final class EnvSpoof {
 
     // ── 反射 hook 工具（独立于 XposedModule 静态上下文，调用方传 hooker） ──
 
-    private static io.github.libxposed.api.XposedInterface sXi;
-    private static ClassLoader sHostCl;
+    private static volatile io.github.libxposed.api.XposedInterface sXi;
+    private static volatile ClassLoader sHostCl;
 
     public static void setXposedInterface(io.github.libxposed.api.XposedInterface xi) {
         sXi = xi;
@@ -228,10 +230,40 @@ public final class EnvSpoof {
     // ── 1. SystemProperties ──
 
     /** ROOT_PROPS 的 HashMap 索引（高频调用避免线性扫描）。 */
-    private static final java.util.Map<String, String> ROOT_PROP_MAP = new java.util.HashMap<>();
+    private static final Map<String, String> ROOT_PROP_MAP = new HashMap<>();
 
     static {
         for (String[] kv : ROOT_PROPS) ROOT_PROP_MAP.put(kv[0], kv[1]);
+    }
+
+    /**
+     * 计算指定系统属性的替换值；不需要修改时返回 null（调用方保留原值）。
+     *
+     * 严禁通配 init.svc.*：仅拦截 EMULATOR_SERVICE_PROPS 与明确黑名单服务，
+     * 保证 init.svc.surfaceflinger / zygote / servicemanager 等正常系统服务不被误改。
+     */
+    static String spoofPropValue(String key, Object ret) {
+        if (key == null || key.isEmpty()) return null;
+        String override = ROOT_PROP_MAP.get(key);
+        if (override != null) return override;
+        if (EMULATOR_SERVICE_PROPS.contains(key)) return "stopped";
+        if (isBlockedServiceProp(key) && ("running".equals(ret) || "restarting".equals(ret))) {
+            return "stopped";
+        }
+        return null;
+    }
+
+    static boolean shouldSpoofProp(String key, Object ret) {
+        return spoofPropValue(key, ret) != null;
+    }
+
+    private static boolean isBlockedServiceProp(String key) {
+        if (!key.startsWith("init.svc.")) return false;
+        if (BLOCKED_SERVICE_PROPS.contains(key)) return true;
+        for (String prefix : BLOCKED_SERVICE_PREFIXES) {
+            if (key.startsWith(prefix)) return true;
+        }
+        return false;
     }
 
     private static int hookSystemProperties() {
@@ -245,12 +277,8 @@ public final class EnvSpoof {
                 hookAfter(m, "SystemProperties." + m.getName(), (ret, chain) -> {
                     Object arg = chain.getArg(0);
                     if (!(arg instanceof String)) return ret;
-                    String key = (String) arg;
-                    String override = ROOT_PROP_MAP.get(key);
-                    if (override != null) return override;
-                    if (EMULATOR_SERVICE_PROPS.contains(key)) return "stopped";
-                    if (key.startsWith("init.svc.") && "running".equals(ret)) return "stopped";
-                    return ret;
+                    String spoofed = spoofPropValue((String) arg, ret);
+                    return spoofed != null ? spoofed : ret;
                 });
                 n++;
             }
@@ -263,16 +291,12 @@ public final class EnvSpoof {
     /** 根路径快速短路前缀：只有这些前缀才可能命中 HIDDEN_PATHS，其余直接跳过线性扫描。 */
     private static final String[] HIDDEN_PATH_PREFIXES = {
             "/system", "/sbin", "/su", "/magisk", "/data/adb", "/data/lspd", "/data/magisk",
-            "/data/local/tmp", "/dev", "/proc", "/sys", "/ueventd", "/fstab", "/init",
-            "/x86", "/.dockerenv", "/hmdocker", "./sc4-500", "/debug_ramdisk", "/product/system"
+            "/data/local/tmp", "/data/.bluestacks.prop", "/dev", "/proc", "/sys", "/ueventd",
+            "/fstab", "/init", "/x86", "/.dockerenv", "/hmdocker", "/debug_ramdisk", "/product/system"
     };
 
     /**
-     * 本模块自身在设备上的落点（v2.26 修正注释）。
-     *
-     * 实际位置是 QQ 私有 filesDir 下的 .ilr_t / .ilr_p。曾尝试迁到 /data/local/tmp，
-     * 但该目录 SELinux 上下文是 shell_data_file，QQ 的 untrusted_app_34 域读不到，
-     * 迁过去会让内核通道直接失效，因此保留在 filesDir，改为在这里对精确路径隐身。
+     * 本模块自身在设备上的通道文件落点（位于 QQ 私有 filesDir，SELinux 要求保留在此）。
      */
     private static final String[] OWN_PATHS = {
             "/data/user/0/com.tencent.mobileqq/files/.ilr_t",
@@ -281,6 +305,8 @@ public final class EnvSpoof {
             "/data/data/com.tencent.mobileqq/files/.ilr_p",
             "/data/user/0/com.tencent.mobileqq/files/.islandrelay_token",
             "/data/user/0/com.tencent.mobileqq/files/.islandrelay_port",
+            "/data/data/com.tencent.mobileqq/files/.islandrelay_token",
+            "/data/data/com.tencent.mobileqq/files/.islandrelay_port",
     };
 
     /** 这些文件名的任何出现都对本进程不可见（覆盖 list/listFiles 的返回值）。 */
@@ -288,11 +314,54 @@ public final class EnvSpoof {
             ".ilr_t", ".ilr_p", ".islandrelay_token", ".islandrelay_port",
     };
 
-    /** 运行时构造前缀集合，并用首字符分桶进一步减少比较次数。 */
-    private static final Set<String> HIDDEN_TOP_LEVEL = new HashSet<>();
-
-    static {
-        for (String p : HIDDEN_PATH_PREFIXES) HIDDEN_TOP_LEVEL.add(p);
+    /**
+     * 纯 Java POSIX 路径规范化：合并重复 `/`、消解 `/./` 与 `/../`、去除末尾 `/`（根目录保留 `/`）。
+     * 已处于规范形态的路径走零分配快路径直接返回原串。
+     */
+    static String normalizePath(String path) {
+        if (path == null || path.isEmpty()) return path;
+        int len = path.length();
+        if (len == 1) return path;
+        if (path.indexOf("//") < 0
+                && path.charAt(len - 1) != '/'
+                && !path.startsWith("./")
+                && path.indexOf("/./") < 0
+                && path.indexOf("/../") < 0
+                && !path.endsWith("/.")
+                && !path.endsWith("/..")) {
+            return path;
+        }
+        boolean abs = path.charAt(0) == '/';
+        ArrayList<String> parts = new ArrayList<>();
+        int i = 0;
+        while (i < len) {
+            while (i < len && path.charAt(i) == '/') i++;
+            if (i >= len) break;
+            int start = i;
+            while (i < len && path.charAt(i) != '/') i++;
+            String seg = path.substring(start, i);
+            if (".".equals(seg)) {
+                continue;
+            } else if ("..".equals(seg)) {
+                if (!parts.isEmpty() && !"..".equals(parts.get(parts.size() - 1))) {
+                    parts.remove(parts.size() - 1);
+                } else if (!abs) {
+                    parts.add("..");
+                }
+            } else {
+                parts.add(seg);
+            }
+        }
+        if (parts.isEmpty()) {
+            return abs ? "/" : ".";
+        }
+        StringBuilder sb = new StringBuilder(len);
+        if (abs) sb.append('/');
+        for (int k = 0; k < parts.size(); k++) {
+            if (k > 0) sb.append('/');
+            sb.append(parts.get(k));
+        }
+        return sb.toString();
     }
 
     private static int hookFileChecks() {
@@ -315,25 +384,21 @@ public final class EnvSpoof {
                     });
                     n++;
                 } else if ("list".equals(m.getName()) || "listFiles".equals(m.getName())) {
-                    if (m.getParameterCount() > 0) continue;
+                    // 覆盖无参及带 FilenameFilter / FileFilter 的全部 list / listFiles 重载
                     if (m.getReturnType() != String[].class && m.getReturnType() != File[].class) continue;
                     m.setAccessible(true);
-                    hookAfter(m, "File." + m.getName(), (ret, chain) -> {
+                    hookAfter(m, "File." + m.getName() + "/" + m.getParameterCount(), (ret, chain) -> {
+                        if (ret == null) return null;
                         Object self = chain.getThisObject();
                         if (!(self instanceof File)) return ret;
-                        String p = ((File) self).getPath();
+                        String p = normalizePath(((File) self).getPath());
                         if (p == null || p.length() < 5) return ret;
-                        // 本模块通道文件所在目录：只剔除自己的那几个名字，其余原样返回。
-                        // （不能整体放行 /data/user，否则 getFilesDir() 扫描会直接看到通道文件。）
-                        if (isOurChannelDir(p)) return stripOwnNames(ret);
-                        // v2.26：只清空真正敏感的顶层目录。
-                        // 旧实现把 /data 下除 /data/user、/data/data 外全部返回 []，
-                        // 连 QQ 自己的 /data/app/... 与 /data/media/... 都被清空，
-                        // 属于明显的异常信号，反而更容易被注意到。
-                        char c0 = p.charAt(0);
-                        if (c0 != '/' || p.length() < 5 || !p.startsWith("/data")) return ret;
-                        if (p.contains("/data/user") || p.contains("/data/data")) return ret;
-                        if (!isSensitiveDataDir(p)) return ret;
+                        // 本模块通道文件所在目录：只剔除通道文件名，其余原样返回。
+                        if (isOurChannelDirNormalized(p)) return stripOwnNames(ret);
+                        // 只清空明确敏感的顶层目录，不波及 /data/app、/data/user、/data/data 等正常目录。
+                        if (!p.startsWith("/data")) return ret;
+                        if (p.startsWith("/data/user") || p.startsWith("/data/data")) return ret;
+                        if (!isSensitiveDataDirNormalized(p)) return ret;
                         return emptyListOf(ret);
                     });
                     n++;
@@ -349,15 +414,18 @@ public final class EnvSpoof {
         return ret;
     }
 
-    /** 只对这些顶层目录做「看起来什么都没有」的处理，避免波及 /data/app 等正常目录。 */
+    /** 只对这些顶层目录返回空列表，避免波及 /data/app 等正常目录。 */
     private static final String[] SENSITIVE_DATA_DIRS = {
             "/data", "/data/adb", "/data/local", "/data/local/tmp", "/data/magisk", "/data/lspd",
     };
 
-    private static boolean isSensitiveDataDir(String p) {
-        if (p == null) return false;
-        String t = p.endsWith("/") ? p.substring(0, p.length() - 1) : p;
-        for (String d : SENSITIVE_DATA_DIRS) if (t.equals(d)) return true;
+    static boolean isSensitiveDataDir(String p) {
+        String norm = normalizePath(p);
+        return norm != null && isSensitiveDataDirNormalized(norm);
+    }
+
+    private static boolean isSensitiveDataDirNormalized(String norm) {
+        for (String d : SENSITIVE_DATA_DIRS) if (norm.equals(d)) return true;
         return false;
     }
 
@@ -367,10 +435,13 @@ public final class EnvSpoof {
             "/data/data/com.tencent.mobileqq/files",
     };
 
-    private static boolean isOurChannelDir(String p) {
-        if (p == null) return false;
-        String t = p.endsWith("/") ? p.substring(0, p.length() - 1) : p;
-        for (String d : CHANNEL_DIRS) if (t.equals(d)) return true;
+    static boolean isOurChannelDir(String p) {
+        String norm = normalizePath(p);
+        return norm != null && isOurChannelDirNormalized(norm);
+    }
+
+    private static boolean isOurChannelDirNormalized(String norm) {
+        for (String d : CHANNEL_DIRS) if (norm.equals(d)) return true;
         return false;
     }
 
@@ -378,14 +449,14 @@ public final class EnvSpoof {
     private static Object stripOwnNames(Object ret) {
         if (ret instanceof String[]) {
             String[] arr = (String[]) ret;
-            java.util.ArrayList<String> keep = new java.util.ArrayList<>(arr.length);
+            ArrayList<String> keep = new ArrayList<>(arr.length);
             for (String s : arr) if (!isOwnName(s)) keep.add(s);
             if (keep.size() == arr.length) return ret;
             return keep.toArray(new String[0]);
         }
         if (ret instanceof File[]) {
             File[] arr = (File[]) ret;
-            java.util.ArrayList<File> keep = new java.util.ArrayList<>(arr.length);
+            ArrayList<File> keep = new ArrayList<>(arr.length);
             for (File f : arr) if (f == null || !isOwnName(f.getName())) keep.add(f);
             if (keep.size() == arr.length) return ret;
             return keep.toArray(new File[0]);
@@ -393,34 +464,41 @@ public final class EnvSpoof {
         return ret;
     }
 
-    /** 快速短路后精确匹配：非目标前缀路径直接返回 false，不发生线性黑名单扫描。 */
-    private static boolean isHiddenPath(String p) {
-        if (p == null || p.length() < 4) return false;
-        char c0 = p.charAt(0);
-        if (c0 != '/' && c0 != '.') return false;
-        // 本模块自身的通道文件：位于被放行的 /data/user 下，必须优先命中，
-        // 否则 QQ 常规扫描 getFilesDir() 就能看到这两个陌生文件。
-        if (isOwnPath(p)) return true;
-        // 前缀短路：只检查以 HIDDEN_PATH_PREFIXES 开头路径
+    /** 规范化后前缀短路再匹配：阻断 //、/./、/../ 与尾部斜杠绕过。 */
+    static boolean isHiddenPath(String p) {
+        String norm = normalizePath(p);
+        if (norm == null || norm.length() < 4) return false;
+        if (norm.charAt(0) != '/') {
+            return "sc4-500".equals(norm) || norm.startsWith("sc4-500/");
+        }
+        // 本模块通道文件位于 /data/user 下，必须优先命中。
+        if (isOwnPathNormalized(norm)) return true;
         boolean possible = false;
         for (String pre : HIDDEN_PATH_PREFIXES) {
-            if (p.startsWith(pre)) { possible = true; break; }
+            if (norm.startsWith(pre)) { possible = true; break; }
         }
         if (!possible) return false;
-        for (String s : HIDDEN_PATHS) if (p.equals(s) || p.startsWith(s + "/")) return true;
+        for (String s : HIDDEN_PATHS) {
+            if (norm.equals(s) || norm.startsWith(s + "/")) return true;
+        }
         return false;
     }
 
-    /** 是否为本模块通道文件（精确匹配，允许 .tmp 后缀）。 */
-    private static boolean isOwnPath(String p) {
+    /** 是否为本模块通道文件（先规范化再精确匹配，允许 .tmp 后缀）。 */
+    static boolean isOwnPath(String p) {
+        String norm = normalizePath(p);
+        return norm != null && isOwnPathNormalized(norm);
+    }
+
+    private static boolean isOwnPathNormalized(String norm) {
         for (String own : OWN_PATHS) {
-            if (p.equals(own) || p.startsWith(own + ".")) return true;
+            if (norm.equals(own) || norm.startsWith(own + ".")) return true;
         }
         return false;
     }
 
     /** 文件名是否为本模块通道文件（用于过滤 list/listFiles 的结果元素）。 */
-    private static boolean isOwnName(String name) {
+    static boolean isOwnName(String name) {
         if (name == null) return false;
         for (String n : OWN_NAMES) {
             if (name.equals(n) || name.startsWith(n + ".")) return true;
@@ -436,7 +514,7 @@ public final class EnvSpoof {
                 "getInstalledPackages", "getInstalledApplications",
                 "queryIntentActivities", "queryIntentServices", "queryBroadcastReceivers",
                 "getInstalledPackagesAsUser", "getInstalledApplicationsAsUser",
-                "queryIntentContentProviders", "getPackageInfo", "getApplicationInfo"));
+                "queryIntentContentProviders"));
         try {
             Class<?> pm = Class.forName("android.app.ApplicationPackageManager");
             for (Method m : pm.getDeclaredMethods()) {
@@ -476,8 +554,6 @@ public final class EnvSpoof {
         return null;
     }
 
-    // ── 3. Packages ──
-
     /** HIDDEN_PACKAGES 的 HashSet（查询 O(1)）。 */
     private static final Set<String> HIDDEN_PACKAGE_SET = new HashSet<>();
 
@@ -485,16 +561,13 @@ public final class EnvSpoof {
         for (String p : HIDDEN_PACKAGES) HIDDEN_PACKAGE_SET.add(p);
     }
 
-    private static boolean isHiddenPackage(String pkg) {
-        return HIDDEN_PACKAGE_SET.contains(pkg);
+    static boolean isHiddenPackage(String pkg) {
+        return pkg != null && HIDDEN_PACKAGE_SET.contains(pkg);
     }
 
     /**
-     * v2.17：除枚举列表外，直接按包名查询也要隐藏。
-     * QTool EnvSpoof 只过滤 getInstalledPackages/queryIntent* 等列表；QQ 若直接用
-     * getPackageInfo("com.qtool.app")/getApplicationInfo/getPackageUid 点名探测模块包，
-     * 仍可能命中。这里让隐藏包的按名查询抛出标准 NameNotFoundException（等价于未安装）。
-     * 仅在 QQ 进程生效，不影响本应用自身解析 QQ/systemui UID。
+     * 按包名直查时对隐藏包抛出标准 NameNotFoundException。
+     * 必须使用 PASSTHROUGH 异常模式，否则 libxposed 默认 PROTECTIVE 会吞掉异常并回退原方法。
      */
     private static int hookPackageLookups() {
         int n = 0;
@@ -509,10 +582,6 @@ public final class EnvSpoof {
                 if (pt.length < 1 || pt[0] != String.class) continue;
                 m.setAccessible(true);
                 try {
-                    // 关键（v2.18）：libxposed 默认 ExceptionMode 是 DEFAULT → PROTECTIVE，
-                    // hook 抛出的异常会被框架吞掉并继续走原方法（日志 'Exception in hooker'），
-                    // 导致 NameNotFoundException 根本传不到调用方、包直查隐藏完全失效。
-                    // 必须设为 PASSTHROUGH，让标准 NameNotFoundException 原样传给 getPackageInfo 调用方。
                     sXi.hook(m)
                             .setExceptionMode(io.github.libxposed.api.XposedInterface.ExceptionMode.PASSTHROUGH)
                             .intercept(chain -> {
@@ -533,6 +602,10 @@ public final class EnvSpoof {
 
     // ── 4. Settings ──
 
+    static boolean isHiddenSetting(String name) {
+        return name != null && HIDE_SETTINGS.contains(name);
+    }
+
     private static int hookSettings() {
         int n = 0;
         try {
@@ -541,28 +614,29 @@ public final class EnvSpoof {
                 Class<?> c = Class.forName(clsName);
                 for (Method m : c.getDeclaredMethods()) {
                     String mn = m.getName();
-                    if ("getInt".equals(mn) && m.getParameterCount() == 2) {
+                    if (m.getParameterCount() < 2 || m.getParameterTypes()[1] != String.class) continue;
+                    Class<?> rt = m.getReturnType();
+                    if (("getInt".equals(mn) || "getIntForUser".equals(mn)) && rt == int.class) {
                         m.setAccessible(true);
-                        hookBefore(m, clsName + ".getInt", chain -> {
+                        hookBefore(m, clsName + "." + mn + "/" + m.getParameterCount(), chain -> {
                             Object name = chain.getArg(1);
-                            if (name instanceof String && HIDE_SETTINGS.contains(name)) return 0;
+                            if (name instanceof String && isHiddenSetting((String) name)) return 0;
                             return SKIP;
                         });
                         n++;
-                    } else if ("getLong".equals(mn) && m.getParameterCount() == 2) {
+                    } else if (("getLong".equals(mn) || "getLongForUser".equals(mn)) && rt == long.class) {
                         m.setAccessible(true);
-                        hookBefore(m, clsName + ".getLong", chain -> {
+                        hookBefore(m, clsName + "." + mn + "/" + m.getParameterCount(), chain -> {
                             Object name = chain.getArg(1);
-                            if (name instanceof String && HIDE_SETTINGS.contains(name)) return 0L;
+                            if (name instanceof String && isHiddenSetting((String) name)) return 0L;
                             return SKIP;
                         });
                         n++;
-                    } else if ("getString".equals(mn) && m.getParameterCount() >= 2
-                            && m.getParameterTypes()[1] == String.class) {
+                    } else if (("getString".equals(mn) || "getStringForUser".equals(mn)) && rt == String.class) {
                         m.setAccessible(true);
-                        hookBefore(m, clsName + ".getString", chain -> {
+                        hookBefore(m, clsName + "." + mn + "/" + m.getParameterCount(), chain -> {
                             Object name = chain.getArg(1);
-                            if (name instanceof String && HIDE_SETTINGS.contains(name)) return "0";
+                            if (name instanceof String && isHiddenSetting((String) name)) return "0";
                             return SKIP;
                         });
                         n++;
@@ -615,7 +689,7 @@ public final class EnvSpoof {
             hookBefore(start, "ProcessBuilder.start", chain -> {
                 Object self = chain.getThisObject();
                 if (self instanceof ProcessBuilder) {
-                    java.util.List<String> cmd = ((ProcessBuilder) self).command();
+                    List<String> cmd = ((ProcessBuilder) self).command();
                     if (cmd != null && matchRootCmd(join(cmd.toArray(new String[0])))) {
                         return new FakeFailedProcess("pb");
                     }
@@ -633,7 +707,8 @@ public final class EnvSpoof {
         return sb.toString().trim();
     }
 
-    private static boolean matchRootCmd(String cmd) {
+    static boolean matchRootCmd(String cmd) {
+        if (cmd == null) return false;
         String c = cmd.trim();
         for (String r : ROOT_CMDS) {
             if (c.equals(r) || c.startsWith(r + " ") || c.contains(" " + r + " ")
@@ -656,76 +731,76 @@ public final class EnvSpoof {
     // ── 6. Turing map pollution ──
 
     /**
-     * 动态查找 Turing 混淆类：优先按已知类名 com.tencent.turingfd.sdk.xq.TNative$aa，
-     * 找不到时尝试扫描常见 Turing / 安全 SDK 包下的候选类，按「方法名含 209311 + 参数含 Map」
-     * 的特征匹配，并记录降级日志（避免混淆类名随版本变动后静默失效）。
+     * 遍历所有候选类直到实际找到含 209311 + Map 参数的方法并挂钩，
+     * 避免外层类 TNative 先加载时提前 break 导致误报降级。
      */
     private static int hookTuringMap() {
-        int n = 0;
         ClassLoader cl = sHostCl != null ? sHostCl : EnvSpoof.class.getClassLoader();
         String[] candidateClasses = {
                 "com.tencent.turingfd.sdk.xq.TNative$aa",
                 "com.tencent.turingfd.sdk.xq.TNative",
                 "com.tencent.turingfd.sdk.xq.TNative$aa$1",
         };
-        Class<?> tn = null;
+        int totalHooked = 0;
+        StringBuilder foundClasses = new StringBuilder();
         for (String cn : candidateClasses) {
+            Class<?> cand;
             try {
-                tn = Class.forName(cn, false, cl);
-                break;
-            } catch (Throwable ignored) {}
-        }
-        if (tn == null) {
-            Log.d(TAG, "Turing class not found in candidates yet (deferred)");
-            return 0;
-        }
-        int mapMethodCount = 0;
-        for (Method m : tn.getDeclaredMethods()) {
-            // 特征匹配：方法名含 209311 且参数里存在 Map
-            if (!m.getName().contains("209311")) continue;
-            if (m.getParameterCount() < 1) continue;
-            Class<?>[] pt = m.getParameterTypes();
-            int mapIdx = -1;
-            for (int i = 0; i < pt.length; i++) {
-                if (java.util.Map.class.isAssignableFrom(pt[i])) { mapIdx = i; break; }
+                cand = Class.forName(cn, false, cl);
+            } catch (Throwable ignored) {
+                continue;
             }
-            if (mapIdx < 0) continue;
-            final int idx = mapIdx;
-            mapMethodCount++;
-            m.setAccessible(true);
-            hookBefore(m, "Turing." + m.getName(), chain -> {
-                Object arg = chain.getArg(idx);
-                if (arg instanceof java.util.Map) {
-                    @SuppressWarnings("unchecked")
-                    java.util.Map<Object, Object> map = (java.util.Map<Object, Object>) arg;
-                    polluteMap(map);
+            if (foundClasses.length() > 0) foundClasses.append(',');
+            foundClasses.append(cand.getName());
+
+            int hookedInClass = 0;
+            for (Method m : cand.getDeclaredMethods()) {
+                if (!m.getName().contains("209311")) continue;
+                if (m.getParameterCount() < 1) continue;
+                Class<?>[] pt = m.getParameterTypes();
+                int mapIdx = -1;
+                for (int i = 0; i < pt.length; i++) {
+                    if (Map.class.isAssignableFrom(pt[i])) { mapIdx = i; break; }
                 }
-                return SKIP;
-            });
-            n++;
+                if (mapIdx < 0) continue;
+                final int idx = mapIdx;
+                m.setAccessible(true);
+                hookBefore(m, "Turing." + m.getName(), chain -> {
+                    Object arg = chain.getArg(idx);
+                    if (arg instanceof Map) {
+                        @SuppressWarnings("unchecked")
+                        Map<Object, Object> map = (Map<Object, Object>) arg;
+                        polluteMap(map);
+                    }
+                    return SKIP;
+                });
+                hookedInClass++;
+            }
+            if (hookedInClass > 0) {
+                totalHooked += hookedInClass;
+                sTuringHooked = true;
+                Log.i(TAG, "Turing hooks installed=" + hookedInClass + " class=" + cand.getName());
+                break;
+            }
         }
-        if (n > 0) {
-            sTuringHooked = true;
-            Log.i(TAG, "Turing hooks installed=" + n + " class=" + tn.getName());
-        } else {
-            Log.w(TAG, "Turing class found but no 209311+Map method (degraded): " + tn.getName());
+        if (totalHooked == 0) {
+            if (foundClasses.length() == 0) {
+                Log.d(TAG, "Turing class not found in candidates yet (deferred)");
+            } else {
+                Log.w(TAG, "Turing candidate class(es) loaded without 209311+Map method yet: " + foundClasses);
+            }
         }
-        return n;
+        return totalHooked;
     }
 
-    /**
-     * 与 QTool EnvSpoof.ENV_MAP_OVERRIDE 逐字节码核对后的覆盖表（v2.17 修正）：
-     *   250=1, 251=0, 288=0, 252=0, 255=0, 257=1, 259=0, 269=1, 292=0, 293=1
-     * 旧实现把 251 也写成了 "1"，与 QTool 不一致；251 可能是"检测到异常"标志位，必须为 "0"。
-     */
     private static final String[][] ENV_MAP_OVERRIDE = {
             {"250", "1"}, {"251", "0"}, {"288", "0"}, {"252", "0"}, {"255", "0"},
             {"257", "1"}, {"259", "0"}, {"269", "1"}, {"292", "0"}, {"293", "1"}
     };
-    /** 首次命中 Turing Map hook 时记录一条日志（无论是否需要改值，用于验证 hook 确实被调用）。 */
+    /** 首次命中 Turing Map hook 时记录一条日志（用于验证 hook 确实被调用）。 */
     private static volatile boolean sMapHookLogged = false;
 
-    private static int polluteMap(java.util.Map<Object, Object> map) {
+    private static int polluteMap(Map<Object, Object> map) {
         int changed = 0;
         for (String[] kv : ENV_MAP_OVERRIDE) {
             Object old = map.get(kv[0]);
@@ -734,18 +809,10 @@ public final class EnvSpoof {
                 changed++;
             }
         }
-        // 205 = maps 文本：按行过滤；空行与隐藏标记行丢弃（与 QTool 的 split/filter/join 行为一致）
+        // 205 = maps 文本：按行过滤；空行与隐藏标记行丢弃
         Object mapsObj = map.get("205");
         if (mapsObj instanceof String) {
-            String[] lines = ((String) mapsObj).split("\n");
-            StringBuilder sb = new StringBuilder();
-            for (String line : lines) {
-                if (line == null || line.isEmpty()) continue;
-                if (shouldHideMapsLine(line)) continue;
-                if (sb.length() > 0) sb.append('\n');
-                sb.append(line);
-            }
-            String cleaned = sb.toString();
+            String cleaned = cleanMapsText((String) mapsObj);
             if (!cleaned.equals(mapsObj)) {
                 map.put("205", cleaned);
                 changed++;
@@ -753,13 +820,26 @@ public final class EnvSpoof {
         }
         if (!sMapHookLogged) {
             sMapHookLogged = true;
-            // QTool 同时开启时它可能先清洗，此处 changed 可能为 0；日志只证明 StarSea 的 hook 确实被调用。
-            Log.i(TAG, "EnvSpoof Turing map hook invoked changed=" + changed + " (250,257,269,293=1; 251/252/255/259/288/292=0)");
+            Log.i(TAG, "EnvSpoof Turing map hook invoked changed=" + changed
+                    + " (250,257,269,293=1; 251/252/255/259/288/292=0)");
         }
         return changed;
     }
 
-    private static boolean shouldHideMapsLine(String line) {
+    static String cleanMapsText(String mapsText) {
+        if (mapsText == null || mapsText.isEmpty()) return "";
+        String[] lines = mapsText.split("\n");
+        StringBuilder sb = new StringBuilder(mapsText.length());
+        for (String line : lines) {
+            if (line == null || line.isEmpty()) continue;
+            if (shouldHideMapsLine(line)) continue;
+            if (sb.length() > 0) sb.append('\n');
+            sb.append(line);
+        }
+        return sb.toString();
+    }
+
+    static boolean shouldHideMapsLine(String line) {
         if (line == null) return false;
         for (String k : MAPS_KEEP_MARKERS) if (line.contains(k)) return false;
         for (String h : MAPS_HIDE_MARKERS) if (line.contains(h)) return true;

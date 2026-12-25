@@ -8,7 +8,6 @@ import android.util.Log;
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.concurrent.TimeUnit;
 
@@ -54,6 +53,51 @@ final class ChannelAuth {
     /** root 子进程等待上限（毫秒）。 */
     private static final long ROOT_TIMEOUT_MS = 5000L;
 
+    /** 串行化磁盘同步，防止初始化线程与 KeepAlive 周期线程并发踩 .tmp 文件。 */
+    private static final Object SYNC_LOCK = new Object();
+
+    /** 上次成功写入 QQ 私有目录的 token（进程内缓存，用于短路判断）。 */
+    private static volatile String sLastSyncedToken;
+
+    /** 上次成功写入 SystemUI 私有目录的 "token:port" 键（进程内缓存，用于短路判断）。 */
+    private static volatile String sLastSysuiSynced;
+
+    /**
+     * 单次 su -M 探查命令：仅用 POSIX/mksh 内置 read -r 读取 QQ token、QQ port 与
+     * SystemUI 通道文件，零额外子进程 fork，消除每 20s 轮询的重复写盘开销。
+     */
+    private static final String PROBE_CMD =
+            "T=; P=; ST=; SP=; SX=; "
+            + "[ -f " + QQ_TOKEN_FILE + " ] && read -r T < " + QQ_TOKEN_FILE + " 2>/dev/null; "
+            + "[ -f " + QQ_PORT_FILE + " ] && read -r P < " + QQ_PORT_FILE + " 2>/dev/null; "
+            + "if [ -f " + SYSUI_CHANNEL_FILE + " ]; then "
+            + "{ read -r ST; read -r SP; read -r SX; } < " + SYSUI_CHANNEL_FILE + " 2>/dev/null; fi; "
+            + "printf '%s|%s|%s|%s|%s\\n' \"$T\" \"$P\" \"$ST\" \"$SP\" \"$SX\"";
+
+    /** 一次探查读回的磁盘通道快照（纯数据结构，便于单元测试）。 */
+    static final class ProbeState {
+        final String qqToken;
+        final int qqPort;
+        final String sysuiToken;
+        final String sysuiPort;
+        final boolean sysuiHasExtra;
+
+        ProbeState(String qqToken, int qqPort, String sysuiToken, String sysuiPort, boolean sysuiHasExtra) {
+            this.qqToken = qqToken;
+            this.qqPort = qqPort;
+            this.sysuiToken = sysuiToken;
+            this.sysuiPort = sysuiPort;
+            this.sysuiHasExtra = sysuiHasExtra;
+        }
+
+        boolean matchesSysui(String token, int port) {
+            return !sysuiHasExtra
+                    && token != null
+                    && token.equals(sysuiToken)
+                    && String.valueOf(port).equals(sysuiPort);
+        }
+    }
+
     private ChannelAuth() {}
 
     /** 取本应用持有的 token；没有则生成并持久化。 */
@@ -87,73 +131,114 @@ final class ChannelAuth {
     }
 
     /**
-     * 用 root 把 token 写到 QQ 私有目录并修正属主/权限（供 QQ 进程读取）。
+     * 用 root 把 token 写到 QQ 私有目录并同步 token+port 到 SystemUI 私有目录。
      *
-     * v2.27：KeepAlive 每 20s 调一次，原来的 mkdir/printf/chown/chmod/mv/rm 每次都跑，
-     * 等于每 20s 无谓 fork 一条 su 链。这里先做「内容未变且文件仍在」的短路：
-     * 用一条 su 读回真实状态（文件非空 + 端口文件内容），仅在必要时才重写。
+     * v2.30 优化：合并 QQ token 健康检查、QQ 端口读取与 SystemUI 文件校验到单次
+     * su -M 只读探查，并结合 sLastSyncedToken / sLastSysuiSynced 缓存短路：
+     * 稳态每 20s 轮询仅 1 次只读探查、0 次写盘，仅在 token/port 变化或目标文件缺失/
+     * 不一致时才写盘。
      */
     static void pushTokenToQq(Context ctx) {
-        String token = getOrCreate(ctx);
-        String qqUid = detectUid(ctx, "com.tencent.mobileqq");
-        if (qqUid == null) {
-            Log.w(TAG, "pushTokenToQq: cannot resolve QQ uid, abort (no hardcoded fallback)");
-            return;
+        synchronized (SYNC_LOCK) {
+            String token = getOrCreate(ctx);
+            String qqUid = detectUid(ctx, "com.tencent.mobileqq");
+            if (qqUid == null) {
+                Log.w(TAG, "pushTokenToQq: cannot resolve QQ uid, abort (no hardcoded fallback)");
+                return;
+            }
+            ProbeState st = probeChannelState();
+            boolean qqHealthy = st != null
+                    && token.equals(sLastSyncedToken)
+                    && token.equals(st.qqToken);
+            if (!qqHealthy) {
+                String tmp = QQ_TOKEN_FILE + ".tmp";
+                String cmd = "mkdir -p " + QQ_FILES + " && "
+                        + "printf '%s' '" + token + "' > " + tmp + " && "
+                        + "chown " + qqUid + ":" + qqUid + " " + tmp + " && "
+                        + "chmod 600 " + tmp + " && "
+                        + "mv -f " + tmp + " " + QQ_TOKEN_FILE + " && "
+                        // 清掉更早版本用的旧文件名，避免两套名字并存。
+                        + "rm -f " + QQ_FILES + "/.islandrelay_token "
+                        + QQ_FILES + "/.islandrelay_port";
+                if (runRoot(cmd)) {
+                    sLastSyncedToken = token;
+                }
+            }
+            int port = st != null ? st.qqPort : readQqPort();
+            syncSystemUiLocked(ctx, token, port, st);
         }
-        if (qqChannelHealthy(token)) {
-            pushChannelToSystemUi(ctx);
-            return;
-        }
-        String tmp = QQ_TOKEN_FILE + ".tmp";
-        String cmd = "mkdir -p " + QQ_FILES + "; "
-                + "printf '%s' '" + token + "' > " + tmp + "; "
-                + "chown " + qqUid + ":" + qqUid + " " + tmp + "; "
-                + "chmod 600 " + tmp + "; "
-                + "mv -f " + tmp + " " + QQ_TOKEN_FILE + "; "
-                // 清掉更早版本用的旧文件名，避免两套名字并存。
-                + "rm -f " + QQ_FILES + "/.islandrelay_token "
-                + QQ_FILES + "/.islandrelay_port";
-        runRoot(cmd);
-        sLastSyncedToken = token;
-        pushChannelToSystemUi(ctx);
-    }
-
-    /** 上次成功写入的 token（进程内缓存，用于短路判断）。 */
-    private static volatile String sLastSyncedToken;
-
-    /**
-     * 通道是否仍然有效：token 文件非空且内容与预期一致。
-     * 只读一次、不写盘，代价远小于整套 mkdir/chown/mv。
-     */
-    private static boolean qqChannelHealthy(String token) {
-        if (token == null || !token.equals(sLastSyncedToken)) return false;
-        String out = execRoot("cat " + QQ_TOKEN_FILE + " 2>/dev/null");
-        return out != null && out.trim().equals(token);
     }
 
     /**
      * 把 token + QQ 实际监听端口写入 systemui 私有目录（root 写、属主 systemui），
      * 供 systemui 侧补丁直接读取（避免依赖广播与 getSentFromUid）。
+     * 与 sLastSysuiSynced 联动短路：token/port 未变且磁盘文件完整一致时不写盘。
      */
     static void pushChannelToSystemUi(Context ctx) {
+        synchronized (SYNC_LOCK) {
+            String token = getOrCreate(ctx);
+            ProbeState st = probeChannelState();
+            int port = st != null ? st.qqPort : readQqPort();
+            syncSystemUiLocked(ctx, token, port, st);
+        }
+    }
+
+    private static void syncSystemUiLocked(Context ctx, String token, int port, ProbeState st) {
         try {
+            String expectedKey = formatSysuiKey(token, port);
+            if (st != null
+                    && expectedKey.equals(sLastSysuiSynced)
+                    && st.matchesSysui(token, port)) {
+                return;
+            }
             String sysuiUid = detectUid(ctx, "com.android.systemui");
             if (sysuiUid == null) {
                 Log.w(TAG, "pushChannelToSystemUi: cannot resolve systemui uid, abort");
                 return;
             }
-            String token = getOrCreate(ctx);
-            int port = readQqPort();
             String tmp = SYSUI_CHANNEL_FILE + ".tmp";
-            String cmd = "mkdir -p " + SYSUI_FILES + "; "
-                    + "printf '%s\\n%s' '" + token + "' '" + port + "' > " + tmp + "; "
-                    + "chown " + sysuiUid + ":" + sysuiUid + " " + tmp + "; "
-                    + "chmod 600 " + tmp + "; "
+            String cmd = "mkdir -p " + SYSUI_FILES + " && "
+                    + "printf '%s\\n%s' '" + token + "' '" + port + "' > " + tmp + " && "
+                    + "chown " + sysuiUid + ":" + sysuiUid + " " + tmp + " && "
+                    + "chmod 600 " + tmp + " && "
                     + "mv -f " + tmp + " " + SYSUI_CHANNEL_FILE;
-            runRoot(cmd);
+            if (runRoot(cmd)) {
+                sLastSysuiSynced = expectedKey;
+            }
         } catch (Throwable t) {
             Log.w(TAG, "pushChannelToSystemUi fail: " + t);
         }
+    }
+
+    private static ProbeState probeChannelState() {
+        return parseProbe(execRoot(PROBE_CMD));
+    }
+
+    static String formatSysuiKey(String token, int port) {
+        return (token == null ? "" : token) + ":" + port;
+    }
+
+    static int parsePort(String raw) {
+        if (raw != null) {
+            String line = raw.trim();
+            if (line.matches("\\d{2,5}")) {
+                int p = Integer.parseInt(line);
+                if (p > 0 && p <= 65535) return p;
+            }
+        }
+        return DEFAULT_PORT;
+    }
+
+    static ProbeState parseProbe(String line) {
+        if (line == null) return null;
+        String[] parts = line.split("\\|", -1);
+        if (parts.length < 4) return null;
+        String qqTok = parts[0].trim();
+        int qqPort = parsePort(parts[1]);
+        String sysTok = parts[2].trim();
+        String sysPort = parts[3].trim();
+        boolean hasExtra = parts.length >= 5 && !parts[4].trim().isEmpty();
+        return new ProbeState(qqTok, qqPort, sysTok, sysPort, hasExtra);
     }
 
     /**
@@ -211,30 +296,34 @@ final class ChannelAuth {
 
     /** 用 root 读取 QQ 进程暴露的实际监听端口（防端口被抢占时自动切换）。 */
     static int readQqPort() {
-        String out = execRoot("cat " + QQ_PORT_FILE + " 2>/dev/null");
-        if (out != null) {
-            String line = out.trim();
-            if (line.matches("\\d{2,5}")) return Integer.parseInt(line);
-        }
-        return DEFAULT_PORT;
+        return parsePort(execRoot("cat " + QQ_PORT_FILE + " 2>/dev/null"));
     }
 
-    private static void runRoot(String cmd) {
+    private static boolean runRoot(String cmd) {
         Process p = null;
         try {
             // -M：全局 mount namespace，避免写入 app 私有 namespace 的副本（v2.17）。
             p = new ProcessBuilder("/system/bin/su", "-M", "-c", cmd)
                     .redirectErrorStream(true).start();
+            final Process fp = p;
+            Thread drainer = new Thread(() -> {
+                try (java.io.InputStream in = fp.getInputStream()) {
+                    byte[] buf = new byte[256];
+                    while (in.read(buf) != -1) { /* drain */ }
+                } catch (Throwable ignored) {}
+            });
+            drainer.setDaemon(true);
+            drainer.start();
             if (!p.waitFor(ROOT_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
                 p.destroyForcibly();
                 Log.w(TAG, "runRoot timeout, killed");
-            } else {
-                try { java.io.InputStream in = p.getInputStream();
-                    while (in.read() != -1) { /* drain */ }
-                } catch (Throwable ignored) {}
+                return false;
             }
+            drainer.join(500);
+            return p.exitValue() == 0;
         } catch (Throwable t) {
             Log.w(TAG, "ChannelAuth root fail: " + t);
+            return false;
         } finally {
             if (p != null) try { p.destroy(); } catch (Throwable ignored) {}
         }

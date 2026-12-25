@@ -89,7 +89,7 @@ final class ReplySender {
             return false;
         }
 
-        // 1) 非 QQ（微信等）：同样走 ACTION_REPLY_EXEC，带 notifId / notifTag 精确匹配，
+        // 1) 非 QQ：同样走 ACTION_REPLY_EXEC，带 notifId / notifTag 精确匹配，
         //    并等 SystemUI 的真实回执。v2.27 起不再用无回执的 SYSUI_SEND。
         //    SystemUI 侧对非 QQ 只走原生 RemoteInput，失败即返回 ERR，不会落内核。
         String st = ReplyProbe.requestSysuiReply(ctx, pkg, notifId, notifTag, convTitle, peerHint,
@@ -97,6 +97,11 @@ final class ReplySender {
         if (ReplyKeys.STATUS_OK_NATIVE.equals(st)) {
             Log.i(TAG, "reply via native RemoteInput ok pkg=" + pkg);
             return true;
+        }
+        // 回执超时/挂起判为结果未知：SystemUI 可能已发出，绝不回落本进程直投，避免重复发送。
+        if (ReplyKeys.STATUS_UNKNOWN.equals(st)) {
+            Log.w(TAG, "reply outcome unknown (timeout), skip local fallback to avoid duplicate pkg=" + pkg);
+            return false;
         }
 
         // 2) 本进程直投（仅在本进程真持有 PendingIntent 时才会命中，SystemUI 不可用时的兜底）

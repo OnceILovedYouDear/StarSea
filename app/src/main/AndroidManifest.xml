@@ -88,12 +88,12 @@
             android:value="true" />
         <meta-data
             android:name="xposeddescription"
-            android:value="给微信/QQ通知补 RemoteInput，让星河岛显示内联回复行而不是浮窗回复按钮" />
+            android:value="给 QQ 通知补 RemoteInput 并提供内核直发通道，让星河岛显示内联回复行" />
         <meta-data
             android:name="xposedminversion"
             android:value="82" />
 
-        <!-- LSPosed 默认 scope：只在 SystemUI 里跑补丁 -->
+        <!-- LSPosed 默认 scope：com.android.systemui（通知补丁与回复执行）与 com.tencent.mobileqq（内核发送与环境伪装） -->
         <meta-data
             android:name="xposedscope"
             android:resource="@array/xposed_scope" />

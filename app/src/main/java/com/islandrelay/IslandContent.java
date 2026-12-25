@@ -1,9 +1,6 @@
 package com.islandrelay;
 
 import android.app.Notification;
-import android.os.Bundle;
-import android.os.Handler;
-import android.os.Looper;
 import android.util.Log;
 
 import java.util.ArrayList;
@@ -43,10 +40,13 @@ public final class IslandContent {
     static final String ACT_READ = "read";
     static final String ACT_DISMISS = "dismiss";
 
+    /** 未入岛回复暂存上限与过期时间（防通知未到达导致永久内存泄漏）。 */
+    static final int MAX_PENDING_REPLIES = 16;
+    static final long PENDING_REPLY_TTL_MS = 60_000L;
+
     private static IslandContent sInstance;
 
     private final IslandBridge bridge;
-    private final Handler main = new Handler(Looper.getMainLooper());
 
     /** activityId → 条目，按插入序，最旧在头部。 */
     private final LinkedHashMap<String, Item> items =
@@ -148,18 +148,10 @@ public final class IslandContent {
         // 这样可以避免每条通知都触发一次内核查询与 QQ 解冻。
 
         // 如果回复先于通知 ingest 到达（app 刚启动/NLS 晚到），现在补发
-        String pending = pendingReplies.remove(activityId);
+        PendingReply pending = pendingReplies.poll(activityId, System.currentTimeMillis());
         if (pending != null) {
-            String[] parts = pending.split("\u0000", -1);
-            String pText = parts.length > 0 ? parts[0] : pending;
-            String pConv = parts.length > 1 ? parts[1] : null;
-            String pHint = parts.length > 2 ? parts[2] : null;
-            int pChat = 0;
-            if (parts.length > 3) {
-                try { pChat = Integer.parseInt(parts[3]); } catch (Throwable ignored) {}
-            }
             Log.i(TAG, "replay pending reply " + activityId);
-            onSubmit(activityId, pText, pConv, pHint, pChat);
+            onSubmit(activityId, pending.text, pending.conv, pending.hint, pending.chatTypeHint);
         }
     }
 
@@ -222,8 +214,76 @@ public final class IslandContent {
     /** 正在发送中的 activityId，防止重复点击/重放导致同一回复发多次。 */
     private final java.util.Set<String> inflight = new java.util.HashSet<>();
 
-    /** 回复先于通知 ingest 到达时暂存，ingest 后补发。 */
-    private final LinkedHashMap<String, String> pendingReplies = new LinkedHashMap<>();
+    /** 回复先于通知 ingest 到达时的独立包装对象（替代 \u0000 字符串拼接）。 */
+    static final class PendingReply {
+        final String text;
+        final String conv;
+        final String hint;
+        final int chatTypeHint;
+        final long createdAt;
+
+        PendingReply(String text, String conv, String hint, int chatTypeHint, long createdAt) {
+            this.text = text;
+            this.conv = conv;
+            this.hint = hint;
+            this.chatTypeHint = chatTypeHint;
+            this.createdAt = createdAt;
+        }
+    }
+
+    /** 带容量上限与 TTL 的暂存回复队列（纯逻辑实现，便于单测）。 */
+    static final class PendingReplyQueue {
+        private final int maxEntries;
+        private final long ttlMs;
+        private final LinkedHashMap<String, PendingReply> entries = new LinkedHashMap<>();
+
+        PendingReplyQueue(int maxEntries, long ttlMs) {
+            this.maxEntries = maxEntries;
+            this.ttlMs = ttlMs;
+        }
+
+        void put(String activityId, PendingReply reply, long now) {
+            if (activityId == null || reply == null) return;
+            pruneExpired(now);
+            entries.remove(activityId);
+            while (entries.size() >= maxEntries) {
+                Iterator<String> it = entries.keySet().iterator();
+                if (!it.hasNext()) break;
+                it.next();
+                it.remove();
+            }
+            entries.put(activityId, reply);
+        }
+
+        PendingReply poll(String activityId, long now) {
+            if (activityId == null) return null;
+            pruneExpired(now);
+            PendingReply r = entries.remove(activityId);
+            if (r == null || isExpired(r, now)) return null;
+            return r;
+        }
+
+        int size() {
+            return entries.size();
+        }
+
+        private void pruneExpired(long now) {
+            Iterator<Map.Entry<String, PendingReply>> it = entries.entrySet().iterator();
+            while (it.hasNext()) {
+                if (isExpired(it.next().getValue(), now)) {
+                    it.remove();
+                }
+            }
+        }
+
+        private boolean isExpired(PendingReply r, long now) {
+            return now - r.createdAt > ttlMs;
+        }
+    }
+
+    /** 回复先于通知 ingest 到达时暂存，带容量上限（16）与 TTL（60s），ingest 后补发。 */
+    private final PendingReplyQueue pendingReplies =
+            new PendingReplyQueue(MAX_PENDING_REPLIES, PENDING_REPLY_TTL_MS);
 
     /** 回复面板提交了文字。 */
     public void onSubmit(String activityId, String text) {
@@ -242,8 +302,9 @@ public final class IslandContent {
             it = items.get(activityId);
             if (it == null) {
                 if (text != null && !text.trim().isEmpty()) {
-                    pendingReplies.put(activityId, text.trim() + "\u0000" + (conv == null ? "" : conv)
-                            + "\u0000" + (hint == null ? "" : hint) + "\u0000" + chatTypeHint);
+                    long now = System.currentTimeMillis();
+                    pendingReplies.put(activityId,
+                            new PendingReply(text.trim(), conv, hint, chatTypeHint, now), now);
                     Log.i(TAG, "submit queued (no item yet) " + activityId);
                 }
                 return;
@@ -267,8 +328,9 @@ public final class IslandContent {
         Log.i(TAG, "submit target=" + activityId + " convLen=" + (useConv == null ? 0 : useConv.length())
                 + " hintLen=" + (useHint == null ? 0 : useHint.length())
                 + " chatType=" + useChatType + " textLen=" + t.length());
-        // 投递可能要走 root shell（多条命令，累计几秒），不能在主线程跑
-        bridge.bg().post(() -> {
+        // 投递可能要走跨进程等待/root shell，提交到有界并发回复线程池，
+        // 避免单条回复超时队头阻塞其他会话。
+        boolean accepted = bridge.postReply(() -> {
             boolean ok = false;
             try {
                 String resolvedUid = null;
@@ -298,6 +360,12 @@ public final class IslandContent {
                 }
             }
         });
+        if (!accepted) {
+            bridge.showResult(it, false, t);
+            synchronized (this) {
+                inflight.remove(activityId);
+            }
+        }
     }
 
     // ───────────────────── 查询 / 生命周期 ─────────────────────

@@ -7,7 +7,7 @@
 | 项 | 值 |
 |---|---|
 | 包名 | `com.islandrelay` |
-| 当前版本 | **v2.29**（versionCode 32） |
+| 当前版本 | **v2.30**（versionCode 33） |
 | 运行环境 | Android 15+ / ColorOS（依赖 Hans 冻结行为）/ KernelSU + LSPosed 2.2.2 |
 | 网络权限 | **不申请** `INTERNET`（应用进程不联网） |
 | 支持范围 | **仅 QQ**；微信原生不带 `RemoteInput` 且无内核通道，暂不支持（见「已知限制」） |
@@ -16,9 +16,9 @@
 
 | 项 | 状态 |
 |---|---|
-| 真机回归（v2.28，192.168.1.70） | 22 项全通过，0 已知缺陷 |
-| 单元测试 | 11 项通过 |
-| Lint | 0 errors / 57 warnings |
+| 真机回归 | v2.30 装机端到端回归通过（ColorOS / Android 15+，覆盖通道鉴权/稳态零写盘/看门狗/EnvSpoof/零特征残留） |
+| 单元测试 | 50/50 通过（8 个纯 JVM 测试类，0 fail / 0 err / 0 skip） |
+| Lint | 0 errors / 56 warnings（`abortOnError = true`） |
 | CI | 通过（含 R8 release 构建门） |
 | REQ 协议 | 8 字段：op / chatType / peer / b64 / hint / uid / resolvedType / notifId |
 
@@ -93,9 +93,12 @@ ColorOS 自己的「浮窗回复」action 的 creator 也是 `com.android.system
 | `app/proguard-rules.pro` | R8：去整包 keep、包扁平化、release 日志抑制 |
 | `.github/workflows/ci.yml` | CI：单测 + Lint + R8 release 构建门 |
 
-依赖（`app/libs/`，随仓库提供）：`astraisland-sdk-0.1.3.aar`、`libxposed-api-102.jar`、`libxposed-interface-102.jar`。
+依赖（`app/libs/`，随仓库提供），均不受 StarSea 专有许可条款覆盖，各自遵循上游协议与版权声明：
 
-> 这三个是**闭源第三方二进制**，随仓库提供仅供作者构建使用；它们**不受本项目 LICENSE 覆盖**，各自的权利仍归其所有者。第三方不得使用它们构建或分发本项目。
+- `astraisland-sdk-0.1.3.aar`（AstraIsland SDK）：采用 **PolyForm Noncommercial License 1.0.0**（<https://polyformproject.org/licenses/noncommercial/1.0.0>），仅限非商业用途；保留上游声明 `Required Notice: Copyright 2026 MuYuanXing / AstraIsland`。
+- `libxposed-api-102.jar`、`libxposed-interface-102.jar`：源自开源项目 **`io.github.libxposed`**（<https://github.com/libxposed/libxposed>），采用 **Apache License 2.0**（<https://www.apache.org/licenses/LICENSE-2.0>）。
+
+> 上述第三方组件随仓库提供用于官方构建，其上游许可与 notices 原样保留；StarSea 本体源码与产物的专有使用限制仍以 [LICENSE](LICENSE) 为准。
 
 ## 构建（仅限作者）
 
@@ -116,10 +119,10 @@ sdkmanager --install "platform-tools" "platforms;android-35" "build-tools;35.0.0
 
 ### 构建注意事项
 
-- **签名固定**：`release` 构建一律使用项目内置签名配置，**不提供任何自签名或外部密钥入口**。
+- **签名说明**：作者官方发布通过受控环境变量（`STARSEA_STORE_FILE` 等）或本地 `keystore.properties` 注入正式 release 密钥（未配置时回退默认签名以兼容 CI 门禁）；本项目 LICENSE 不允许第三方构建或重新签名。
 - **`assembleRelease` 是必需步骤**，不是可选项。`-repackageclasses` 与 `-allowaccessmodification` 引发的反射入口冲突只在 R8 阶段暴露，缺这一步只能等装机后才发现。CI 已把它设为门禁。
 - **依赖源顺序**：官方源（`google` / `mavenCentral` / `gradlePluginPortal`）在前，aliyun 镜像只作加速兜底。Gradle 对某仓库返回硬错误时会**整个禁用该仓库**，若镜像排在首位，一次 502 就会让构建死掉且后面的可用源根本不会被尝试。
-- **release 包日志全静默**（`-assumenosideeffects android.util.Log`）。排障只能用 debug 包，或凭 `mapping-release.txt` 还原崩溃栈。这是换取「QQ 读不到我们日志」的代价——应用无需任何权限即可读自己 UID 的 logcat。
+- **release 包日志全静默**：除 R8 `-assumenosideeffects android.util.Log` 外，`IslandRelayModule` 的 `XposedModule.log` 与 `describeActions` 诊断逻辑均已加 `BuildConfig.DEBUG` 门禁，release DEX 调试字符串 0 残留、LSPosed 模块日志 0 输出。排障只能用 debug 包，或凭 `mapping-release.txt` 还原崩溃栈。这是换取「QQ 读不到我们日志」的代价——应用无需任何权限即可读自己 UID 的 logcat。
 
 ## 安装与启用
 
@@ -133,7 +136,7 @@ sdkmanager --install "platform-tools" "platforms;android-35" "build-tools;35.0.0
 ```bash
 adb shell su -M -c "kill $(pidof lspd); sleep 2"
 adb pull /data/adb/lspd/config/modules_config.db /tmp/mc.db
-# 用 sqlite3 更新 apk_path 后推送回来（见下方脚本）
+# 用 sqlite3 更新 apk_path 并做 WAL checkpoint 后推送回来
 adb push /tmp/mc.db /data/local/tmp/mc.db
 adb shell su -M -c "cat /data/local/tmp/mc.db > /data/adb/lspd/config/modules_config.db"
 adb shell su -M -c "rm -f /data/adb/lspd/config/modules_config.db-wal /data/adb/lspd/config/modules_config.db-shm"
@@ -151,17 +154,21 @@ adb shell su -M -c "cat /data/user/0/com.tencent.mobileqq/files/.ilr_t"
 adb shell "su -c 'printf \"AUTH\\t<TOKEN>\\nPING\\n\" | timeout 5 nc -w 3 127.0.0.1 47721'"
 # 期望：OK authed 然后 OK pong
 
-# 3) 补丁是否在 SystemUI 生效（仅 debug 包打印）
+# 3) 未认证连接静默断开校验
+adb shell "su -c 'printf \"PING\\n\" | timeout 3 nc -w 2 127.0.0.1 47721'"
+# 期望：0 字节输出（静默断开，不暴露协议指纹）
+
+# 4) 补丁是否在 SystemUI 生效（仅 debug 包打印）
 adb shell "logcat -d | grep -aE 'READ com.tencent|patched'"
 
-# 4) 是否有残留特征（release 期望 0）
+# 5) 是否有残留特征（release 期望 0）
 adb shell "logcat -d | grep -acE 'IslandQQSend|IslandRelay|com.islandrelay.qqsend'"
 ```
 
 常见问题：
 
-- **回复不到 QQ**：依次查 ①`.ilr_t` 存在且为 44 字符；②`PING` 返回 `OK authed`；③LSPosed 作用域含 `com.android.systemui`；④QQ 是否被 Hans 冻结（看门狗脚本里的 `QQ_UID` 必须是真实 uid，不能是 0）。
-- **回复显示「可能未送达」**：说明回执超时（`STATUS_UNKNOWN`）。这是刻意设计——宁可不发也不重复发。让 QQ 到前台重试。
+- **回复不到 QQ**：依次查 ①`.ilr_t` 存在且为 44 字符；②`PING` 返回 `OK authed`；③LSPosed 作用域含 `com.android.systemui` 与 `com.tencent.mobileqq`；④QQ 是否被 Hans 冻结（看门狗脚本里的 `QQ_UID` 必须是真实 uid，不能是空或 0）。
+- **回复显示「回复可能未送达，请检查后重试」**：说明回执超时（`STATUS_UNKNOWN`）或投递失败。超时按「结果未知」处理，QQ 与非 QQ 路径均不再补发，宁可提示重试也不重复发。让 QQ 到前台重试。
 - **星流被清理后拉不起**：确认 `/data/adb/service.d/01-islandrelay-watchdog.sh` 存在且有执行权限。
 - **通知无内联输入行**：确认 LSPosed 作用域含 `com.android.systemui` 且模块已加载。
 
@@ -169,7 +176,8 @@ adb shell "logcat -d | grep -acE 'IslandQQSend|IslandRelay|com.islandrelay.qqsen
 
 | 版本 | 版本码 | 关键变更 | APK | SHA-256 前缀 |
 |---|---|---|---|---|
-| **v2.29** | 32 | 许可收紧：明确禁止第三方构建与重新签名；签名固定为项目密钥，移除自签名入口 | 580,326 B | `82ef9f43` |
+| **v2.30** | 33 | `CommandServer` 行长上限防 OOM 与静默拒未认证；`Sender` 等待 `IOperateCallback` 并去模糊匹配；`NotifIntentStore` 并发防串话与防泄漏；`RecentProbe` 线程安全与群聊直锁；`EnvSpoof` 移除 `init.svc.*` 通配误杀/路径规范化/带参 `listFiles`；`IslandRelayModule` release 日志彻底静默/LRU 缓存防污染/有界线程池/去 NMS 死代码；非 QQ 补齐 `STATUS_UNKNOWN` 防重；`ChannelAuth` 稳态零写盘；看门狗四项加固；4 线程并发回复池与有界暂存队列；修正第三方许可并预留作者专用正式签名入口 | 573,230 B | `cfc52559` |
+| v2.29 | 32 | 许可收紧：明确禁止第三方构建与重新签名；签名固定为项目密钥，移除自签名入口 | 580,326 B | `82ef9f43` |
 | v2.28 | 31 | 回执丢失判为 UNKNOWN，不再补发内核（修复重复发送） | 580,326 B | `1295faff` |
 | v2.27 | 30 | REQ 补第 8 字段 notifId；通知 id 复用加标题校验；非 QQ 接入精确通道；看门狗 boot 等待移出循环 | 580,290 B | `b30ea828` |
 | v2.26 | 29 | 修复跨会话发错人（notifId 透传 + IM 禁 latest 回退）；恢复 peer 身份解析；封堵导出组件后门；release 日志抑制 | 579,826 B | `a047831d` |
@@ -189,16 +197,17 @@ adb shell "logcat -d | grep -acE 'IslandQQSend|IslandRelay|com.islandrelay.qqsen
 | Native 层 readdir | 未覆盖 | Java 层隐藏对 libc `opendir/readdir` 无效。要拦需要 inline hook 或 ptrace，属 native 注入，超出 LSPosed Java hook 范围 |
 | /data 目录枚举 | 已收敛 | 现仅清 `/data`、`/data/adb`、`/data/local`、`/data/local/tmp`、`/data/magisk`、`/data/lspd`；QQ 自身 `/data/app` 不再被误清空 |
 | SEND_ON_MAIN | 默认关闭 | 切主线程发包可让栈顶落在 `ActivityThread.main`，但真实 QQ 也在非主线程发包，且主线程阻塞往返有 ANR 风险，需实测后再定 |
+| 含冒号会话标题 | 已知行为 | `ReplyKeys.normalizeTitle` 会按首个中/英文冒号截断前缀以兼容 QQ「发送者：内容」形态；若联系人/群名自身包含冒号，将依赖 `NotifIntentStore` / `peerHint` 精确匹配 |
 | 其他 ROM | 未验证 | 依赖 ColorOS 的 `cmd activity unfreeze` 与 Hans 冻结行为 |
 
 ## 安全模型
 
 本项目需要 root + LSPosed 并 hook SystemUI/QQ，**实际权限远高于普通联网应用**。
 
-- **本地回环鉴权**：每条连接首行必须 `AUTH` + TAB + token，token 为 32 字节随机数，由 app 私有存储生成、经 root 写入 QQ 私有目录（仅 QQ uid 可读）。未认证连接直接拒绝。
+- **本地回环鉴权**：每条连接首行必须 `AUTH` + TAB + token，token 为 32 字节随机数，由 app 私有存储生成、经 root 写入 QQ 私有目录（仅 QQ uid 可读）。未认证连接或未配置 token 时 0 字节静默断开（不暴露协议指纹），单行请求强制 64 KiB 上限防本地 OOM。
 - **端口顺延**：`.ilr_p` 记录实际端口（47721 被占用时顺延 47722–47724），客户端优先读该文件；同时校验对端为本机回环。
 - **导出组件保护**：`SetupActivity` 的 `cmd=send/dump` 等调试入口在 release 直接短路；`ReplyResultReceiver` 强制校验 `auth_token`；`XposedProvider` 仅接受 uid 0/1000/本应用。
-- **日志抑制**：release 包 `android.util.Log` 全部被 R8 移除，不止是改 tag——应用无需权限即可读自己 UID 的 logcat。
+- **日志抑制**：release 包中 `android.util.Log` 由 R8 移除，`IslandRelayModule` 的 `XposedModule.log` 与诊断逻辑亦经 `BuildConfig.DEBUG` 门禁剥离，不止是改 tag——应用无需权限即可读自己 UID 的 logcat。
 
 ## 许可
 
