@@ -22,7 +22,7 @@ final class SendProbe {
                     false, Sender.loaderPub());
             sb.append("IFACE ").append(iface.getName()).append('\n');
             for (Method m : iface.getMethods()) {
-                String n = m.getName().toLowerCase();
+                String n = m.getName().toLowerCase(java.util.Locale.ROOT);
                 if (!(n.contains("send") || n.contains("generate") || n.contains("unique"))) continue;
                 sb.append("  ").append(m.getName()).append('(');
                 Class<?>[] pt = m.getParameterTypes();
@@ -51,7 +51,7 @@ final class SendProbe {
             sb.append("MSG ").append(ms.getClass().getName()).append('\n');
             for (Method m : ms.getClass().getMethods()) {
                 if (m.getDeclaringClass() == Object.class) continue;
-                String n = m.getName().toLowerCase();
+                String n = m.getName().toLowerCase(java.util.Locale.ROOT);
                 if (!(n.contains("generate") || n.contains("unique") || n.contains("msgid"))) continue;
                 sb.append("  ").append(m.getName()).append('(');
                 Class<?>[] pt = m.getParameterTypes();

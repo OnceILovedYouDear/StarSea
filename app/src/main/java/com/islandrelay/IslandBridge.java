@@ -238,29 +238,29 @@ public final class IslandBridge {
         });
     }
 
-    /** 回复结果卡片，1.5 秒后收起。 */
-    void showResult(final IslandContent.Item it, final boolean ok, final String text) {
+    /** 回复结果卡片，1.5 秒后收起（读取不可变快照，避免异步线程访问可变 Item 字段）。 */
+    void showResult(final IslandContent.SubmitSnapshot snap, final boolean ok, final String text) {
         if (!OWN_CARD_ENABLED) return;
-        if (client == null) return;
+        if (client == null || snap == null) return;
         bg.post(() -> {
             try {
-                Capsule cap = new Capsule.Builder(appIcon(it.pkg))
-                        .setLabel(it.appLabel)
+                Capsule cap = new Capsule.Builder(appIcon(snap.pkg))
+                        .setLabel(snap.appLabel)
                         .setTrailing(CapsuleTrailing.text(ok ? "已发出" : "未送达"))
                         .build();
                 MessageCard card = new MessageCard.Builder(
-                        it.title,
+                        snap.title,
                         ok ? "已发出：" + IslandContent.shorten(text, 60)
                            : "回复可能未送达，请检查后重试")
                         .build();
-                client.update(new IslandActivity.Builder(it.activityId, cap, card)
-                        .setOwnNotification(it.notifId, it.notifTag)
+                client.update(new IslandActivity.Builder(snap.activityId, cap, card)
+                        .setOwnNotification(snap.notifId, snap.notifTag)
                         .setAccentColor(ACCENT)
                         .build());
             } catch (Throwable t) {
                 Log.w(TAG, "result card fail", t);
             }
-            bg.postDelayed(() -> end(it.activityId), 1500);
+            bg.postDelayed(() -> end(snap.activityId), 1500);
         });
     }
 

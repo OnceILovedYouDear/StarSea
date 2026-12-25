@@ -1,11 +1,9 @@
 package com.islandrelay.qqsend;
 
-import android.util.Log;
-
-import java.lang.reflect.Field;
 import java.lang.reflect.Method;
-import java.lang.reflect.Modifier;
-import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 
 /**
  * 自省器：把 QQ 内部的真实结构打印出来。
@@ -20,7 +18,6 @@ import java.util.ArrayList;
  */
 public final class Dumper {
 
-    private static final String TAG = "IslandQQSend";
     private static final int MAX_ITEMS = 8;
 
     private Dumper() {}
@@ -175,6 +172,85 @@ public final class Dumper {
                 sb.append("  ").append(m.getName()).append(" !! ")
                   .append(t.getClass().getSimpleName()).append('\n');
             }
+        }
+        return sb.toString();
+    }
+
+    /** 诊断：输出重名条目及样例条目的原始 getter 值（v2.31 从 RecentProbe 迁入 src/debug）。 */
+    static String dumpRecentEntries() {
+        List<RecentProbe.Entry> all = RecentProbe.fetch();
+        Map<String, Integer> nameCounts = new HashMap<>();
+        for (RecentProbe.Entry e : all) {
+            if (e.peerName != null && !e.peerName.isEmpty()) {
+                Integer c = nameCounts.get(e.peerName);
+                nameCounts.put(e.peerName, c == null ? 1 : c + 1);
+            }
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.append("count=").append(all.size()).append('\n');
+        int matched = 0;
+        for (RecentProbe.Entry e : all) {
+            Integer c = e.peerName == null ? null : nameCounts.get(e.peerName);
+            if (c != null && c > 1) {
+                sb.append("DUP chatType=").append(e.chatType)
+                  .append(" contactId=").append(e.contactId)
+                  .append(" peerUid=").append(e.peerUid)
+                  .append(" id=").append(e.id)
+                  .append(" lastTime=").append(e.lastTime)
+                  .append(" sendNick=").append(e.sendNick)
+                  .append(" peerName=").append(e.peerName).append('\n');
+                matched++;
+            }
+        }
+        if (matched == 0) {
+            int limit = Math.min(3, all.size());
+            for (int i = 0; i < limit; i++) {
+                RecentProbe.Entry e = all.get(i);
+                sb.append("SAMPLE chatType=").append(e.chatType)
+                  .append(" contactId=").append(e.contactId)
+                  .append(" peerUid=").append(e.peerUid)
+                  .append(" id=").append(e.id)
+                  .append(" lastTime=").append(e.lastTime)
+                  .append(" sendNick=").append(e.sendNick)
+                  .append(" peerName=").append(e.peerName).append('\n');
+            }
+        }
+        int shown = 0;
+        for (Object raw : RecentProbe.fetchRaw()) {
+            if (shown >= 5) break;
+            String pn = RecentProbe.strOf(raw, "getPeerName");
+            String rm = RecentProbe.strOf(raw, "getRemark");
+            Integer c = pn == null ? null : nameCounts.get(pn);
+            boolean isDup = c != null && c > 1;
+            if (isDup || (rm != null && !rm.isEmpty())) {
+                sb.append("--- RAW #").append(shown++).append(" peerName=").append(pn)
+                  .append(" remark=").append(rm).append(" ---\n");
+                sb.append(getters(raw));
+            }
+        }
+        Object complete = RecentProbe.lastComplete();
+        if (complete != null) {
+            sb.append("--- COMPLETE ").append(complete.getClass().getName()).append(" ---\n");
+            sb.append(getters(complete));
+        }
+        return sb.toString();
+    }
+
+    /** 最近会话快照文本（SNAP 命令用，v2.31 从 RecentProbe 迁入 src/debug）。 */
+    static String dumpRecentSnapshot() {
+        StringBuilder sb = new StringBuilder();
+        List<RecentProbe.Entry> all = RecentProbe.fetch();
+        sb.append("count=").append(all.size()).append('\n');
+        int i = 0;
+        for (RecentProbe.Entry e : all) {
+            sb.append('#').append(i++).append(" chatType=").append(e.chatType)
+              .append(" contactId=").append(e.contactId)
+              .append(" peerUid=").append(e.peerUid)
+              .append(" peerUin=").append(e.peerUin)
+              .append(" id=").append(e.id)
+              .append(" lastTime=").append(e.lastTime)
+              .append(" msgUid=").append(e.msgUid)
+              .append(" peerName=").append(e.peerName).append('\n');
         }
         return sb.toString();
     }

@@ -51,11 +51,9 @@ public final class QQEntry {
     }
 
     private static String hostProcess() {
-        try {
-            java.io.FileInputStream in = new java.io.FileInputStream("/proc/self/cmdline");
+        try (java.io.FileInputStream in = new java.io.FileInputStream("/proc/self/cmdline")) {
             byte[] buf = new byte[128];
             int n = in.read(buf);
-            in.close();
             if (n <= 0) return "?";
             StringBuilder sb = new StringBuilder();
             for (int i = 0; i < n; i++) {

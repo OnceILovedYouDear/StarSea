@@ -15,6 +15,7 @@ import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.Base64;
 
 /**
  * CommandServer 纯 JVM 协议与安全单测：
@@ -179,5 +180,92 @@ public class CommandServerProtocolTest {
             assertTrue(ss.getInetAddress().isLoopbackAddress());
             assertTrue(ss.getLocalPort() > 0);
         }
+    }
+
+    @Test
+    public void handleReq_returnsUnknownOnCallbackTimeoutAndDistinguishesOkAndErr() {
+        assertEquals("OK\t12345", CommandServer.formatSendResult(12345L));
+        assertEquals("UNKNOWN\tcallback-timeout",
+                CommandServer.formatSendResult(Sender.RESULT_TIMEOUT_UNKNOWN));
+        assertEquals("ERR\tsend-failed", CommandServer.formatSendResult(-1L));
+        assertEquals("ERR\tsend-failed", CommandServer.formatSendResult(0L));
+
+        String b64Hello = Base64.getEncoder().encodeToString("你好".getBytes(StandardCharsets.UTF_8));
+
+        CommandServer.ReqExecutor timeoutExec = new CommandServer.ReqExecutor() {
+            @Override
+            public long sendDirect(int chatType, String peerUid, String text) {
+                return Sender.RESULT_TIMEOUT_UNKNOWN;
+            }
+            @Override
+            public long sendByName(int chatType, String peer, String text, String hint,
+                                   int chatTypeHint, int notifId) {
+                return Sender.RESULT_TIMEOUT_UNKNOWN;
+            }
+        };
+
+        // 按会话名发送超时 -> UNKNOWN\tcallback-timeout
+        assertEquals("UNKNOWN\tcallback-timeout", CommandServer.handleReq(
+                new String[]{"REQ", "1", "Alice", b64Hello, "", "", "", "512"}, timeoutExec));
+        // 直发超时 -> UNKNOWN\tcallback-timeout
+        assertEquals("UNKNOWN\tcallback-timeout", CommandServer.handleReq(
+                new String[]{"REQ", "1", "Alice", b64Hello, "", "u_alice123", "1", "512"}, timeoutExec));
+
+        CommandServer.ReqExecutor okExec = new CommandServer.ReqExecutor() {
+            @Override
+            public long sendDirect(int chatType, String peerUid, String text) {
+                return 99887766L;
+            }
+            @Override
+            public long sendByName(int chatType, String peer, String text, String hint,
+                                   int chatTypeHint, int notifId) {
+                return -1L;
+            }
+        };
+        assertEquals("OK\t99887766", CommandServer.handleReq(
+                new String[]{"REQ", "1", "Alice", b64Hello, "", "u_alice123", "1"}, okExec));
+        assertEquals("ERR\tsend-failed", CommandServer.handleReq(
+                new String[]{"REQ", "1", "Alice", b64Hello}, okExec));
+    }
+
+    @Test
+    public void handleTop_rejectsMissingOrInvalidPeerUidWithoutContactIdFallback() {
+        RecentProbe.Entry missingUid = new RecentProbe.Entry();
+        missingUid.chatType = 1;
+        missingUid.peerUid = "";
+        missingUid.contactId = "7691986644378007625";
+        missingUid.lastTime = 1700000000000L;
+
+        assertEquals("ERR\tno-match",
+                CommandServer.formatTopResult(new RecentProbe.TopResult(missingUid, true)));
+        assertEquals("ERR\tno-match", CommandServer.handleTop(
+                new String[]{"TOP", "Alice", "1700000000000"},
+                (title, postedAt, text, notifId) -> new RecentProbe.TopResult(missingUid, true)));
+
+        // 私聊 peerUid 为裸数字（非法）同样拒绝
+        RecentProbe.Entry badPrivateUid = new RecentProbe.Entry();
+        badPrivateUid.chatType = 1;
+        badPrivateUid.peerUid = "7691986644378007625";
+        badPrivateUid.contactId = "7691986644378007625";
+        assertEquals("ERR\tno-match",
+                CommandServer.formatTopResult(new RecentProbe.TopResult(badPrivateUid, true)));
+
+        // 合法私聊 peerUid 正常返回
+        RecentProbe.Entry validPrivate = new RecentProbe.Entry();
+        validPrivate.chatType = 1;
+        validPrivate.peerUid = "u_alice12345";
+        validPrivate.contactId = "7691986644378007625";
+        validPrivate.lastTime = 1700000000000L;
+        assertEquals("OK\t1\tu_alice12345\t7691986644378007625\t1700000000000\t1",
+                CommandServer.formatTopResult(new RecentProbe.TopResult(validPrivate, true)));
+    }
+
+    @Test
+    public void dynamicUserPaths_matchUserZeroAndMultiUser() {
+        assertEquals("/data/user/0/com.tencent.mobileqq/files", CommandServer.qqFilesDir(0));
+        assertEquals("/data/user/10/com.tencent.mobileqq/files", CommandServer.qqFilesDir(10));
+        assertEquals("/data/user/0/com.tencent.mobileqq/files", CommandServer.qqFilesDir(-5));
+        assertEquals("/data/user/0/com.tencent.mobileqq/files/.ilr_t", CommandServer.tokenFile());
+        assertEquals("/data/user/0/com.tencent.mobileqq/files/.ilr_p", CommandServer.portFile());
     }
 }

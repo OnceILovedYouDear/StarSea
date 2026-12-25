@@ -6,6 +6,8 @@ import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Intent;
+import android.content.pm.ServiceInfo;
+import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
@@ -51,10 +53,18 @@ public final class KeepAlive extends Service {
     static final String PROBE_TAG = "starprobe";
 
     private static final long SWEEP_MS = 20_000L;
+    /** 满足 Android 14/15+ FGS 契约后延迟撤除前台通知的时间窗口（毫秒）。 */
+    private static final long STOP_FG_DELAY_MS = 300L;
 
     private Handler ui;
+    private boolean channelCreated;
     /** 通道同步专用单线程：su 子进程等待是阻塞调用，不能放在主线程（v2.17）。 */
     private ExecutorService channelSync;
+    private final Runnable stopFgTask = () -> {
+        try {
+            stopForeground(STOP_FOREGROUND_REMOVE);
+        } catch (Throwable ignored) {}
+    };
     private final Runnable sweepTask = new Runnable() {
         @Override public void run() {
             try {
@@ -81,31 +91,8 @@ public final class KeepAlive extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
-        NotificationManager nm = getSystemService(NotificationManager.class);
-        if (nm != null) {
-            // IMPORTANCE_NONE：保留前台服务（保活），但通知中心不显示「岛中继」常驻通知。
-            // 用新频道 id，因为旧频道 relay_alive 已以 MIN 创建，Android 不允许应用再改低重要性。
-            try { nm.deleteNotificationChannel(OLD_CH); } catch (Throwable ignored) {}
-            NotificationChannel c = new NotificationChannel(CH, "StarSea 运行中",
-                    NotificationManager.IMPORTANCE_NONE);
-            c.setShowBadge(false);
-            c.setLockscreenVisibility(Notification.VISIBILITY_SECRET);
-            nm.createNotificationChannel(c);
-        }
-        Notification n = new Notification.Builder(this, CH)
-                .setContentTitle("StarSea")
-                .setContentText("通知中继运行中")
-                .setSmallIcon(android.R.drawable.stat_notify_chat)
-                .setOngoing(true)
-                .setPriority(Notification.PRIORITY_MIN)
-                .build();
-        startForeground(ID, n);
-        // 前台服务必须给一个通知，但 ColorOS 会把 IMPORTANCE_NONE 的 FGS 频道钳到 LOW 仍显示。
-        // 调 startForeground 后立刻 stopForeground(REMOVE) 撤掉通知；进程保活由 root 看门狗
-        // （oom_score_adj -900 / cgroup.freeze=0 / 被杀拉回）与 NLS 绑定负责。
-        try {
-            stopForeground(STOP_FOREGROUND_REMOVE);
-        } catch (Throwable ignored) {}
+        ui = new Handler(Looper.getMainLooper());
+        enterForegroundBriefly();
 
         // 预热桥，避免第一条消息时才连星河岛
         IslandBridge.get(this);
@@ -122,21 +109,73 @@ public final class KeepAlive extends Service {
             t.setDaemon(true);
             return t;
         });
-        ui = new Handler(Looper.getMainLooper());
         ui.postDelayed(sweepTask, SWEEP_MS);
+    }
+
+    private void ensureAliveChannel() {
+        if (channelCreated) return;
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        if (nm != null) {
+            // IMPORTANCE_NONE：保留前台服务（保活），但通知中心不显示「岛中继」常驻通知。
+            // 用新频道 id，因为旧频道 relay_alive 已以 MIN 创建，Android 不允许应用再改低重要性。
+            try { nm.deleteNotificationChannel(OLD_CH); } catch (Throwable ignored) {}
+            NotificationChannel c = new NotificationChannel(CH, "StarSea 运行中",
+                    NotificationManager.IMPORTANCE_NONE);
+            c.setShowBadge(false);
+            c.setLockscreenVisibility(Notification.VISIBILITY_SECRET);
+            nm.createNotificationChannel(c);
+            channelCreated = true;
+        }
+    }
+
+    private Notification buildAliveNotification() {
+        ensureAliveChannel();
+        return new Notification.Builder(this, CH)
+                .setContentTitle("StarSea")
+                .setContentText("通知中继运行中")
+                .setSmallIcon(android.R.drawable.stat_notify_chat)
+                .setOngoing(true)
+                .build();
+    }
+
+    /**
+     * 每次 startForegroundService 触发 onCreate/onStartCommand 时都必须调用 startForeground，
+     * 否则 Android 14/15+ 会在 5s 后抛 ForegroundServiceDidNotStartInTimeException。
+     * 先进入前台满足系统 FGS 契约，再用可取消的延迟任务在 300ms 后撤掉通知，
+     * 避免 ColorOS 将 IMPORTANCE_NONE 的 FGS 频道钳到 LOW 长期滞留通知栏。
+     */
+    private void enterForegroundBriefly() {
+        if (ui == null) ui = new Handler(Looper.getMainLooper());
+        Notification n = buildAliveNotification();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForeground(ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+        } else {
+            startForeground(ID, n);
+        }
+        ui.removeCallbacks(stopFgTask);
+        ui.postDelayed(stopFgTask, STOP_FG_DELAY_MS);
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        enterForegroundBriefly();
         String a = intent == null ? null : intent.getAction();
+        if (ACTION_SWEEP.equals(a)) {
+            RelayListener.requestSweep();
+        } else if (BuildConfig.DEBUG) {
+            handleDebugAction(a, intent);
+        }
+        return START_STICKY;
+    }
+
+    private void handleDebugAction(String a, Intent intent) {
+        if (!BuildConfig.DEBUG || a == null) return;
         if (ACTION_TEST.equals(a)) {
             postTestNotification();
         } else if (ACTION_TEST_RI.equals(a)) {
             postTestNotificationWithRemoteInput();
         } else if (ACTION_PROBE.equals(a)) {
             postProbeNotification();
-        } else if (ACTION_SWEEP.equals(a)) {
-            RelayListener.requestSweep();
         } else if ("com.islandrelay.SELFTEST".equals(a)) {
             final String s = intent.getStringExtra("text");
             new Thread(() -> {
@@ -144,9 +183,10 @@ public final class KeepAlive extends Service {
                 Log.i(TAG, "selftest done ok=" + ok);
             }).start();
         } else if (ACTION_DUMP.equals(a)) {
-            String t = intent.getStringExtra("target");
-            String s = intent.getStringExtra("text");
-            ReplyProbe.dumpAndTry(this, t == null ? "com.tencent.mobileqq" : t, s);
+            final String t = intent.getStringExtra("target");
+            final String s = intent.getStringExtra("text");
+            final String target = t == null ? "com.tencent.mobileqq" : t;
+            new Thread(() -> ReplyProbe.dumpAndTry(this, target, s)).start();
         } else if (ACTION_SEND.equals(a)) {
             final String t = intent.getStringExtra("target");
             final String s = intent.getStringExtra("text");
@@ -165,7 +205,6 @@ public final class KeepAlive extends Service {
                         + " ok=" + ok + " textLen=" + (s == null ? 0 : s.length()));
             }).start();
         }
-        return START_STICKY;
     }
 
     /** 从岛内容缓存里按包名找最新一条（与真实路径同源，不依赖活动通知列表）。 */
@@ -269,13 +308,12 @@ public final class KeepAlive extends Service {
         c.setShowBadge(false);
         nm.createNotificationChannel(c);
 
-        int flags = PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_MUTABLE;
+        int flags = PendingIntent.FLAG_UPDATE_CURRENT
+                | (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S ? PendingIntent.FLAG_MUTABLE : 0);
         Intent result = new Intent(ReplyKeys.ACTION_REPLY_RESULT);
         result.setPackage(getPackageName());
         result.putExtra(ReplyKeys.EXTRA_PKG, "probe.remoteinput");
         result.putExtra(ReplyKeys.EXTRA_ID, 0x7E58);
-        String tok = ChannelAuth.get(this);
-        if (tok != null) result.putExtra("auth_token", tok);
         PendingIntent pi = PendingIntent.getBroadcast(this, 0x7E58, result, flags);
 
         android.app.RemoteInput ri = new android.app.RemoteInput.Builder(ReplyKeys.RESULT_KEY)
@@ -369,7 +407,10 @@ public final class KeepAlive extends Service {
 
     @Override
     public void onDestroy() {
-        if (ui != null) ui.removeCallbacks(sweepTask);
+        if (ui != null) {
+            ui.removeCallbacks(sweepTask);
+            ui.removeCallbacks(stopFgTask);
+        }
         if (channelSync != null) channelSync.shutdownNow();
         super.onDestroy();
     }

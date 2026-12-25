@@ -21,8 +21,10 @@
 -keep class io.github.libxposed.service.** { *; }
 -dontwarn io.github.libxposed.service.**
 
-# 保留 Kotlin 元数据与注解，避免 SDK 运行时反射异常
--keepattributes *Annotation*, Signature, InnerClasses, EnclosingMethod
+# 保留 Kotlin 元数据与注解，避免 SDK 运行时反射异常；
+# 同时保留行号表并将源文件名统一抹成 SourceFile，兼顾 mapping 精确 retrace 与不暴露真实文件名。
+-keepattributes *Annotation*, Signature, InnerClasses, EnclosingMethod, SourceFile, LineNumberTable
+-renamesourcefileattribute SourceFile
 -dontwarn kotlin.**
 -dontwarn kotlinx.**
 

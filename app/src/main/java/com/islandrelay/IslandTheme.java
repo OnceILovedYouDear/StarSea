@@ -8,18 +8,18 @@ import android.graphics.drawable.GradientDrawable;
 import android.util.Log;
 
 import java.io.BufferedReader;
+import java.io.Closeable;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.TimeUnit;
 
 /**
- * 从星流（AstraFlow）读取视觉参数，让我们的回复面板跟着星的风格走。
+ * 从星流（AstraFlow）读取视觉参数，让我们的回复面板跟着星流的风格走。
  *
- * 读两处：
- *   /data/data/com.astraflow.tool/shared_prefs/island_app.xml
- *     - feature_status_style   → 岛几何（圆角 / 挖孔 / 厚度）
- *   /data/data/com.astraflow.tool/shared_prefs/astraflow_ui.xml
- *     - 主题相关键
+ * 读两处（按当前 Android userId 动态拼路径）：
+ *   island_app.xml → feature_status_style（岛几何：圆角 / 挖孔 / 厚度）
+ *   astraflow_ui.xml → 主题相关键
  *
  * 需要 root 才能跨应用读；没有 root 时全部回落默认值，功能不降级。
  * 只读，不写、不注入星流进程。
@@ -27,11 +27,19 @@ import java.util.concurrent.TimeUnit;
 public final class IslandTheme {
 
     private static final String TAG = com.islandrelay.BuildConfig.DEBUG ? "IslandRelay" : "System";
-    private static final String HOST_DIR = "/data/data/com.astraflow.tool/shared_prefs/";
     private static final long READ_TIMEOUT_MS = 2000L;
 
     /** 星流岛默认强调色（与 AstraIsland 深色卡匹配）。 */
     private static final int DEFAULT_ACCENT = 0xFF0A84FF;
+
+    static String hostPrefsDir() {
+        return hostPrefsDir(ChannelAuth.currentUserId());
+    }
+
+    static String hostPrefsDir(int userId) {
+        return String.join("/", "", "data", "user", String.valueOf(Math.max(0, userId)),
+                "com.astraflow.tool", "shared_prefs", "");
+    }
 
     public final IslandGeometry geometry;
     public final int accentColor;
@@ -72,8 +80,7 @@ public final class IslandTheme {
     private static String readPrefKey(String file, String key) {
         Process p = null;
         try {
-            p = new ProcessBuilder("/system/bin/su", "-M", "-c", "cat " + HOST_DIR + file)
-                    .redirectErrorStream(true)
+            p = new ProcessBuilder("/system/bin/su", "-M", "-c", "cat " + hostPrefsDir() + file)
                     .start();
             final Process fp = p;
             final StringBuilder sb = new StringBuilder();
@@ -86,12 +93,23 @@ public final class IslandTheme {
             });
             reader.setDaemon(true);
             reader.start();
+
+            Thread errDrainer = new Thread(() -> {
+                try (InputStream err = fp.getErrorStream()) {
+                    byte[] buf = new byte[256];
+                    while (err.read(buf) != -1) { /* drain stderr */ }
+                } catch (Throwable ignored) {}
+            });
+            errDrainer.setDaemon(true);
+            errDrainer.start();
+
             if (!p.waitFor(READ_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
                 p.destroyForcibly();
                 Log.w(TAG, "readPrefKey timeout: " + file + "/" + key);
                 return null;
             }
             reader.join(300);
+            errDrainer.join(200);
             String xml = sb.toString();
             if (xml.isEmpty()) return null;
             return parseXmlString(xml, key);
@@ -99,8 +117,21 @@ public final class IslandTheme {
             Log.w(TAG, "readPrefKey " + file + "/" + key + " fail", t);
             return null;
         } finally {
-            if (p != null) try { p.destroy(); } catch (Throwable ignored) {}
+            if (p != null) {
+                closeQuietly(p.getOutputStream());
+                closeQuietly(p.getInputStream());
+                closeQuietly(p.getErrorStream());
+                try {
+                    if (p.isAlive()) p.destroyForcibly();
+                    else p.destroy();
+                } catch (Throwable ignored) {}
+            }
         }
+    }
+
+    private static void closeQuietly(Closeable c) {
+        if (c == null) return;
+        try { c.close(); } catch (Throwable ignored) {}
     }
 
     /** 从 Android SharedPreferences XML 中提取指定 string 键值（纯静态方法，便于单测）。 */
@@ -112,11 +143,13 @@ public final class IslandTheme {
         int s = i + open.length();
         int e = xml.indexOf("</string>", s);
         if (e < 0) return null;
+        // &amp; 必须最后解码，避免 &amp;lt; 被误二次解码为 <
         return xml.substring(s, e)
-                .replace("&amp;", "&")
                 .replace("&lt;", "<")
                 .replace("&gt;", ">")
-                .replace("&quot;", "\"");
+                .replace("&quot;", "\"")
+                .replace("&apos;", "'")
+                .replace("&amp;", "&");
     }
 
     // ───────────────────── 绘制用 ─────────────────────

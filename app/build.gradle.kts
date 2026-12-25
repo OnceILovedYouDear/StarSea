@@ -1,5 +1,6 @@
 import java.io.FileInputStream
 import java.util.Properties
+import org.gradle.api.GradleException
 
 plugins {
     id("com.android.application")
@@ -29,6 +30,9 @@ val hasReleaseKeystore = releaseStoreFileObj != null
         && releaseStorePassword != null
         && releaseKeyAlias != null
         && releaseKeyPassword != null
+val strictReleaseSigning = project.findProperty("strictReleaseSigning")
+    ?.toString()
+    ?.equals("true", ignoreCase = true) == true
 
 android {
     namespace = "com.islandrelay"
@@ -38,8 +42,8 @@ android {
         applicationId = "com.islandrelay"
         minSdk = 29
         targetSdk = 34
-        versionCode = 33
-        versionName = "2.30"
+        versionCode = 34
+        versionName = "2.31"
     }
 
     compileOptions {
@@ -67,16 +71,33 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            // 正式发布须配置作者专用 release keystore；未提供时回退 debug 签名以兼容 CI 与当前构建机。
+            vcsInfo {
+                include = false
+            }
+            // 正式发布须配置作者专用 release keystore（传 -PstrictReleaseSigning=true 强制阻断）；
+            // 默认未提供时回退 debug 签名并警告，以兼容 CI 与当前构建机覆盖升级。
             signingConfig = if (hasReleaseKeystore) {
                 signingConfigs.getByName("release")
+            } else if (strictReleaseSigning) {
+                throw GradleException(
+                    "strictReleaseSigning=true requires a valid release keystore via STARSEA_* env vars or keystore.properties."
+                )
             } else {
+                logger.warn(
+                    "StarSea: release keystore not configured; falling back to debug signing " +
+                        "(set STARSEA_* env vars or keystore.properties and pass -PstrictReleaseSigning=true for official releases)."
+                )
                 signingConfigs.getByName("debug")
             }
         }
     }
 
-    // v2.17：基线 lintDebug 为 0 errors / 49 warnings，开启 error 阻断；warning 不阻断。
+    dependenciesInfo {
+        includeInApk = false
+        includeInBundle = false
+    }
+
+    // 开启 error 阻断；warning 不阻断（CI 会在 lintDebug 后汇总输出 errors/warnings 计数以跟踪退化）。
     lint { abortOnError = true; warningsAsErrors = false }
 
     testOptions {
@@ -95,9 +116,9 @@ android {
 
 dependencies {
     implementation(files("libs/astraisland-sdk-0.1.3.aar"))
-    // astraisland-sdk-0.1.3.aar 由 Kotlin 编译（含 Companion / WhenMappings 字节码），
-    // 虽本项目 100% Java，但运行期必须带 kotlin-stdlib，否则 SDK 调用 NoClassDefFoundError。
-    implementation("org.jetbrains.kotlin:kotlin-stdlib:2.1.20")
+    // astraisland-sdk-0.1.3.aar 由 Kotlin 2.2.0 编译（含 Companion / WhenMappings 字节码），
+    // 虽本项目 100% Java，但运行期必须带同版本 kotlin-stdlib，否则 SDK 调用 NoClassDefFoundError 或 R8 元数据告警。
+    implementation("org.jetbrains.kotlin:kotlin-stdlib:2.2.0")
     compileOnly(files("libs/libxposed-api-102.jar"))
     implementation(files("libs/libxposed-interface-102.jar"))
     testImplementation("junit:junit:4.13.2")

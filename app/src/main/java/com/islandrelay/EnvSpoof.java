@@ -133,8 +133,9 @@ public final class EnvSpoof {
             "verifier_verify_adb_installs"));
 
     // ── 5. Root commands ──
-    private static final String[] ROOT_CMDS = {"su", "magisk", "ksu", "ksud", "supolicy", "resetprop",
-            "which su", "magiskd", "apatch", "apd", "susfs", "zygiskd", "frida-server"};
+    private static final Set<String> ROOT_CMD_SET = new HashSet<>(Arrays.asList(
+            "su", "magisk", "ksu", "ksud", "supolicy", "resetprop",
+            "magiskd", "apatch", "apd", "susfs", "zygiskd", "frida-server"));
 
     // ── 6. Turing map ──
     private static final String[] MAPS_HIDE_MARKERS = {
@@ -296,18 +297,11 @@ public final class EnvSpoof {
     };
 
     /**
-     * 本模块自身在设备上的通道文件落点（位于 QQ 私有 filesDir，SELinux 要求保留在此）。
+     * 本模块自身在设备上的通道目录模式（位于 QQ 私有 filesDir，兼容多用户 /data/user/<N>/）。
      */
-    private static final String[] OWN_PATHS = {
-            "/data/user/0/com.tencent.mobileqq/files/.ilr_t",
-            "/data/user/0/com.tencent.mobileqq/files/.ilr_p",
-            "/data/data/com.tencent.mobileqq/files/.ilr_t",
-            "/data/data/com.tencent.mobileqq/files/.ilr_p",
-            "/data/user/0/com.tencent.mobileqq/files/.islandrelay_token",
-            "/data/user/0/com.tencent.mobileqq/files/.islandrelay_port",
-            "/data/data/com.tencent.mobileqq/files/.islandrelay_token",
-            "/data/data/com.tencent.mobileqq/files/.islandrelay_port",
-    };
+    private static final String QQ_DATA_FILES_DIR = "/data/data/com.tencent.mobileqq/files";
+    private static final String DATA_USER_PREFIX = "/data/user/";
+    private static final String QQ_FILES_SUFFIX = "/com.tencent.mobileqq/files";
 
     /** 这些文件名的任何出现都对本进程不可见（覆盖 list/listFiles 的返回值）。 */
     private static final String[] OWN_NAMES = {
@@ -429,20 +423,23 @@ public final class EnvSpoof {
         return false;
     }
 
-    /** 是否为 QQ 的 filesDir（本模块通道文件所在目录）。 */
-    private static final String[] CHANNEL_DIRS = {
-            "/data/user/0/com.tencent.mobileqq/files",
-            "/data/data/com.tencent.mobileqq/files",
-    };
-
+    /** 是否为 QQ 的 filesDir（本模块通道文件所在目录，兼容动态多用户 /data/user/<N>/）。 */
     static boolean isOurChannelDir(String p) {
         String norm = normalizePath(p);
         return norm != null && isOurChannelDirNormalized(norm);
     }
 
     private static boolean isOurChannelDirNormalized(String norm) {
-        for (String d : CHANNEL_DIRS) if (norm.equals(d)) return true;
-        return false;
+        if (QQ_DATA_FILES_DIR.equals(norm)) return true;
+        if (!norm.startsWith(DATA_USER_PREFIX) || !norm.endsWith(QQ_FILES_SUFFIX)) return false;
+        int numStart = DATA_USER_PREFIX.length();
+        int numEnd = norm.length() - QQ_FILES_SUFFIX.length();
+        if (numEnd <= numStart) return false;
+        for (int i = numStart; i < numEnd; i++) {
+            char ch = norm.charAt(i);
+            if (ch < '0' || ch > '9') return false;
+        }
+        return true;
     }
 
     /** 从 list/listFiles 结果里剔除本模块通道文件名，其余条目保持不变。 */
@@ -491,10 +488,11 @@ public final class EnvSpoof {
     }
 
     private static boolean isOwnPathNormalized(String norm) {
-        for (String own : OWN_PATHS) {
-            if (norm.equals(own) || norm.startsWith(own + ".")) return true;
-        }
-        return false;
+        int lastSlash = norm.lastIndexOf('/');
+        if (lastSlash <= 0 || lastSlash >= norm.length() - 1) return false;
+        String name = norm.substring(lastSlash + 1);
+        if (!isOwnName(name)) return false;
+        return isOurChannelDirNormalized(norm.substring(0, lastSlash));
     }
 
     /** 文件名是否为本模块通道文件（用于过滤 list/listFiles 的结果元素）。 */
@@ -565,29 +563,55 @@ public final class EnvSpoof {
         return pkg != null && HIDDEN_PACKAGE_SET.contains(pkg);
     }
 
+    /** 从 PackageManager 直查首参提取包名（兼容 String 与 VersionedPackage）。 */
+    static String extractLookupPackageName(Object arg0) {
+        if (arg0 instanceof String) return (String) arg0;
+        if (arg0 instanceof android.content.pm.VersionedPackage) {
+            return ((android.content.pm.VersionedPackage) arg0).getPackageName();
+        }
+        return null;
+    }
+
     /**
-     * 按包名直查时对隐藏包抛出标准 NameNotFoundException。
+     * 按包名直查时对隐藏包抛出标准异常（声明 NameNotFoundException 的方法抛 NameNotFoundException，
+     * 如 getInstallerPackageName 等未声明者抛 IllegalArgumentException 与 AOSP 行为一致）。
      * 必须使用 PASSTHROUGH 异常模式，否则 libxposed 默认 PROTECTIVE 会吞掉异常并回退原方法。
      */
     private static int hookPackageLookups() {
         int n = 0;
         Set<String> names = new HashSet<>(Arrays.asList(
-                "getPackageInfo", "getPackageInfoAsUser", "getApplicationInfo", "getApplicationInfoAsUser",
-                "getPackageUid", "getPackageUidAsUser", "getPackageGids", "getPackageGidsAsUser"));
+                "getPackageInfo", "getPackageInfoAsUser",
+                "getApplicationInfo", "getApplicationInfoAsUser",
+                "getPackageUid", "getPackageUidAsUser",
+                "getPackageGids", "getPackageGidsAsUser",
+                "getInstallSourceInfo", "getInstallerPackageName",
+                "isPackageSuspended"));
         try {
             Class<?> pm = Class.forName("android.app.ApplicationPackageManager");
             for (Method m : pm.getDeclaredMethods()) {
                 if (!names.contains(m.getName())) continue;
                 Class<?>[] pt = m.getParameterTypes();
-                if (pt.length < 1 || pt[0] != String.class) continue;
+                if (pt.length < 1 || (pt[0] != String.class
+                        && pt[0] != android.content.pm.VersionedPackage.class)) continue;
+                boolean declaresNameNotFound = false;
+                for (Class<?> ex : m.getExceptionTypes()) {
+                    if (android.content.pm.PackageManager.NameNotFoundException.class.isAssignableFrom(ex)) {
+                        declaresNameNotFound = true;
+                        break;
+                    }
+                }
+                final boolean throwNotFound = declaresNameNotFound;
                 m.setAccessible(true);
                 try {
                     sXi.hook(m)
                             .setExceptionMode(io.github.libxposed.api.XposedInterface.ExceptionMode.PASSTHROUGH)
                             .intercept(chain -> {
-                                Object a0 = chain.getArg(0);
-                                if (a0 instanceof String && isHiddenPackage((String) a0)) {
-                                    throw new android.content.pm.PackageManager.NameNotFoundException((String) a0);
+                                String pkg = extractLookupPackageName(chain.getArg(0));
+                                if (isHiddenPackage(pkg)) {
+                                    if (throwNotFound) {
+                                        throw new android.content.pm.PackageManager.NameNotFoundException(pkg);
+                                    }
+                                    throw new IllegalArgumentException("Unknown package: " + pkg);
                                 }
                                 return chain.proceed();
                             });
@@ -702,17 +726,50 @@ public final class EnvSpoof {
     }
 
     private static String join(String[] a) {
+        if (a == null) return "";
         StringBuilder sb = new StringBuilder();
-        for (String s : a) sb.append(s).append(' ');
+        for (String s : a) {
+            if (s != null) sb.append(s).append(' ');
+        }
         return sb.toString().trim();
     }
 
+    private static boolean isCmdDelimiter(char ch) {
+        return Character.isWhitespace(ch)
+                || ch == '\'' || ch == '"' || ch == ';' || ch == '|' || ch == '&'
+                || ch == '(' || ch == ')' || ch == '`' || ch == '<' || ch == '>';
+    }
+
+    /**
+     * 按 shell 词法边界拆分命令 token，对每个 token 剥离路径前缀取 basename 精确匹配 ROOT_CMD_SET。
+     * 覆盖直接执行、带参绝对路径（/system/bin/su -c id）、which/sh -c 包装命令，
+     * 同时避免误伤含 su 子串的普通词（surfaceflinger / suspend / result / issue）。
+     */
     static boolean matchRootCmd(String cmd) {
-        if (cmd == null) return false;
-        String c = cmd.trim();
-        for (String r : ROOT_CMDS) {
-            if (c.equals(r) || c.startsWith(r + " ") || c.contains(" " + r + " ")
-                    || c.startsWith(r + "/") || c.endsWith("/" + r)) return true;
+        if (cmd == null || cmd.isEmpty()) return false;
+        int len = cmd.length();
+        int i = 0;
+        while (i < len) {
+            while (i < len && isCmdDelimiter(cmd.charAt(i))) i++;
+            if (i >= len) break;
+            int start = i;
+            while (i < len && !isCmdDelimiter(cmd.charAt(i))) i++;
+            int end = i;
+            // 去除 token 末尾多余斜杠
+            while (end > start && cmd.charAt(end - 1) == '/') end--;
+            if (end <= start) continue;
+            int slash = cmd.lastIndexOf('/', end - 1);
+            int baseStart = (slash >= start) ? slash + 1 : start;
+            if (baseStart < end) {
+                String base = cmd.substring(baseStart, end);
+                if (ROOT_CMD_SET.contains(base)) return true;
+            }
+            // 兼容相对路径如 "su/..." 首段命中
+            int firstSlash = cmd.indexOf('/', start);
+            if (firstSlash > start && firstSlash < end) {
+                String head = cmd.substring(start, firstSlash);
+                if (ROOT_CMD_SET.contains(head)) return true;
+            }
         }
         return false;
     }

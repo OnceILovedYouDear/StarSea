@@ -6,6 +6,8 @@ import android.content.Intent;
 import android.os.Bundle;
 import android.util.Log;
 
+import java.util.concurrent.atomic.AtomicBoolean;
+
 /**
  * 接收 systemui 侧补丁投回来的回复文字。
  *
@@ -60,8 +62,7 @@ public final class ReplyResultReceiver extends BroadcastReceiver {
             return;
         }
 
-        boolean selftest = intent.getBooleanExtra("selftest", false);
-        if (selftest) {
+        if (BuildConfig.DEBUG && intent.getBooleanExtra("selftest", false)) {
             Log.i(TAG, "SELFTEST ROUNDTRIP OK textLen=" + text.length());
             SelfTestFlow.onRoundTrip(text);
             return;
@@ -78,7 +79,19 @@ public final class ReplyResultReceiver extends BroadcastReceiver {
         if (it == null) {
             Log.i(TAG, "reply result: no island item yet for " + activityId + ", queue pending");
         }
-        content.onSubmit(activityId, text.toString().trim(), conv, hint, chatTypeHint);
+        final PendingResult pending = goAsync();
+        final AtomicBoolean finished = new AtomicBoolean(false);
+        final Runnable onComplete = () -> {
+            if (pending != null && finished.compareAndSet(false, true)) {
+                try { pending.finish(); } catch (Throwable ignored) {}
+            }
+        };
+        try {
+            content.onSubmit(activityId, text.toString().trim(), conv, hint, chatTypeHint, onComplete);
+        } catch (Throwable t) {
+            onComplete.run();
+            throw t;
+        }
     }
 
     /**

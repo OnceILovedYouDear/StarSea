@@ -21,7 +21,7 @@ final class Lazy {
 
     private Lazy() {}
 
-    /** 解包任意 ClearableLazy / Lazy 包装器；已是真实对象则原样返回。 */
+    /** 解包任意 ClearableLazy / Lazy 包装器；已是真实对象则原样返回，解包失败返回 null。 */
     static Object unwrap(Object o) {
         if (o == null) return null;
         String cn = o.getClass().getName();
@@ -34,7 +34,7 @@ final class Lazy {
             try {
                 Method m = o.getClass().getMethod(mn);
                 Object r = m.invoke(o);
-                if (r != null) {
+                if (r != null && r != o) {
                     Log.i(TAG, "unwrap " + cn + "." + mn + "() -> " + r.getClass().getName());
                     return r;
                 }
@@ -53,7 +53,7 @@ final class Lazy {
                 try {
                     f.setAccessible(true);
                     Object v = f.get(o);
-                    if (v != null && !v.getClass().getName().contains("Lazy")) {
+                    if (v != null && v != o && !v.getClass().getName().contains("Lazy")) {
                         Log.i(TAG, "unwrap field " + cn + "." + fn
                                 + " -> " + v.getClass().getName());
                         return v;
@@ -64,6 +64,6 @@ final class Lazy {
             c = c.getSuperclass();
         }
         Log.w(TAG, "unwrap failed for " + cn);
-        return o;
+        return null;
     }
 }

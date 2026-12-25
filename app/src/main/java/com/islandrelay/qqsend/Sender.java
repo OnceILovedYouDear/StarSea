@@ -22,6 +22,12 @@ public final class Sender {
 
     private static final String TAG = com.islandrelay.BuildConfig.DEBUG ? "IslandQQSend" : "System";
 
+    /**
+     * sendMsg 反射已调用但 IOperateCallback 在超时上限内未回传时的哨兵返回值。
+     * 与明确失败（-1L）区分：消息可能已进入内核发送队列，调用方严禁据此自动重发。
+     */
+    public static final long RESULT_TIMEOUT_UNKNOWN = -2L;
+
     private static volatile ClassLoader sHostLoader;
 
     public static void setHostLoader(ClassLoader cl) {
@@ -67,141 +73,12 @@ public final class Sender {
         }
     }
 
-    public static String dumpKernel() {
-        try {
-            Object app = peekAppRuntime();
-            if (app == null) return "no-app";
-            Object k = getRuntimeService(app, "com.tencent.qqnt.kernel.api.IKernelService");
-            if (k == null) return "no-kernel";
-            return Struct.kernel(k);
-        } catch (Throwable t) {
-            return "dumpKernel fail: " + t;
-        }
-    }
-
     public static String resolveFor(String peer) {
         Object app = app();
         if (app == null) return "no-app";
         Object kernel = getRuntimeService(app, "com.tencent.qqnt.kernel.api.IKernelService");
         String r = resolvePeerUid(app, kernel, 1, peer);
         return r == null ? "null" : r;
-    }
-
-    /** 打印 MsgService 的全部方法签名（用于找 generateMsgUniqueId 等）。 */
-    public static String dumpMsgMethods() {
-        try {
-            Object app = peekAppRuntime();
-            if (app == null) return "no-app";
-            Object k = getRuntimeService(app, "com.tencent.qqnt.kernel.api.IKernelService");
-            if (k == null) return "no-kernel";
-            Object w = getField(k, "msgService");
-            Object ms = Lazy.unwrap(w);
-            if (ms == null) return "no-msgservice";
-            StringBuilder sb = new StringBuilder();
-            sb.append("MSG ").append(ms.getClass().getName()).append('\n');
-            for (Method m : ms.getClass().getMethods()) {
-                if (m.getDeclaringClass() == Object.class) continue;
-                sb.append("  ").append(m.getName()).append('(');
-                Class<?>[] pt = m.getParameterTypes();
-                for (int i = 0; i < pt.length; i++) {
-                    if (i > 0) sb.append(',');
-                    sb.append(pt[i].getSimpleName());
-                }
-                sb.append(") -> ").append(m.getReturnType().getSimpleName()).append('\n');
-            }
-            return sb.toString();
-        } catch (Throwable t) {
-            return "dumpMsgMethods fail: " + t;
-        }
-    }
-
-    /**
-     * 把 KernelServiceImpl.recentContactService 解包后，枚举它的方法并尝试列出最近会话，
-     * 用来确认「我的电脑」这类会话的真实 peerUid / chatType。
-     */
-    public static String dumpRecent() {
-        try {
-            Object app = peekAppRuntime();
-            if (app == null) return "no-app";
-            Object k = getRuntimeService(app, "com.tencent.qqnt.kernel.api.IKernelService");
-            if (k == null) return "no-kernel";
-            Object rcWrap = getField(k, "recentContactService");
-            if (rcWrap == null) return "no recentContactService field";
-            Object rc = Lazy.unwrap(rcWrap);
-            if (rc == null) return "recentContactService null after unwrap";
-
-            StringBuilder sb = new StringBuilder();
-            sb.append("RECENT svc=").append(rc.getClass().getName()).append('\n');
-
-            // 方法表
-            for (Method m : rc.getClass().getMethods()) {
-                if (m.getDeclaringClass() == Object.class) continue;
-                sb.append("  M ").append(m.getName()).append('(');
-                Class<?>[] pt = m.getParameterTypes();
-                for (int i = 0; i < pt.length; i++) {
-                    if (i > 0) sb.append(',');
-                    sb.append(pt[i].getSimpleName());
-                }
-                sb.append(") -> ").append(m.getReturnType().getSimpleName()).append('\n');
-            }
-
-            // 尝试调用名字里含 recent 的方法
-            int tried = 0;
-            for (Method m : rc.getClass().getMethods()) {
-                String n = m.getName();
-                if (!n.toLowerCase().contains("recent")) continue;
-                if (m.getParameterCount() > 2) continue;
-                if (m.getReturnType() == void.class) continue;
-                if (tried++ > 8) break;
-                Object r;
-                try {
-                    if (m.getParameterCount() == 0) r = m.invoke(rc);
-                    else if (m.getParameterCount() == 1) r = m.invoke(rc, 0);
-                    else r = m.invoke(rc, 0, 100);
-                } catch (Throwable t) {
-                    sb.append("  CALL ").append(n).append(" !! ").append(t.getClass().getSimpleName())
-                      .append(' ').append(t.getCause()).append('\n');
-                    continue;
-                }
-                sb.append("  CALL ").append(n).append(" -> ")
-                  .append(r == null ? "null" : r.getClass().getName()).append('\n');
-                if (r instanceof Iterable) {
-                    int i = 0;
-                    for (Object it : (Iterable<?>) r) {
-                        if (i >= 15) { sb.append("    ... more\n"); break; }
-                        sb.append("    #").append(i).append(' ')
-                          .append(it.getClass().getName()).append('\n');
-                        sb.append(getters(it));
-                        i++;
-                    }
-                    break;
-                }
-            }
-            return sb.toString();
-        } catch (Throwable t) {
-            return "dumpRecent fail: " + t;
-        }
-    }
-
-    private static String getters(Object o) {
-        StringBuilder sb = new StringBuilder();
-        int n = 0;
-        for (Method m : o.getClass().getMethods()) {
-            if (m.getParameterCount() != 0) continue;
-            if (m.getDeclaringClass() == Object.class) continue;
-            String nm = m.getName();
-            if (!(nm.startsWith("get") || nm.startsWith("is"))) continue;
-            try {
-                Object v = m.invoke(o);
-                String s = String.valueOf(v);
-                if (s.length() > 90) s = s.substring(0, 90) + "…";
-                sb.append("      ").append(nm).append("() = ").append(s).append('\n');
-                n++;
-            } catch (Throwable ignored) {
-            }
-            if (n > 25) { sb.append("      ... more getters\n"); break; }
-        }
-        return sb.toString();
     }
 
     // ───────────── 发送 ─────────────
@@ -247,10 +124,10 @@ public final class Sender {
                 Log.w(TAG, "sendDirect abort: cannot build IOperateCallback");
                 return -1;
             }
-            boolean ok = callSendMsg(msgService, msgId, contact, elements, cb, waiter);
+            long res = callSendMsg(msgService, msgId, contact, elements, cb, waiter);
             Log.i(TAG, "sendDirect chatType=" + chatType + " uid=" + peerUid
-                    + " msgId=" + msgId + " ok=" + ok);
-            return ok ? msgId : -1;
+                    + " msgId=" + msgId + " res=" + res);
+            return res;
         } catch (Throwable t) {
             Log.e(TAG, "sendDirect fail: " + t);
             return -1;
@@ -393,10 +270,10 @@ public final class Sender {
                 Log.w(TAG, "send abort: cannot build IOperateCallback");
                 return -1;
             }
-            boolean ok = callSendMsg(msgService, msgId, contact, elements, cb, waiter);
+            long res = callSendMsg(msgService, msgId, contact, elements, cb, waiter);
             Log.i(TAG, "send chatType=" + useChatType + " peer=" + peer
-                    + " uid=" + peerUid + " msgId=" + msgId + " ok=" + ok);
-            return ok ? msgId : -1;
+                    + " uid=" + peerUid + " msgId=" + msgId + " res=" + res);
+            return res;
         } catch (Throwable t) {
             Log.e(TAG, "send fail: " + t);
             return -1;
@@ -551,12 +428,9 @@ public final class Sender {
         return false;
     }
 
-    /** 去掉 QQ 通知标题里的未读计数后缀：「张三(2条新消息)」→「张三」。 */
-    private static String normalizeConvName(String s) {
-        if (s == null) return "";
-        String t = s.trim();
-        t = t.replaceAll("[（(]\\s*\\d+\\s*条新消息\\s*[)）]", "").trim();
-        return t;
+    /** 去掉 QQ 通知标题里的未读计数后缀：「张三(2条新消息)」→「张三」，保留含冒号群名/备注。 */
+    static String normalizeConvName(String s) {
+        return com.islandrelay.ReplyKeys.stripUnreadSuffix(s);
     }
 
     /** 通过 QRoute.api 拿服务（IFriendsInfoService / IMsgUtilApi 用这个，不走 getRuntimeService）。 */
@@ -618,7 +492,7 @@ public final class Sender {
 
             for (Method m : rc.getClass().getMethods()) {
                 String n = m.getName();
-                if (!n.toLowerCase().contains("recent")) continue;
+                if (!n.toLowerCase(java.util.Locale.ROOT).contains("recent")) continue;
                 if (m.getParameterCount() > 2) continue;
                 if (m.getReturnType() == void.class) continue;
 
@@ -825,12 +699,24 @@ public final class Sender {
         }
     }
 
-    private static boolean callSendMsg(Object msgService, long msgId,
-                                       Object contact, ArrayList<Object> elements,
-                                       Object callback, CallbackWaiter waiter) {
-        if (callback == null || waiter == null) {
-            Log.e(TAG, "sendMsg abort: callback/waiter null");
-            return false;
+    static long callSendMsg(Object msgService, long msgId,
+                            Object contact, ArrayList<Object> elements,
+                            Object callback, CallbackWaiter waiter) {
+        return callSendMsg(msgService, msgId, contact, elements, callback, waiter, SEND_CALLBACK_TIMEOUT_MS);
+    }
+
+    /**
+     * 通过反射调用 msgService.sendMsg 并同步等待 IOperateCallback：
+     *   - 回调明确返回 result == 0：返回 msgId（> 0）
+     *   - 未调用成功 / 反射抛异常 / 回调明确返回 result != 0：返回 -1L
+     *   - sendMsg 已成功调用但等待回调超时未回传：返回 RESULT_TIMEOUT_UNKNOWN（-2L）
+     */
+    static long callSendMsg(Object msgService, long msgId,
+                            Object contact, ArrayList<Object> elements,
+                            Object callback, CallbackWaiter waiter, long timeoutMs) {
+        if (msgService == null || msgId <= 0 || callback == null || waiter == null) {
+            Log.e(TAG, "sendMsg abort: invalid args/callback/waiter");
+            return -1L;
         }
         int tried = 0;
         for (Method m : msgService.getClass().getMethods()) {
@@ -851,22 +737,22 @@ public final class Sender {
                 Log.e(TAG, "sendMsg invoke fail: " + t);
                 continue;
             }
-            boolean arrived = waiter.await(SEND_CALLBACK_TIMEOUT_MS);
-            if (!arrived) {
-                Log.w(TAG, "sendMsg callback timeout after " + SEND_CALLBACK_TIMEOUT_MS
+            boolean arrived = waiter.await(timeoutMs);
+            if (!arrived && !waiter.isCompleted()) {
+                Log.w(TAG, "sendMsg callback timeout after " + timeoutMs
                         + "ms msgId=" + msgId + " sig=(" + sig + ")");
-                return false;
+                return RESULT_TIMEOUT_UNKNOWN;
             }
             if (waiter.isSuccess()) {
                 Log.i(TAG, "sendMsg OK via sig=(" + sig + ") cbCode=0");
-                return true;
+                return msgId;
             }
             Log.e(TAG, "sendMsg kernel error via sig=(" + sig + ") cbCode=" + waiter.resultCode()
                     + " err=" + waiter.errMsg());
-            return false;
+            return -1L;
         }
         Log.e(TAG, "sendMsg not called; candidates=" + tried);
-        return false;
+        return -1L;
     }
 
     /**

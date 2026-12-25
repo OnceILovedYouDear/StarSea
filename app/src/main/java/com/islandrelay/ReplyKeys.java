@@ -60,15 +60,26 @@ public final class ReplyKeys {
     /** 回投结果里携带的会话类型提示：1=私聊 2=群 0=未知。 */
     public static final String EXTRA_CHAT_TYPE = "chat_type";
 
+    /** SystemUI 注入的回复 PendingIntent 随机一次性/短时效 nonce（替代全局 auth_token）。 */
+    public static final String EXTRA_REPLY_NONCE = "reply_nonce";
+
     /**
-     * 统一会话标题清洗：去掉 QQ 多消息后缀「(N条新消息)」，并处理「发送者：内容」形态。
-     * app 进程（RelayListener）、systemui 补丁（IslandRelayModule）与回复提交必须用同一套规则，
-     * 否则 resolvedTitle 与 conv 字符串对不上，会丢弃已锁定的 peerUid。
+     * 仅去掉首尾空白与 QQ 多消息后缀「(N条新消息)」，绝不截断冒号。
+     * 用于保留含冒号的群名/备注（如 EXTRA_CONVERSATION_TITLE 或已解析会话名）。
      */
-    public static String normalizeTitle(CharSequence cs) {
+    public static String stripUnreadSuffix(CharSequence cs) {
         if (cs == null) return "";
         String ts = cs.toString().trim();
-        ts = ts.replaceAll("[（(]\\s*\\d+\\s*条新消息\\s*[)）]", "").trim();
+        return ts.replaceAll("[（(]\\s*\\d+\\s*条新消息\\s*[)）]", "").trim();
+    }
+
+    /**
+     * 统一会话标题清洗：去掉 QQ 多消息后缀「(N条新消息)」，并处理「发送者：内容」形态。
+     * 仅适用于可能带「发送者：内容」的普通 EXTRA_TITLE；已有独立会话名请使用 {@link #stripUnreadSuffix}。
+     */
+    public static String normalizeTitle(CharSequence cs) {
+        String ts = stripUnreadSuffix(cs);
+        if (ts.isEmpty()) return "";
         int sep = ts.indexOf('：');
         if (sep <= 0) sep = ts.indexOf(':');
         if (sep > 0 && sep < ts.length() - 1) {

@@ -115,16 +115,26 @@ public class EnvSpoofPureTest {
         assertTrue(EnvSpoof.isHiddenPath("./sc4-500"));
         assertTrue(EnvSpoof.isHiddenPath("sc4-500"));
 
-        // 自身通道文件（含变形绕过与 .tmp）
+        // 自身通道文件（含变形绕过、.tmp 与多用户 /data/user/<N>/）
         assertTrue(EnvSpoof.isOwnPath("/data/user/0/com.tencent.mobileqq/files/.ilr_t"));
         assertTrue(EnvSpoof.isOwnPath("//data//user/0/com.tencent.mobileqq/files/./.ilr_p"));
         assertTrue(EnvSpoof.isOwnPath("/data/data/com.tencent.mobileqq/files/sub/../.ilr_t.tmp"));
         assertTrue(EnvSpoof.isHiddenPath("/data/user/0/com.tencent.mobileqq/files/sub/../.ilr_t"));
         assertTrue(EnvSpoof.isHiddenPath("//data/user/0/com.tencent.mobileqq/files/.ilr_p/"));
+        assertTrue(EnvSpoof.isOwnPath("/data/user/10/com.tencent.mobileqq/files/.ilr_t"));
+        assertTrue(EnvSpoof.isHiddenPath("/data/user/10/com.tencent.mobileqq/files/.ilr_t"));
+        assertTrue(EnvSpoof.isOwnPath("/data/user/999/com.tencent.mobileqq/files/sub/../.ilr_p.tmp"));
+        assertTrue(EnvSpoof.isHiddenPath("/data/user/999/com.tencent.mobileqq/files/.ilr_p"));
 
         // 通道目录与敏感目录同样先规范化
         assertTrue(EnvSpoof.isOurChannelDir("/data//user/0/com.tencent.mobileqq/files/."));
+        assertTrue(EnvSpoof.isOurChannelDir("/data/user/10/com.tencent.mobileqq/files"));
+        assertTrue(EnvSpoof.isOurChannelDir("/data/user/10/com.tencent.mobileqq/files/."));
         assertTrue(EnvSpoof.isOurChannelDir("/data/data/com.tencent.mobileqq/files/sub/.."));
+        assertFalse(EnvSpoof.isOurChannelDir("/data/user/abc/com.tencent.mobileqq/files"));
+        assertFalse(EnvSpoof.isOwnPath("/data/user/abc/com.tencent.mobileqq/files/.ilr_t"));
+        assertFalse(EnvSpoof.isOwnPath("/data/user/10/com.tencent.mobileqq/files/normal.dat"));
+        assertFalse(EnvSpoof.isHiddenPath("/data/user/10/com.tencent.mobileqq/files/normal.dat"));
         assertTrue(EnvSpoof.isSensitiveDataDir("/data//adb/."));
         assertTrue(EnvSpoof.isSensitiveDataDir("/data/user/../../data/adb"));
         assertFalse(EnvSpoof.isSensitiveDataDir("/data/app"));
@@ -183,9 +193,30 @@ public class EnvSpoofPureTest {
 
         assertTrue(EnvSpoof.matchRootCmd("su"));
         assertTrue(EnvSpoof.matchRootCmd("/system/bin/su"));
+        assertTrue(EnvSpoof.matchRootCmd("/system/bin/su -c id"));
         assertTrue(EnvSpoof.matchRootCmd("which su"));
+        assertTrue(EnvSpoof.matchRootCmd("/system/bin/which su"));
+        assertTrue(EnvSpoof.matchRootCmd("sh -c su"));
+        assertTrue(EnvSpoof.matchRootCmd("sh -c \"/system/bin/su -c id\""));
+        assertTrue(EnvSpoof.matchRootCmd("sh -c 'which su'"));
+        assertTrue(EnvSpoof.matchRootCmd("sh -c id;su"));
+        assertTrue(EnvSpoof.matchRootCmd("/data/adb/ksud module list"));
         assertTrue(EnvSpoof.matchRootCmd("magisk --version"));
+        assertTrue(EnvSpoof.matchRootCmd("/data/local/tmp/frida-server -D"));
+
+        // 含 su 子串的正常词及常规命令不得误伤
+        assertFalse(EnvSpoof.matchRootCmd("surfaceflinger"));
+        assertFalse(EnvSpoof.matchRootCmd("/system/bin/surfaceflinger"));
+        assertFalse(EnvSpoof.matchRootCmd("dumpsys suspend"));
+        assertFalse(EnvSpoof.matchRootCmd("echo result"));
+        assertFalse(EnvSpoof.matchRootCmd("echo issue"));
+        assertFalse(EnvSpoof.matchRootCmd("which sh"));
         assertFalse(EnvSpoof.matchRootCmd("ls -la /data"));
+        assertFalse(EnvSpoof.matchRootCmd(""));
+        assertFalse(EnvSpoof.matchRootCmd("   "));
         assertFalse(EnvSpoof.matchRootCmd(null));
+
+        assertEquals("com.islandrelay", EnvSpoof.extractLookupPackageName("com.islandrelay"));
+        assertNull(EnvSpoof.extractLookupPackageName(null));
     }
 }

@@ -5,12 +5,14 @@ import android.content.Context;
 import android.content.Intent;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.os.Build;
 import android.os.Bundle;
 import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
+import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.widget.EditText;
 import android.widget.FrameLayout;
@@ -38,6 +40,7 @@ public final class ReplyPanelActivity extends Activity {
     private IslandTheme theme;
     private float density;
     private LinearLayout panelView;
+    private ImageView iconView;
     private TextView appNameView;
     private TextView titleView;
     private TextView closeView;
@@ -71,7 +74,40 @@ public final class ReplyPanelActivity extends Activity {
 
         setupWindow();
         setContentView(buildUi(it));
+        bindItem(it, false);
         loadThemeAsync();
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        String newId = intent == null ? null : intent.getStringExtra(EXTRA_ID);
+        if (newId == null) { finish(); return; }
+        IslandContent.Item it = IslandBridge.get(this).content().find(newId);
+        if (it == null) { finish(); return; }
+        boolean changed = !newId.equals(activityId);
+        activityId = newId;
+        bindItem(it, changed);
+    }
+
+    private void bindItem(IslandContent.Item it, boolean clearInput) {
+        if (it == null) return;
+        if (iconView != null) {
+            try {
+                iconView.setImageDrawable(getPackageManager().getApplicationIcon(it.pkg));
+            } catch (Throwable ignored) {
+                iconView.setImageDrawable(null);
+            }
+        }
+        if (appNameView != null) appNameView.setText(it.appLabel);
+        if (titleView != null) titleView.setText(it.title);
+        if (bodyView != null) bodyView.setText(it.body);
+        if (input != null) {
+            input.setHint("回复 " + it.appLabel);
+            if (clearInput) input.setText("");
+            input.requestFocus();
+        }
     }
 
     private void loadThemeAsync() {
@@ -129,9 +165,15 @@ public final class ReplyPanelActivity extends Activity {
         LinearLayout panel = new LinearLayout(this);
         this.panelView = panel;
         panel.setOrientation(LinearLayout.VERTICAL);
-        int padH = px(20, d);
-        int padV = px(16, d);
-        panel.setPadding(padH, padV, padH, px(12, d) + navBarInset());
+        final int padH = px(20, d);
+        final int padV = px(16, d);
+        final int baseBottom = px(12, d);
+        panel.setPadding(padH, padV, padH, baseBottom + navBarInset());
+        panel.setOnApplyWindowInsetsListener((v, insets) -> {
+            int bottom = extractNavBarInset(insets);
+            v.setPadding(padH, padV, padH, baseBottom + Math.max(0, bottom));
+            return insets;
+        });
         panel.setBackground(theme.panelBackground(d));
         panel.setOnClickListener(v -> { /* 吃掉点击 */ });
 
@@ -141,10 +183,7 @@ public final class ReplyPanelActivity extends Activity {
         head.setGravity(Gravity.CENTER_VERTICAL);
 
         ImageView icon = new ImageView(this);
-        try {
-            icon.setImageDrawable(getPackageManager().getApplicationIcon(it.pkg));
-        } catch (Throwable ignored) {
-        }
+        this.iconView = icon;
         int isz = px(34, d);
         head.addView(icon, new LinearLayout.LayoutParams(isz, isz));
 
@@ -265,7 +304,24 @@ public final class ReplyPanelActivity extends Activity {
     }
 
     private int navBarInset() {
-        int id = getResources().getIdentifier("navigation_bar_height", "dimen", "android");
-        return id > 0 ? getResources().getDimensionPixelSize(id) : 0;
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                return Math.max(0, getWindowManager().getCurrentWindowMetrics().getWindowInsets()
+                        .getInsetsIgnoringVisibility(WindowInsets.Type.navigationBars()).bottom);
+            }
+            WindowInsets insets = getWindow().getDecorView().getRootWindowInsets();
+            return Math.max(0, extractNavBarInset(insets));
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private int extractNavBarInset(WindowInsets insets) {
+        if (insets == null) return 0;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            return insets.getInsetsIgnoringVisibility(WindowInsets.Type.navigationBars()).bottom;
+        }
+        return insets.getSystemWindowInsetBottom();
     }
 }

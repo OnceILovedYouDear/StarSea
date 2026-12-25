@@ -1,6 +1,7 @@
 package com.islandrelay.qqsend;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
@@ -42,18 +43,32 @@ public class NotifIntentStoreTest {
     public void exactMapping_cannotBeOverwrittenByUnrelatedLastExtras() {
         String alice = "param_notifyid=512;key_peerId=u_alice123;key_chat_type=1;";
         String unrelated = "key_peerId=u_stranger9;key_chat_type=1;";
+        String conflict = "param_notifyid=513;key_peerId=u_bob45678;key_chat_type=1;";
 
         NotifIntentStore.rememberIntent(alice, T0);
         NotifIntentStore.bindNotification(512, "Alice", "hi", T0, T0 + 10);
 
-        // 后续捕获一条无 param_notifyid 的不相关 intent，再尝试绑定到 512
+        // 1) 同标题后续通知期间穿插无 param_notifyid 的不相关 intent -> 不覆盖 512 的精确映射
         NotifIntentStore.rememberIntent(unrelated, T0 + 100);
-        NotifIntentStore.bindNotification(512, "Stranger", "hello", T0 + 100, T0 + 120);
-
-        // 512 的精确映射和已绑定标题必须保持为 Alice，不被覆盖
-        assertEquals(alice, NotifIntentStore.lookup(512, "Alice", null));
+        NotifIntentStore.bindNotification(512, "Alice", "second", T0 + 100, T0 + 120);
+        assertEquals(alice, NotifIntentStore.lookup(512, "Alice", null, T0 + 130));
         assertEquals("Alice", NotifIntentStore.boundTitleForTest(512));
-        assertNull(NotifIntentStore.lookup(512, "Stranger", "hello"));
+        assertTrue(NotifIntentStore.isExactIdForTest(512));
+
+        // 2) 新标题但 sLastExtras 携带冲突 param_notifyid=513 -> 不覆盖 512
+        NotifIntentStore.rememberIntent(conflict, T0 + 200);
+        NotifIntentStore.bindNotification(512, "Stranger", "hello", T0 + 200, T0 + 220);
+        assertEquals(alice, NotifIntentStore.lookup(512, "Alice", null, T0 + 230));
+        assertEquals("Alice", NotifIntentStore.boundTitleForTest(512));
+        assertNull(NotifIntentStore.lookup(512, "Stranger", "hello", T0 + 230));
+
+        // 3) 新标题且 sLastExtras 无 param_notifyid，但超过 3s 短窗 -> 不覆盖 512
+        NotifIntentStore.rememberIntent(unrelated, T0 + 300);
+        NotifIntentStore.bindNotification(512, "Stranger", "late",
+                T0 + 300, T0 + 300 + NotifIntentStore.FALLBACK_WINDOW_MS + 1);
+        assertEquals(alice, NotifIntentStore.lookup(512, "Alice", null, T0 + 5000));
+        assertEquals("Alice", NotifIntentStore.boundTitleForTest(512));
+        assertTrue(NotifIntentStore.isExactIdForTest(512));
     }
 
     @Test
@@ -151,5 +166,114 @@ public class NotifIntentStoreTest {
             String hit = NotifIntentStore.lookup(i, "User" + i, "msg" + i);
             assertTrue(hit != null && hit.contains("u_user00" + i));
         }
+    }
+
+    @Test
+    public void colonTitles_doNotCrossTalkBetweenGroups() {
+        String fe = "param_notifyid=701;key_peerId=11111111;key_chat_type=2;";
+        String be = "param_notifyid=702;key_peerId=22222222;key_chat_type=2;";
+
+        NotifIntentStore.rememberIntent(fe, T0);
+        NotifIntentStore.bindNotification(701, "项目组:前端(2条新消息)", "提测了", T0, T0 + 10);
+        NotifIntentStore.rememberIntent(be, T0 + 20);
+        NotifIntentStore.bindNotification(702, "项目组:后端(5条新消息)", "接口好了", T0 + 20, T0 + 30);
+
+        assertEquals("项目组:前端", NotifIntentStore.boundTitleForTest(701));
+        assertEquals("项目组:后端", NotifIntentStore.boundTitleForTest(702));
+        assertEquals(fe, NotifIntentStore.lookup(701, "项目组:前端", null, T0 + 40));
+        assertEquals(be, NotifIntentStore.lookup(702, "项目组:后端", null, T0 + 40));
+        assertEquals(fe, NotifIntentStore.lookup("项目组:前端(1条新消息)", "提测了"));
+        assertEquals(be, NotifIntentStore.lookup("项目组:后端", "接口好了"));
+        // id 701 查「项目组:后端」不应命中前端，而应走标题匹配到后端
+        assertEquals(be, NotifIntentStore.lookup(701, "项目组:后端", "接口好了", T0 + 40));
+    }
+
+    @Test
+    public void exactMapping_backfillsTitleWithin60sWindowUnlessReuseSign() {
+        String alice = "param_notifyid=801;key_peerId=u_alice801;key_chat_type=1;";
+        String bob = "param_notifyid=802;key_peerId=u_bob80200;key_chat_type=1;";
+
+        // 1) 中途被另一条带不同 param_notifyid 的 intent 刷走 sLastExtras，45s 后仍允许在 60s 精确窗补录标题
+        NotifIntentStore.rememberIntent(alice, T0);
+        NotifIntentStore.rememberIntent(bob, T0 + 20);
+        NotifIntentStore.bindNotification(801, "Alice", "迟到的通知", T0, T0 + 45_000L);
+        assertEquals("Alice", NotifIntentStore.boundTitleForTest(801));
+        assertEquals(alice, NotifIntentStore.lookup(801, "Alice", "迟到的通知", T0 + 45_010L));
+
+        // 2) 超过 60s 精确窗：不再补录标题
+        String late = "param_notifyid=803;key_peerId=u_late8030;key_chat_type=1;";
+        NotifIntentStore.rememberIntent(late, T0);
+        NotifIntentStore.rememberIntent(bob, T0 + 20);
+        NotifIntentStore.bindNotification(803, "LateUser", "msg", T0,
+                T0 + NotifIntentStore.EXACT_WINDOW_MS + 1);
+        assertNull(NotifIntentStore.boundTitleForTest(803));
+
+        // 3) 建档后出现无 param_notifyid 的新会话复用迹象（at > idAt 且在 3s 短窗内）：拒绝把新标题误贴到旧精确建档
+        String orig = "param_notifyid=804;key_peerId=u_orig8040;key_chat_type=1;";
+        String unboundNew = "key_peerId=u_new80400;key_chat_type=1;";
+        NotifIntentStore.rememberIntent(orig, T0);
+        NotifIntentStore.rememberIntent(unboundNew, T0 + 10_000L);
+        NotifIntentStore.bindNotification(804, "NewConv", "hi", T0 + 10_000L, T0 + 10_050L);
+        assertNull(NotifIntentStore.boundTitleForTest(804));
+    }
+
+    @Test
+    public void unboundLookup_trustsOnlyFreshExactIdAndSkipsAfterWindow() {
+        String alice = "param_notifyid=901;key_peerId=u_alice901;key_chat_type=1;";
+        String bob = "param_notifyid=902;key_peerId=u_bob90200;key_chat_type=1;";
+
+        // 901 仅通过 rememberIntent 精确建档，尚未 bindNotification（sTitleById[901] == null）
+        NotifIntentStore.rememberIntent(alice, T0);
+        // 902 正常建档绑定 Bob（供超窗后验证标题匹配回退）
+        NotifIntentStore.rememberIntent(bob, T0 + 10);
+        NotifIntentStore.bindNotification(902, "Bob", "hello", T0 + 10, T0 + 20);
+
+        // 5000ms 短窗内允许采信精确建档的 901
+        assertEquals(alice, NotifIntentStore.lookup(901, "Alice", null,
+                T0 + NotifIntentStore.UNBOUND_EXACT_LOOKUP_WINDOW_MS));
+
+        // 超过 5000ms 仍无标题确认：不再盲信 sById[901]，跳过 id 分支走标题匹配
+        assertNull(NotifIntentStore.lookup(901, "Alice", null,
+                T0 + NotifIntentStore.UNBOUND_EXACT_LOOKUP_WINDOW_MS + 1));
+        assertEquals(bob, NotifIntentStore.lookup(901, "Bob", "hello",
+                T0 + NotifIntentStore.UNBOUND_EXACT_LOOKUP_WINDOW_MS + 1));
+
+        // 非精确建档且无标题的 id（如空标题兜底绑定 903）绝不允许在 lookup 中被盲信
+        String noId = "key_peerId=u_noid9030;key_chat_type=1;";
+        NotifIntentStore.rememberIntent(noId, T0 + 100);
+        NotifIntentStore.bindNotification(903, "", "sys", T0 + 100, T0 + 110);
+        assertNull(NotifIntentStore.boundTitleForTest(903));
+        assertNull(NotifIntentStore.lookup(903, "AnyOne", null, T0 + 120));
+    }
+
+    @Test
+    public void exactIdReusedByNewTitleWithoutNotifyId_clearsExactAndUpdatesMapping() {
+        String alice = "param_notifyid=512;key_peerId=u_alice512;key_chat_type=1;";
+        String charlie = "key_peerId=u_charlie5;key_chat_type=1;";
+        String dave = "key_peerId=u_dave5120;key_chat_type=1;";
+
+        // 512 最初属于精确建档的 Alice
+        NotifIntentStore.rememberIntent(alice, T0);
+        NotifIntentStore.bindNotification(512, "Alice", "hi", T0, T0 + 10);
+        assertTrue(NotifIntentStore.isExactIdForTest(512));
+        assertEquals("Alice", NotifIntentStore.boundTitleForTest(512));
+
+        // QQ 将 512 复用给无 param_notifyid 的新会话 Charlie（3s 短窗内）
+        NotifIntentStore.rememberIntent(charlie, T0 + 5_000L);
+        NotifIntentStore.bindNotification(512, "Charlie", "你好", T0 + 5_000L, T0 + 5_050L);
+
+        // 必须清除 sExactIds 并更新为 Charlie，绝不永久阻塞
+        assertFalse(NotifIntentStore.isExactIdForTest(512));
+        assertEquals("Charlie", NotifIntentStore.boundTitleForTest(512));
+        assertEquals(charlie, NotifIntentStore.lookup(512, "Charlie", "你好", T0 + 5_100L));
+        // 原 Alice 仍可通过标题匹配找回
+        assertEquals(alice, NotifIntentStore.lookup(512, "Alice", "hi", T0 + 5_100L));
+
+        // 后续 512 再次被无 param_notifyid 的 Dave 复用，也应正常更新
+        NotifIntentStore.rememberIntent(dave, T0 + 10_000L);
+        NotifIntentStore.bindNotification(512, "Dave", "在吗", T0 + 10_000L, T0 + 10_030L);
+        assertFalse(NotifIntentStore.isExactIdForTest(512));
+        assertEquals("Dave", NotifIntentStore.boundTitleForTest(512));
+        assertEquals(dave, NotifIntentStore.lookup(512, "Dave", "在吗", T0 + 10_050L));
     }
 }

@@ -24,6 +24,9 @@ public final class NotifIntentStore {
     /** 携带匹配 param_notifyid 时允许绑定通知的最大时间窗（ms）。 */
     static final long EXACT_WINDOW_MS = 60_000L;
 
+    /** 精确建档但尚未补录标题的 id 在 lookup 时允许直接采信的最大短窗（ms）。 */
+    static final long UNBOUND_EXACT_LOOKUP_WINDOW_MS = 5_000L;
+
     /** 最近一次 PendingIntent.getActivity 捕获的 extras（未关联通知前暂存）。 */
     private static volatile String sLastExtras;
     private static volatile long sLastExtrasAt;
@@ -103,7 +106,7 @@ public final class NotifIntentStore {
     }
 
     static synchronized void bindNotification(int id, String title, String text, long when, long nowMs) {
-        String t = com.islandrelay.ReplyKeys.normalizeTitle(title == null ? "" : title);
+        String t = com.islandrelay.ReplyKeys.stripUnreadSuffix(title == null ? "" : title);
         String b = text == null ? "" : text.trim();
 
         String ex = sLastExtras;
@@ -111,6 +114,8 @@ public final class NotifIntentStore {
         long lastNid = (ex != null && !ex.isEmpty()) ? parseLong(ex, "param_notifyid=") : 0;
 
         boolean hasExact = id > 0 && sExactIds.contains(id) && sById.containsKey(id);
+        boolean hasRecentUnboundLast = ex != null && !ex.isEmpty() && lastNid == 0
+                && (nowMs - at <= FALLBACK_WINDOW_MS);
         String chosen = null;
         boolean updateById = false;
 
@@ -121,24 +126,33 @@ public final class NotifIntentStore {
                 updateById = true;
             }
         } else if (hasExact) {
-            // 已有精确 param_notifyid 映射时禁止被不相关的 sLastExtras 覆盖；
-            // 仅当该精确映射刚刚建档（<= FALLBACK_WINDOW_MS）且尚未记录标题时，用其自身 extras 补录标题/正文。
+            String oldTitle = sTitleById.get(id);
             Long idAt = sIdAt.get(id);
-            if (!sTitleById.containsKey(id) && idAt != null && nowMs - idAt <= FALLBACK_WINDOW_MS) {
-                chosen = sById.get(id);
-                if (!t.isEmpty()) {
-                    sTitleById.put(id, t);
+            if (oldTitle != null && !t.isEmpty() && !oldTitle.equals(t) && hasRecentUnboundLast) {
+                // 新通知标题与旧绑定标题不同，且短窗内刚捕获到无冲突 param_notifyid 的新 intent：
+                // 说明该通知 id 已被无 param_notifyid 的新会话复用，清掉旧 exact 标记并更新映射。
+                sExactIds.remove(id);
+                chosen = ex;
+                updateById = true;
+            } else if (oldTitle == null && idAt != null && nowMs - idAt <= EXACT_WINDOW_MS) {
+                // 尚未补录标题且处于 60s 精确建档窗内；仅当建档之后没有出现新的无 id 复用 intent 时补录。
+                boolean reuseSign = hasRecentUnboundLast && at > idAt;
+                if (!reuseSign) {
+                    chosen = sById.get(id);
+                    if (!t.isEmpty()) {
+                        sTitleById.put(id, t);
+                    }
+                } else {
+                    return;
                 }
             } else {
                 return;
             }
-        } else if (ex != null && !ex.isEmpty() && lastNid == 0) {
+        } else if (hasRecentUnboundLast) {
             // 目标 id 尚未由 param_notifyid 精确建档，且 sLastExtras 未归属其他 notifyId，
             // 仅在极短时间窗（<= 3000ms）内允许兜底绑定。
-            if (nowMs - at <= FALLBACK_WINDOW_MS) {
-                chosen = ex;
-                updateById = (id > 0);
-            }
+            chosen = ex;
+            updateById = (id > 0);
         }
 
         if (chosen == null || chosen.isEmpty()) return;
@@ -169,16 +183,30 @@ public final class NotifIntentStore {
     /**
      * 按通知 id 优先，其次按标题+正文取最近一次绑定的 extras。
      *
-     * id 命中时若存在已绑定标题记录，必须与本次查询标题严格一致（查询标题为空亦视为不一致），
-     * 否则视为通知 id 已被另一个会话复用，直接跳过 id 分支走标题匹配。
+     * id 命中时：
+     *   - 若存在已绑定标题记录，必须与本次查询标题严格一致（查询标题为空亦视为不一致）；
+     *   - 若尚未记录标题（bound == null），仅当该 id 为精确建档且仍在短窗（<= 5000ms）内才采信，
+     *     超窗或非精确建档的未确认映射不再盲信，跳过走标题匹配。
      */
     public static synchronized String lookup(int id, String title, String text) {
-        String want = com.islandrelay.ReplyKeys.normalizeTitle(title == null ? "" : title);
+        return lookup(id, title, text, System.currentTimeMillis());
+    }
+
+    static synchronized String lookup(int id, String title, String text, long nowMs) {
+        String want = com.islandrelay.ReplyKeys.stripUnreadSuffix(title == null ? "" : title);
         if (id > 0) {
             String bound = sTitleById.get(id);
-            if (bound == null || (!want.isEmpty() && bound.equals(want))) {
-                String v = sById.get(id);
-                if (v != null) return v;
+            if (bound != null) {
+                if (!want.isEmpty() && bound.equals(want)) {
+                    String v = sById.get(id);
+                    if (v != null) return v;
+                }
+            } else if (sExactIds.contains(id)) {
+                Long idAt = sIdAt.get(id);
+                if (idAt != null && nowMs - idAt >= 0 && nowMs - idAt <= UNBOUND_EXACT_LOOKUP_WINDOW_MS) {
+                    String v = sById.get(id);
+                    if (v != null) return v;
+                }
             }
         }
         if (want.isEmpty()) return null;
@@ -187,7 +215,7 @@ public final class NotifIntentStore {
 
     /** 按通知标题+正文取最近一次绑定的 extras；空标题直接返回 null，不走模糊兜底。 */
     public static synchronized String lookup(String title, String text) {
-        String t = com.islandrelay.ReplyKeys.normalizeTitle(title == null ? "" : title);
+        String t = com.islandrelay.ReplyKeys.stripUnreadSuffix(title == null ? "" : title);
         if (t.isEmpty()) return null;
         String b = text == null ? "" : text.trim();
         String key = t + "|" + b;
@@ -238,5 +266,10 @@ public final class NotifIntentStore {
     /** 仅测试用：查询指定 id 当前绑定的标题。 */
     static synchronized String boundTitleForTest(int id) {
         return sTitleById.get(id);
+    }
+
+    /** 仅测试用：查询指定 id 是否处于精确建档集合中。 */
+    static synchronized boolean isExactIdForTest(int id) {
+        return sExactIds.contains(id);
     }
 }

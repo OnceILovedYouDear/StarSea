@@ -15,10 +15,10 @@ final class DebugOps {
         if ("READY".equals(op)) return "OK\t" + Sender.ready();
         if ("HELP".equals(op)) return "OK\tPING|READY|SVC|RECENT|FRIENDS|WHO<tab>peer|REQ<tab>chatType<tab>peer<tab>b64";
         if ("SVC".equals(op)) return oneLine(Dumper.dumpServices(Sender.app()));
-        if ("KERNEL".equals(op)) return oneLine(Sender.dumpKernel());
-        if ("RECENT".equals(op)) return oneLine(Sender.dumpRecent());
-        if ("SNAP".equals(op)) return oneLine(RecentProbe.snapshot());
-        if ("MSGMETHODS".equals(op)) return oneLine(Sender.dumpMsgMethods());
+        if ("KERNEL".equals(op)) return oneLine(Struct.dumpKernel());
+        if ("RECENT".equals(op)) return oneLine(Struct.dumpRecent());
+        if ("SNAP".equals(op)) return oneLine(Dumper.dumpRecentSnapshot());
+        if ("MSGMETHODS".equals(op)) return oneLine(Struct.dumpMsgMethods());
         if ("SENDSIGS".equals(op)) return oneLine(SendProbe.dumpSendMsgSigs());
         if ("GENERATE".equals(op)) return oneLine(SendProbe.dumpGenerate());
         if ("TRYP".equals(op) && f.length >= 3) {
@@ -31,7 +31,7 @@ final class DebugOps {
             String r = Sender.resolveFor(f[1]);
             return "OK\t" + r;
         }
-        if ("ENTRYDUMP".equals(op)) return oneLine(RecentProbe.entryDump());
+        if ("ENTRYDUMP".equals(op)) return oneLine(Dumper.dumpRecentEntries());
         if ("PISTORE".equals(op)) return oneLine(NotifIntentStore.dump());
         if ("PI".equals(op) && f.length >= 2) {
             String text = null;

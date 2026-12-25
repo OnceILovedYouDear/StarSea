@@ -126,15 +126,16 @@ public final class RelayListener extends NotificationListenerService {
         CharSequence title = null, text = null, sub = null;
         Bundle ex = n.extras;
         if (ex != null) {
-            // 优先取 MessagingStyle 的会话标题：QQ 私聊/群聊通知的 EXTRA_TITLE 常是
-            // 「联系人：联系人」或「发送者：内容」或「联系人(N条新消息)」，
-            // 统一走 ReplyKeys.normalizeTitle，与 systemui 侧补丁/回复提交保持同一口径。
-            CharSequence rawTitle = ex.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE);
-            if (rawTitle == null || rawTitle.toString().trim().isEmpty()) {
-                rawTitle = ex.getCharSequence(Notification.EXTRA_TITLE);
-            }
-            if (rawTitle != null) {
-                title = ReplyKeys.normalizeTitle(rawTitle);
+            // EXTRA_CONVERSATION_TITLE 本身就是独立会话/群名，只去未读后缀、绝不截断冒号；
+            // 普通 EXTRA_TITLE 可能是「发送者：内容」形态，走 normalizeTitle。
+            CharSequence convTitle = ex.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE);
+            if (convTitle != null && !convTitle.toString().trim().isEmpty()) {
+                title = ReplyKeys.stripUnreadSuffix(convTitle);
+            } else {
+                CharSequence rawTitle = ex.getCharSequence(Notification.EXTRA_TITLE);
+                if (rawTitle != null) {
+                    title = ReplyKeys.normalizeTitle(rawTitle);
+                }
             }
             text = ex.getCharSequence(Notification.EXTRA_BIG_TEXT);
             if (text == null) text = ex.getCharSequence(Notification.EXTRA_TEXT);
@@ -179,8 +180,8 @@ public final class RelayListener extends NotificationListenerService {
         // 交给内容管理器统一排重、限额、投岛
         IslandBridge.get(this).content().ingest(p);
 
-        // 自检伪装 QQ 通知：ingest 后推进全链路模拟
-        if (SELF_PKG.equals(pkg) && TEST_TAG.equals(sbn.getTag())
+        // 自检伪装 QQ 通知：仅 debug 构建推进全链路模拟
+        if (BuildConfig.DEBUG && SELF_PKG.equals(pkg) && TEST_TAG.equals(sbn.getTag())
                 && text != null && text.toString().contains(SelfTestFlow.MARKER)) {
             SelfTestFlow.onFakeQqIngested(this, text.toString());
         }

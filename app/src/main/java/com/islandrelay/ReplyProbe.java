@@ -37,6 +37,7 @@ final class ReplyProbe {
      * @return true 表示至少有一次 send() 未抛异常
      */
     static boolean dumpAndTry(Context ctx, String pkg, String text) {
+        if (!BuildConfig.DEBUG) return false;
         StatusBarNotification[] arr;
         try {
             arr = RelayListener.activeSnapshot();
@@ -131,54 +132,28 @@ final class ReplyProbe {
     }
 
     /**
-     * 精确投递：只发 semantic==REPLY 或有 RemoteInput 的第一个 action。
-     * 用于正式链路，避免把文字灌进「标记已读」「删除」这类非回复 action。
-     */
-    /**
-     * 一级通道：把文字交给 systemui 进程去 send。
-     *
-     * 为何不在这里 send：
-     *   本进程的 NLS 拿到的通知是 NMS binder 序列化的副本，
-     *   actions 恒为 0，没有 PendingIntent。
-     *   PendingIntent 只存在于 systemui 进程内的那份对象上。
-     *   所以发广播让 systemui 侧的补丁去 send。
-     */
-    /**
-     * @deprecated v2.27 起改用 {@link #requestSysuiReply}（带 notifId/notifTag 与真实回执）。
-     *             这里保留仅为自检代码兼容，正式回复路径不再调用它。
-     */
-    @Deprecated
-    static boolean sendViaSystemUi(Context ctx, String pkg, String text) {
-        if (pkg == null || text == null || text.isEmpty()) return false;
-        try {
-            android.content.Intent i = new android.content.Intent("com.islandrelay.SYSUI_SEND");
-            i.setPackage("com.android.systemui");
-            i.putExtra("pkg", pkg);
-            i.putExtra("text", text);
-            String tok = ChannelAuth.get(ctx);
-            if (tok != null) i.putExtra("auth_token", tok);
-            ctx.sendBroadcast(i);
-            Log.i(TAG, "asked systemui to send pkg=" + pkg + " textLen=" + text.length());
-            return true;
-        } catch (Throwable t) {
-            Log.w(TAG, "sendViaSystemUi fail: " + t);
-            return false;
-        }
-    }
-
-    /**
      * 请 SystemUI 执行一次回复并等待真实结果。
      *
-     * 与 sendViaSystemUi 的区别：这里会阻塞到 SystemUI 回执（原生 RemoteInput 成功、
-     * 内核兜底成功、或失败），调用方据此决定是否在岛内显示成功，不再"广播发出即成功"。
+     * 会阻塞到 SystemUI 回执（原生 RemoteInput 成功、内核兜底成功、或失败），
+     * 调用方据此决定是否在岛内显示成功，不再"广播发出即成功"。
      *
      * @return {@link ReplyKeys#STATUS_OK_NATIVE} / {@link ReplyKeys#STATUS_OK_KERNEL} /
-     *         {@link ReplyKeys#STATUS_ERR}；超时返回 {@link ReplyKeys#STATUS_ERR}（reason=timeout）
+     *         {@link ReplyKeys#STATUS_ERR} / {@link ReplyKeys#STATUS_UNKNOWN}
      */
     static String requestSysuiReply(Context ctx, String pkg, int notifId, String notifTag,
                                     String conv, String hint, int chatType, String text,
                                     long timeoutMs) {
         if (ctx == null || pkg == null || text == null || text.isEmpty()) return ReplyKeys.STATUS_ERR;
+        String tok = null;
+        try {
+            tok = ChannelAuth.getOrCreate(ctx);
+        } catch (Throwable t) {
+            Log.w(TAG, "requestSysuiReply: channel token unavailable: " + t);
+        }
+        if (tok == null || tok.isEmpty()) {
+            Log.w(TAG, "requestSysuiReply: empty token, abort without waiting");
+            return ReplyKeys.STATUS_ERR;
+        }
         final String requestId = java.util.UUID.randomUUID().toString();
         final Pending pending = new Pending();
         sPending.put(requestId, pending);
@@ -193,8 +168,7 @@ final class ReplyProbe {
             i.putExtra(ReplyKeys.EXTRA_CHAT_TYPE, chatType);
             i.putExtra(ReplyKeys.EXTRA_REQUEST_ID, requestId);
             i.putExtra("text", text);
-            String tok = ChannelAuth.get(ctx);
-            if (tok != null) i.putExtra("auth_token", tok);
+            i.putExtra("auth_token", tok);
             ctx.sendBroadcast(i);
             Log.i(TAG, "asked systemui to exec reply req=" + requestId.substring(0, 8)
                     + " pkg=" + pkg + " id=" + notifId + " textLen=" + text.length());
@@ -208,6 +182,10 @@ final class ReplyProbe {
                 return ReplyKeys.STATUS_UNKNOWN;
             }
             return pending.status;
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            Log.w(TAG, "requestSysuiReply interrupted (outcome unknown) req=" + requestId.substring(0, 8));
+            return ReplyKeys.STATUS_UNKNOWN;
         } catch (Throwable t) {
             Log.w(TAG, "requestSysuiReply fail: " + t);
             return ReplyKeys.STATUS_ERR;
@@ -259,6 +237,16 @@ final class ReplyProbe {
                 continue;
             }
             if (ris == null || ris.length == 0) continue;
+
+            // 跳过 SystemUI 补丁注入的我方假 action（避免回投自身形成循环）
+            boolean isOurs = false;
+            for (RemoteInput ri : ris) {
+                if (ri != null && ReplyKeys.RESULT_KEY.equals(ri.getResultKey())) {
+                    isOurs = true;
+                    break;
+                }
+            }
+            if (isOurs) continue;
 
             int semantic = -1;
             try {

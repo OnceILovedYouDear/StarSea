@@ -88,7 +88,7 @@ final class ContactProbe {
             } else {
                 sb.append("  cls=").append(rc.getClass().getName()).append('\n');
                 for (Method m : rc.getClass().getMethods()) {
-                    String n = m.getName().toLowerCase();
+                    String n = m.getName().toLowerCase(java.util.Locale.ROOT);
                     if (!n.contains("recent") && !n.contains("contact")) continue;
                     if (m.getDeclaringClass() == Object.class) continue;
                     sb.append("  M ").append(m.getName()).append('(');

@@ -16,6 +16,7 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
+import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.FrameLayout;
@@ -25,7 +26,9 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 
 import java.io.BufferedReader;
+import java.io.Closeable;
 import java.io.InputStreamReader;
+import java.util.Locale;
 
 /**
  * StarSea 主界面（白色主题 + 果冻玻璃卡片 + 雾感自适应壁纸，全屏沉浸无边）：
@@ -53,10 +56,12 @@ public final class SetupActivity extends Activity {
     private static final int WARN = 0xFFD97706;
     private static final int DANGER = 0xFFDC2626;
 
+    private static volatile boolean sGranting = false;
+    private static volatile boolean sAutoGranted = false;
+
     private final Handler ui = new Handler(Looper.getMainLooper());
     private TextView modVal, apiVal, hookVal, rootVal, islandVal, verVal, actionResult;
     private Button restartBtn;
-    private volatile boolean granting = false;
     private boolean rootGateShown = false;
     private boolean rootDialogShowing = false;
 
@@ -69,7 +74,7 @@ public final class SetupActivity extends Activity {
         refresh();
         ui.postDelayed(this::refresh, 2500);
         checkRootGate();
-        autoGrantIfRoot();
+        autoGrantIfRoot(false);
     }
 
     private void setupWindow() {
@@ -114,7 +119,13 @@ public final class SetupActivity extends Activity {
         super.onResume();
         refresh();
         if (!rootGateShown) checkRootGate();
-        autoGrantIfRoot();
+        autoGrantIfRoot(false);
+    }
+
+    @Override
+    protected void onDestroy() {
+        ui.removeCallbacksAndMessages(null);
+        super.onDestroy();
     }
 
     // ───────────────────── Root 进入检测弹窗 ─────────────────────
@@ -189,7 +200,7 @@ public final class SetupActivity extends Activity {
                 if (!getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(KEY_ACK, false)) {
                     showAnnouncementDialog();
                 }
-                autoGrantIfRoot();
+                autoGrantIfRoot(false);
                 refresh();
             } else {
                 finishAffinity();
@@ -210,6 +221,7 @@ public final class SetupActivity extends Activity {
     // ───────────────────── 公告弹窗（15 秒倒计时） ─────────────────────
 
     private void showAnnouncementDialog() {
+        if (isFinishing() || isDestroyed()) return;
         final Dialog d = new Dialog(this);
         d.requestWindowFeature(Window.FEATURE_NO_TITLE);
         d.setCancelable(false);
@@ -273,7 +285,7 @@ public final class SetupActivity extends Activity {
         final int[] remain = {15};
         final Runnable tick = new Runnable() {
             @Override public void run() {
-                if (!d.isShowing()) return;
+                if (isFinishing() || isDestroyed() || !d.isShowing()) return;
                 if (remain[0] > 0) {
                     agree.setText("请阅读公告（" + remain[0] + "s）");
                     remain[0]--;
@@ -320,6 +332,12 @@ public final class SetupActivity extends Activity {
         scroll.setFillViewport(true);
         scroll.setClipToPadding(false);
         scroll.setPadding(0, statusBarHeight(), 0, navBarHeight());
+        scroll.setOnApplyWindowInsetsListener((v, insets) -> {
+            int top = extractStatusBarInset(insets);
+            int bottom = extractNavBarInset(insets);
+            v.setPadding(0, top > 0 ? top : statusBarHeight(), 0, bottom);
+            return insets;
+        });
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -332,7 +350,7 @@ public final class SetupActivity extends Activity {
         topBar.setGravity(Gravity.CENTER_VERTICAL);
 
         ImageView brand = new ImageView(this);
-        brand.setImageResource(R.drawable.ic_brand);
+        brand.setImageResource(R.mipmap.ic_launcher);
         brand.setScaleType(ImageView.ScaleType.CENTER_CROP);
         GradientDrawable bbg = new GradientDrawable();
         bbg.setColor(ACCENT);
@@ -551,13 +569,51 @@ public final class SetupActivity extends Activity {
     }
 
     private int statusBarHeight() {
-        int id = getResources().getIdentifier("status_bar_height", "dimen", "android");
-        return id > 0 ? getResources().getDimensionPixelSize(id) : dp(24);
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                int top = getWindowManager().getCurrentWindowMetrics().getWindowInsets()
+                        .getInsetsIgnoringVisibility(WindowInsets.Type.statusBars()).top;
+                if (top > 0) return top;
+            } else {
+                WindowInsets insets = getWindow().getDecorView().getRootWindowInsets();
+                int top = extractStatusBarInset(insets);
+                if (top > 0) return top;
+            }
+        } catch (Throwable ignored) {}
+        return dp(24);
     }
 
     private int navBarHeight() {
-        int id = getResources().getIdentifier("navigation_bar_height", "dimen", "android");
-        return id > 0 ? getResources().getDimensionPixelSize(id) : dp(24);
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                int bottom = getWindowManager().getCurrentWindowMetrics().getWindowInsets()
+                        .getInsetsIgnoringVisibility(WindowInsets.Type.navigationBars()).bottom;
+                if (bottom >= 0) return bottom;
+            } else {
+                WindowInsets insets = getWindow().getDecorView().getRootWindowInsets();
+                int bottom = extractNavBarInset(insets);
+                if (bottom >= 0) return bottom;
+            }
+        } catch (Throwable ignored) {}
+        return dp(24);
+    }
+
+    @SuppressWarnings("deprecation")
+    private int extractStatusBarInset(WindowInsets insets) {
+        if (insets == null) return 0;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            return insets.getInsetsIgnoringVisibility(WindowInsets.Type.statusBars()).top;
+        }
+        return insets.getSystemWindowInsetTop();
+    }
+
+    @SuppressWarnings("deprecation")
+    private int extractNavBarInset(WindowInsets insets) {
+        if (insets == null) return -1;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            return insets.getInsetsIgnoringVisibility(WindowInsets.Type.navigationBars()).bottom;
+        }
+        return insets.getSystemWindowInsetBottom();
     }
 
     private void setVal(TextView tv, String text, int color) {
@@ -632,12 +688,12 @@ public final class SetupActivity extends Activity {
 
     /** 检测 QQ 进程内 CommandServer 是否在线（优先读 .ilr_p，否则检查候选端口）。 */
     private String detectQqPort() {
-        String pf = execRoot("cat /data/user/0/com.tencent.mobileqq/files/.ilr_p 2>/dev/null");
+        String pf = execRoot("cat " + ChannelAuth.qqPortFile() + " 2>/dev/null; true");
         if (pf != null) {
             String p = pf.trim();
             if (p.matches("\\d{2,5}")) {
                 int port = Integer.parseInt(p);
-                String hex = String.format("%04X", port);
+                String hex = String.format(Locale.ROOT, "%04X", port);
                 String hit = execRoot("grep -i :" + hex + " /proc/net/tcp /proc/net/tcp6 2>/dev/null | head -1");
                 if (hit != null && !hit.trim().isEmpty()) return hit.trim();
             }
@@ -655,7 +711,7 @@ public final class SetupActivity extends Activity {
         String port = detectQqPort();
         boolean qqUp = port != null && !port.trim().isEmpty();
         String maps = execRoot("P=$(pidof com.tencent.mobileqq | awk '{print $1}'); "
-                + "[ -n \"$P\" ] && grep -a -c islandrelay /proc/$P/maps 2>/dev/null");
+                + "[ -n \"$P\" ] && grep -a -c islandrelay /proc/$P/maps 2>/dev/null; true");
         boolean inMaps = maps != null && !maps.trim().equals("0") && !maps.trim().isEmpty();
         if (qqUp || inMaps) return new String[]{"已成功", "1"};
         if (inLog) return new String[]{"待加载", "2"};
@@ -665,10 +721,11 @@ public final class SetupActivity extends Activity {
     /** 短状态文本：已激活 / 已启用未加载 / 未激活 / 未检测到LSPosed */
     private String detectModuleState() {
         String lsp = execRoot("test -d /data/adb/lspd && echo yes || echo no");
-        if (lsp == null || !lsp.contains("yes")) {
+        boolean hasLspd = lsp != null && lsp.contains("yes");
+        if (!hasLspd) {
             return "未检测到LSPosed";
         }
-        String db = execRoot("grep -a -c 'com.islandrelay' /data/adb/lspd/config/modules_config.db 2>/dev/null");
+        String db = execRoot("grep -a -c 'com.islandrelay' /data/adb/lspd/config/modules_config.db 2>/dev/null; true");
         boolean inConfig = db != null && !db.trim().equals("0") && !db.trim().isEmpty();
         String logHit = execRoot("L=$(ls -t /data/adb/lspd/log/modules_*.log 2>/dev/null | head -1); "
                 + "grep -a 'com.islandrelay' \"$L\" 2>/dev/null | grep -a -E "
@@ -676,18 +733,34 @@ public final class SetupActivity extends Activity {
         boolean loaded = logHit != null && !logHit.trim().isEmpty();
         String port = detectQqPort();
         boolean qqSideUp = port != null && !port.trim().isEmpty();
+        boolean serviceUp = XposedServiceHolder.available();
+        String sysCh = ChannelAuth.sysuiChannelFile();
+        String sysuiHit = execRoot(
+                "if [ -f " + sysCh + " ]; then "
+                + "dumpsys activity broadcasts 2>/dev/null | grep -m 1 -F '" + ReplyKeys.ACTION_REPLY_EXEC + "'; "
+                + "fi; true");
+        boolean sysuiSideUp = sysuiHit != null && !sysuiHit.trim().isEmpty();
 
-        Log.i(TAG, "detectModuleState inConfig=" + inConfig + " loaded=" + loaded + " qqSideUp=" + qqSideUp);
+        Log.i(TAG, "detectModuleState inConfig=" + inConfig + " loaded=" + loaded
+                + " qqSideUp=" + qqSideUp + " sysuiSideUp=" + sysuiSideUp + " serviceUp=" + serviceUp);
 
-        if (loaded || qqSideUp) return "已激活";
+        return resolveModuleState(true, inConfig, loaded, qqSideUp, sysuiSideUp, serviceUp);
+    }
+
+    /** 模块激活状态综合判定（纯静态方法，便于单元测试；适配 release 零日志）。 */
+    static String resolveModuleState(boolean hasLspd, boolean inConfig, boolean logLoaded,
+                                     boolean qqSideUp, boolean sysuiSideUp, boolean xposedServiceUp) {
+        if (!hasLspd) return "未检测到LSPosed";
+        if (logLoaded || qqSideUp || sysuiSideUp || xposedServiceUp) return "已激活";
         if (inConfig) return "已启用未加载";
         return "未激活";
     }
 
-    private void autoGrantIfRoot() {
-        synchronized (this) {
-            if (granting) return;
-            granting = true;
+    private void autoGrantIfRoot(boolean force) {
+        synchronized (SetupActivity.class) {
+            if (sGranting) return;
+            if (!force && sAutoGranted) return;
+            sGranting = true;
         }
         new Thread(() -> {
             try {
@@ -698,46 +771,68 @@ public final class SetupActivity extends Activity {
                 execRoot("dumpsys deviceidle whitelist +" + pkg);
                 execRoot("cmd appops set " + pkg + " RUN_IN_BACKGROUND allow; "
                         + "cmd appops set " + pkg + " RUN_ANY_IN_BACKGROUND allow; "
-                        + "cmd appops set " + pkg + " WAKE_LOCK allow");
+                        + "cmd appops set " + pkg + " WAKE_LOCK allow; "
+                        + "cmd appops set " + pkg + " RECEIVE_SENSITIVE_NOTIFICATIONS allow");
                 execRoot("am set-standby-bucket " + pkg + " active");
                 // 星流（AstraFlow）保活授权：ColorOS OplusAppStartupManager 会拦截
                 // systemui 经 PushSessionProvider 拉起星流（prevent start com.astraflow.tool），
                 // 星流进程一死，岛上回复会话就断，通知回复无法返回 QQ。
                 String astra = "com.astraflow.tool";
-                execRoot("dumpsys deviceidle whitelist +" + astra);
-                execRoot("cmd appops set " + astra + " RUN_IN_BACKGROUND allow; "
-                        + "cmd appops set " + astra + " RUN_ANY_IN_BACKGROUND allow; "
-                        + "cmd appops set " + astra + " WAKE_LOCK allow");
-                execRoot("am set-standby-bucket " + astra + " active; am set-inactive " + astra + " false");
-                // ColorOS Hans 会把后台进程标记 FROZEN，AMS 随之 DEFER_BY_OPLUS 无限期
-                // 挂起发往本应用的 manifest 广播（REPLY_RESULT 回复广播首当其冲）。
-                // cgroup.freeze=0 解不了这个状态位，必须用 AMS 的 sticky unfreeze。
-                execRoot("cmd activity unfreeze --sticky " + pkg + "; "
-                        + "cmd activity unfreeze --sticky " + astra);
-                // 看门狗脚本：动态读取本应用与 QQ 的 UID，每次启动重写并重启看门狗，
-                // 避免重装后 UID 变化（如 10035 → 10045）导致解冻失效。
                 String appUid = String.valueOf(android.os.Process.myUid());
                 String qqUid = detectUid("com.tencent.mobileqq");
                 String astraUid = detectUid(astra);
+                if (!astraUid.isEmpty()) {
+                    execRoot("dumpsys deviceidle whitelist +" + astra);
+                    execRoot("cmd appops set " + astra + " RUN_IN_BACKGROUND allow; "
+                            + "cmd appops set " + astra + " RUN_ANY_IN_BACKGROUND allow; "
+                            + "cmd appops set " + astra + " WAKE_LOCK allow");
+                    execRoot("am set-standby-bucket " + astra + " active; am set-inactive " + astra + " false");
+                    // ColorOS Hans 会把后台进程标记 FROZEN，AMS 随之 DEFER_BY_OPLUS 无限期
+                    // 挂起发往本应用的 manifest 广播（REPLY_RESULT 回复广播首当其冲）。
+                    // cgroup.freeze=0 解不了这个状态位，必须用 AMS 的 sticky unfreeze。
+                    execRoot("cmd activity unfreeze --sticky " + pkg + "; "
+                            + "cmd activity unfreeze --sticky " + astra);
+                } else {
+                    execRoot("cmd activity unfreeze --sticky " + pkg);
+                }
+                // 看门狗脚本：动态读取本应用与 QQ 的 UID，每次启动重写并重启看门狗，
+                // 避免重装后 UID 变化（如 10035 → 10045）导致解冻失效。
                 String wd = "/data/adb/service.d/01-islandrelay-watchdog.sh";
                 String script = buildWatchdogScript(pkg, appUid, qqUid, astraUid);
                 String b64 = android.util.Base64.encodeToString(
                         script.getBytes(java.nio.charset.StandardCharsets.UTF_8),
                         android.util.Base64.NO_WRAP);
                 execRoot(buildWatchdogInstallCmd(wd, b64));
-                Log.i(TAG, "autoGrant completed appUid=" + appUid + " qqUid=" + qqUid);
+                sAutoGranted = true;
+                Log.i(TAG, "autoGrant completed appUid=" + appUid + " qqUid=" + qqUid + " astraUid=" + astraUid);
             } catch (Throwable t) {
                 Log.w(TAG, "autoGrant fail: " + t);
             } finally {
-                granting = false;
+                sGranting = false;
                 ui.post(this::refresh);
             }
         }).start();
     }
 
+    /** 从应用 UID 推导 Android userId（主空间为 0，分身/多用户为 uid / 100000）。 */
+    static int parseUserIdFromUid(String uidStr) {
+        if (uidStr != null) {
+            String s = uidStr.trim();
+            if (s.matches("\\d{1,9}")) {
+                try {
+                    int uid = Integer.parseInt(s);
+                    if (uid >= 0) return uid / 100000;
+                } catch (Throwable ignored) {}
+            }
+        }
+        return 0;
+    }
+
     /**
      * 构造 root 保活看门狗脚本（纯静态方法，便于单元测试校验安全不变式）：
      *   - 所有 uid_ 路径展开均受 [ -n "$..._UID" ] 保护，防止空 UID 误展开为 uid_；
+     *   - APP_UID 与 ASTRA_UID 均纳入每 1s 快速 cgroup.freeze=0，消除星流 10s 拉锯抖动；
+     *   - 未装星流（-z "$ASTRA_UID"）时跳过整个星流保活/拉起分支，避免每 10s 白跑 dumpsys window；
      *   - pidof 结果按空白逐 PID 遍历设置 oom_score_adj；
      *   - 星流拉起后仅当原本明确不在前台、确实由本次 content query 成功拉起并误弹前景时才切回桌面，
      *     且仅在确认原本无星流任务栈且已退居后台后才移除新建任务栈，避免误杀正在使用的任务。
@@ -747,20 +842,26 @@ public final class SetupActivity extends Activity {
         String safeApp = appUid == null ? "" : appUid.trim();
         String safeQq = qqUid == null ? "" : qqUid.trim();
         String safeAstra = astraUid == null ? "" : astraUid.trim();
+        int userId = parseUserIdFromUid(safeApp);
+        String wakePath = String.join("/", "", "data", "user", String.valueOf(userId),
+                pkg, "files", "wake_qq");
         return "#!/system/bin/sh\n"
-                + "WAKE=/data/user/0/" + pkg + "/files/wake_qq\n"
+                + "WAKE=" + wakePath + "\n"
                 + "APP_UID=" + safeApp + "\n"
                 + "QQ_UID=" + safeQq + "\n"
                 + "ASTRA_UID=" + safeAstra + "\n"
                 // v2.27：boot 等待必须在 while 之外。放在循环体内等于每秒 fork 一次
                 // getprop（开机阶段 AMS 未就绪，unfreeze 也没意义）。
                 + "while [ \"$(getprop sys.boot_completed 2>/dev/null)\" != \"1\" ]; do sleep 2; done\n"
-                // 快检（1s）：wake_qq 需要秒级响应，cgroup 解冻只是写文件。
+                // 快检（1s）：wake_qq 需要秒级响应，APP_UID 与 ASTRA_UID 同步每 1s 解冻消除拉锯抖动。
                 // 慢检（10s）：cmd activity unfreeze 与保活巡检会 fork 多个进程。
                 + "TICK=0\n"
                 + "while true; do\n"
                 + "  if [ -n \"$APP_UID\" ]; then\n"
                 + "    for f in /sys/fs/cgroup/apps/uid_${APP_UID}/pid_*/cgroup.freeze; do [ -f \"$f\" ] && echo 0 > \"$f\" 2>/dev/null; done\n"
+                + "  fi\n"
+                + "  if [ -n \"$ASTRA_UID\" ]; then\n"
+                + "    for f in /sys/fs/cgroup/apps/uid_${ASTRA_UID}/pid_*/cgroup.freeze; do [ -f \"$f\" ] && echo 0 > \"$f\" 2>/dev/null; done\n"
                 + "  fi\n"
                 + "  if [ -f \"$WAKE\" ]; then\n"
                 + "    rm -f \"$WAKE\" 2>/dev/null\n"
@@ -771,48 +872,46 @@ public final class SetupActivity extends Activity {
                 + "  if [ $((TICK % 10)) -eq 0 ]; then\n"
                 // 每轮重申 sticky unfreeze：Hans 会随进程状态重新冻结，不重申广播会被挂起。
                 + "    cmd activity unfreeze --sticky " + pkg + " >/dev/null 2>&1\n"
-                + "    cmd activity unfreeze --sticky " + astra + " >/dev/null 2>&1\n"
                 + "    P=$(pidof " + pkg + " 2>/dev/null)\n"
                 + "    if [ -z \"$P\" ]; then\n"
                 + "      am start-foreground-service -n " + pkg + "/.KeepAlive >/dev/null 2>&1\n"
                 + "    else\n"
                 + "      for p in $P; do echo -900 > /proc/$p/oom_score_adj 2>/dev/null; done\n"
                 + "    fi\n"
-                // 星流保活：进程不在且确认当前前台非星流时才用 provider 拉起；
-                // 仅在本次 content query 成功并意外弹前台时切回桌面，且仅移除本次新建的后台任务栈。
-                + "    AP=$(pidof " + astra + " 2>/dev/null)\n"
-                + "    if [ -z \"$AP\" ]; then\n"
-                + "      FOCUS=$(dumpsys window 2>/dev/null | grep mCurrentFocus)\n"
-                + "      case \"$FOCUS\" in\n"
-                + "        \"\"|*com.astraflow.tool*) ;;\n"
-                + "        *)\n"
-                + "          PREV_TID=$(am stack list 2>/dev/null | grep com.astraflow.tool | grep -o 'taskId=[0-9]*' | head -1 | cut -d= -f2)\n"
-                + "          if content query --uri content://com.astraflow.tool.proxy >/dev/null 2>&1; then\n"
-                + "            sleep 1\n"
-                + "            FOCUS2=$(dumpsys window 2>/dev/null | grep mCurrentFocus)\n"
-                + "            case \"$FOCUS2\" in\n"
-                + "              *com.astraflow.tool*)\n"
-                + "                input keyevent KEYCODE_HOME\n"
-                + "                sleep 1\n"
-                + "                FOCUS3=$(dumpsys window 2>/dev/null | grep mCurrentFocus)\n"
-                + "                case \"$FOCUS3\" in\n"
-                + "                  *com.astraflow.tool*) ;;\n"
-                + "                  *)\n"
-                + "                    if [ -z \"$PREV_TID\" ]; then\n"
-                + "                      TID=$(am stack list 2>/dev/null | grep com.astraflow.tool | grep -o 'taskId=[0-9]*' | head -1 | cut -d= -f2)\n"
-                + "                      [ -n \"$TID\" ] && am stack remove \"$TID\" >/dev/null 2>&1\n"
-                + "                    fi\n"
-                + "                    ;;\n"
-                + "                esac\n"
-                + "                ;;\n"
-                + "            esac\n"
-                + "          fi\n"
-                + "          ;;\n"
-                + "      esac\n"
-                + "    else\n"
-                + "      for p in $AP; do echo -900 > /proc/$p/oom_score_adj 2>/dev/null; done\n"
-                + "      if [ -n \"$ASTRA_UID\" ]; then\n"
-                + "        for f in /sys/fs/cgroup/apps/uid_${ASTRA_UID}/pid_*/cgroup.freeze; do [ -f \"$f\" ] && echo 0 > \"$f\" 2>/dev/null; done\n"
+                // 星流保活：仅在已安装星流（-n "$ASTRA_UID"）时执行，避免未装星流每 10s 白跑 dumpsys window。
+                + "    if [ -n \"$ASTRA_UID\" ]; then\n"
+                + "      cmd activity unfreeze --sticky " + astra + " >/dev/null 2>&1\n"
+                + "      AP=$(pidof " + astra + " 2>/dev/null)\n"
+                + "      if [ -z \"$AP\" ]; then\n"
+                + "        FOCUS=$(dumpsys window 2>/dev/null | grep mCurrentFocus)\n"
+                + "        case \"$FOCUS\" in\n"
+                + "          \"\"|*com.astraflow.tool*) ;;\n"
+                + "          *)\n"
+                + "            PREV_TID=$(am stack list 2>/dev/null | grep com.astraflow.tool | grep -o 'taskId=[0-9]*' | head -1 | cut -d= -f2)\n"
+                + "            if content query --uri content://com.astraflow.tool.proxy >/dev/null 2>&1; then\n"
+                + "              sleep 1\n"
+                + "              FOCUS2=$(dumpsys window 2>/dev/null | grep mCurrentFocus)\n"
+                + "              case \"$FOCUS2\" in\n"
+                + "                *com.astraflow.tool*)\n"
+                + "                  input keyevent KEYCODE_HOME\n"
+                + "                  sleep 1\n"
+                + "                  FOCUS3=$(dumpsys window 2>/dev/null | grep mCurrentFocus)\n"
+                + "                  case \"$FOCUS3\" in\n"
+                + "                    *com.astraflow.tool*) ;;\n"
+                + "                    *)\n"
+                + "                      if [ -z \"$PREV_TID\" ]; then\n"
+                + "                        TID=$(am stack list 2>/dev/null | grep com.astraflow.tool | grep -o 'taskId=[0-9]*' | head -1 | cut -d= -f2)\n"
+                + "                        [ -n \"$TID\" ] && am stack remove \"$TID\" >/dev/null 2>&1\n"
+                + "                      fi\n"
+                + "                      ;;\n"
+                + "                  esac\n"
+                + "                  ;;\n"
+                + "              esac\n"
+                + "            fi\n"
+                + "            ;;\n"
+                + "        esac\n"
+                + "      else\n"
+                + "        for p in $AP; do echo -900 > /proc/$p/oom_score_adj 2>/dev/null; done\n"
                 + "      fi\n"
                 + "    fi\n"
                 + "  fi\n"
@@ -823,32 +922,50 @@ public final class SetupActivity extends Activity {
 
     /**
      * 构造写入并重启看门狗的 shell 命令：
-     * awk 同时匹配 sh / /system/bin/sh / 直接执行 wd，并排除当前执行壳进程（self=$$），
-     * 防止开机自启（/system/bin/sh）与前台重拉（sh）叠加多个看门狗进程。
+     *   - 先写 .tmp 并 chmod 755 后 mv -f 原子替换，避免半写窗口；
+     *   - awk 按整行 $0 包含脚本路径匹配（覆盖 sh / /system/bin/sh / busybox sh / 直接执行），
+     *     并排除当前执行壳（$1!=self）、awk 自身与安装器命令本身。
      */
     static String buildWatchdogInstallCmd(String wd, String b64) {
-        return "mkdir -p /data/adb/service.d; "
-                + "echo '" + b64 + "' | base64 -d > " + wd + "; chmod 755 " + wd + "; "
+        String tmp = wd + ".tmp";
+        return "mkdir -p /data/adb/service.d && "
+                + "echo '" + b64 + "' | base64 -d > " + tmp + " && "
+                + "chmod 755 " + tmp + " && "
+                + "mv -f " + tmp + " " + wd + " || exit 1; "
                 + "OLD=$(ps -A -o PID,ARGS | awk -v wd=\"" + wd + "\" -v self=\"$$\" "
-                + "'($2==wd || (($2==\"sh\" || $2==\"/system/bin/sh\") && $3==wd)) && $1!=self {print $1}'); "
+                + "'index($0, wd)>0 && $1!=self && index($0, \"awk\")==0 "
+                + "&& index($0, \"base64\")==0 && index($0, \"setsid\")==0 {print $1}'); "
                 + "[ -n \"$OLD\" ] && kill $OLD 2>/dev/null; "
                 + "setsid /system/bin/sh " + wd + " </dev/null >/dev/null 2>&1 &";
+    }
+
+    /** 校验应用 UID 是否有效：排除 0 / 999 私有 mount namespace 假 UID，兼容多用户 7 位 UID。 */
+    static boolean isValidUid(String raw) {
+        if (raw == null) return false;
+        String s = raw.trim();
+        if (!s.matches("\\d{4,7}") || "999".equals(s)) return false;
+        try {
+            int u = Integer.parseInt(s);
+            return u >= 1000 && u != 999;
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     /**
      * v2.17：改用 PackageManager 取真实 app UID。旧实现用 root stat /data/data/<pkg>，
      * 在 app 私有 mount namespace 下解析成 0（QQ）/ 999（星流系统用户号），导致看门狗
-     * 拿 uid_0 / uid_999 去解冻 cgroup，对 QQ 与星流完全无效。同时删除硬编码 10375 兜底。
+     * 拿 uid_0 / uid_999 去解冻 cgroup，对 QQ 与星流完全无效。同时删除硬编码兜底并排除 999。
      */
     private String detectUid(String pkg) {
         try {
             int uid = getPackageManager().getPackageUid(pkg, 0);
-            if (uid > 0) return String.valueOf(uid);
+            if (uid >= 1000 && uid != 999) return String.valueOf(uid);
         } catch (Throwable ignored) {}
-        String out = execRoot("stat -c %u /data/data/" + pkg + " 2>/dev/null");
-        if (out != null) {
-            String s = out.trim();
-            if (s.matches("\\d{2,6}")) return s;
+        String pkgDir = ChannelAuth.pkgDataDir(ChannelAuth.currentUserId(), pkg);
+        String out = execRoot("stat -c %u " + pkgDir + " 2>/dev/null");
+        if (out != null && isValidUid(out)) {
+            return out.trim();
         }
         Log.w(TAG, "detectUid fail pkg=" + pkg);
         return "";
@@ -861,7 +978,7 @@ public final class SetupActivity extends Activity {
         actionResult.setText("正在重启作用域（QQ / SystemUI）…");
         new Thread(() -> {
             // 先重启 SystemUI（ColorOS 会自动拉起）
-            execRoot("P=$(pidof com.android.systemui); [ -n \"$P\" ] && kill $P");
+            execRoot("P=$(pidof com.android.systemui); [ -n \"$P\" ] && kill $P; true");
             // 重启 QQ：force-stop 后必须重新拉起，否则 QQ 进入 stopped 状态收不到推送、CommandServer 也不会监听
             // ColorOS 上 am start -a MAIN -c LAUNCHER -p <pkg> 解析失败（unable to
             // resolve Intent，实测 2026-12-24），必须用显式组件。
@@ -880,8 +997,8 @@ public final class SetupActivity extends Activity {
             Log.i(TAG, "restartScope: QQ restarted, portUp=" + up);
             // SystemUI 重启会断开星流的 PushSessionProvider 连接；重新拉起星流，
             // 避免岛内回复会话失效（回复无法返回 QQ）。
-            execRoot("am start -n com.astraflow.tool/.LauncherBlueLight >/dev/null 2>&1");
-            autoGrantIfRoot();
+            execRoot("am start -n com.astraflow.tool/.LauncherBlueLight >/dev/null 2>&1; true");
+            autoGrantIfRoot(true);
             final boolean fup = up;
             ui.postDelayed(() -> {
                 restartBtn.setEnabled(true);
@@ -905,7 +1022,7 @@ public final class SetupActivity extends Activity {
 
     /**
      * v2.17：优先 su -M -c（全局 mount namespace；看门狗写 /data/adb、app 读 QQ/systemui 文件都在真实视图），
-     * 并对子进程加 8s 超时 + destroyForcibly，避免 root daemon 异常时永久阻塞后台线程。
+     * 并对子进程加 8s 超时 + destroyForcibly；v2.31：仅在 exitValue()==0 时采信输出，失败尝试下一候选 su。
      */
     private String execRoot(String cmd) {
         String[][] cands = {
@@ -932,16 +1049,33 @@ public final class SetupActivity extends Activity {
                 if (!done) {
                     p.destroyForcibly();
                     Log.w(TAG, "execRoot timeout, killed");
+                    reader.join(300);
+                    continue;
                 }
                 reader.join(600);
-                return sb.toString();
+                if (p.exitValue() == 0) {
+                    return sb.toString();
+                }
             } catch (Throwable t) {
                 // try next candidate
             } finally {
-                if (p != null) try { p.destroy(); } catch (Throwable ignored) {}
+                if (p != null) {
+                    closeQuietly(p.getOutputStream());
+                    closeQuietly(p.getInputStream());
+                    closeQuietly(p.getErrorStream());
+                    try {
+                        if (p.isAlive()) p.destroyForcibly();
+                        else p.destroy();
+                    } catch (Throwable ignored) {}
+                }
             }
         }
         return null;
+    }
+
+    private static void closeQuietly(Closeable c) {
+        if (c == null) return;
+        try { c.close(); } catch (Throwable ignored) {}
     }
 
     private void send(String action, boolean foreground) {

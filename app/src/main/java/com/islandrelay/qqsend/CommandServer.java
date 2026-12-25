@@ -50,10 +50,34 @@ public final class CommandServer {
      * v2.24：文件保留在 QQ 私有 filesDir（SELinux 不允许 untrusted_app 读 /data/local/tmp，
      * 实测 shell_data_file 域被拒），但改成随机文件名 + 由 EnvSpoof 对 QQ 的 Java 文件枚举
      * 与路径探测做定向隐藏，降低被常规扫描发现的机会。
+     * v2.31：按当前进程 userId 动态生成路径，兼容多用户/分身并消除硬编码路径警告。
      */
-    static final String FILE_DIR = "/data/user/0/com.tencent.mobileqq/files";
-    static final String TOKEN_FILE = FILE_DIR + "/.ilr_t";
-    static final String PORT_FILE = FILE_DIR + "/.ilr_p";
+    static int currentUserId() {
+        try {
+            int uid = android.os.Process.myUid();
+            return uid > 0 ? uid / 100000 : 0;
+        } catch (Throwable t) {
+            return 0;
+        }
+    }
+
+    static String qqFilesDir(int userId) {
+        int u = Math.max(0, userId);
+        return String.join("/", "", "data", "user", String.valueOf(u),
+                "com.tencent.mobileqq", "files");
+    }
+
+    static String fileDir() {
+        return qqFilesDir(currentUserId());
+    }
+
+    static String tokenFile() {
+        return fileDir() + "/.ilr_t";
+    }
+
+    static String portFile() {
+        return fileDir() + "/.ilr_p";
+    }
 
     /** 目录与文件的期望属主（QQ uid）与最大允许权限位。 */
     private static final int TOKEN_MAX_SIZE = 256;
@@ -115,7 +139,7 @@ public final class CommandServer {
      * File 的存在性判断，直接走 FileInputStream；失败再退回 root 直读兜底。
      */
     private static String readTokenFromFile() {
-        try (FileInputStream in = new FileInputStream(TOKEN_FILE)) {
+        try (FileInputStream in = new FileInputStream(tokenFile())) {
             byte[] buf = new byte[TOKEN_MAX_SIZE];
             int n = in.read(buf);
             if (n <= 0) return null;
@@ -127,9 +151,10 @@ public final class CommandServer {
 
     private static void writePortFile(int port) {
         try {
-            File f = new File(PORT_FILE);
+            String path = portFile();
+            File f = new File(path);
             if (f.getParentFile() != null) f.getParentFile().mkdirs();
-            File tmp = new File(PORT_FILE + ".tmp");
+            File tmp = new File(path + ".tmp");
             try (java.io.FileOutputStream out = new java.io.FileOutputStream(tmp)) {
                 out.write(String.valueOf(port).getBytes(StandardCharsets.UTF_8));
                 out.flush();
@@ -356,9 +381,60 @@ public final class CommandServer {
         }
     }
 
+    /** TOP 解析回调（默认委托 RecentProbe，包级接口便于纯 JVM 单测）。 */
+    interface TopResolver {
+        RecentProbe.TopResult resolve(String title, long postedAt, String text, int notifId);
+    }
+
+    /** REQ 发送回调（默认委托 Sender，包级接口便于纯 JVM 单测）。 */
+    interface ReqExecutor {
+        long sendDirect(int chatType, String peerUid, String text);
+        long sendByName(int chatType, String peer, String text, String hint, int chatTypeHint, int notifId);
+    }
+
+    private static final TopResolver DEFAULT_TOP_RESOLVER = RecentProbe::findTopEx;
+
+    private static final ReqExecutor DEFAULT_REQ_EXECUTOR = new ReqExecutor() {
+        @Override
+        public long sendDirect(int chatType, String peerUid, String text) {
+            return Sender.sendDirect(chatType, peerUid, text);
+        }
+
+        @Override
+        public long sendByName(int chatType, String peer, String text, String hint,
+                               int chatTypeHint, int notifId) {
+            return Sender.send(chatType, peer, text, hint, chatTypeHint, notifId);
+        }
+    };
+
+    private static byte[] decodeBase64(String b64) {
+        return java.util.Base64.getDecoder().decode(b64);
+    }
+
+    /** 将 TOP 查询结果编码为协议响应行；无合法 peerUid 时 fail-closed 返回 ERR\tno-match。 */
+    static String formatTopResult(RecentProbe.TopResult r) {
+        if (r == null || r.entry == null) return "ERR\tno-match";
+        RecentProbe.Entry e = r.entry;
+        if (!Sender.isValidPeerUid(e.chatType, e.peerUid)) return "ERR\tno-match";
+        return "OK\t" + e.chatType + "\t" + e.peerUid + "\t"
+                + (e.contactId == null ? "" : e.contactId)
+                + "\t" + e.lastTime + "\t" + (r.confident ? "1" : "0");
+    }
+
+    /** 将 Sender 发送返回值编码为协议响应行，区分成功 / 回调超时未知 / 明确失败。 */
+    static String formatSendResult(long msgId) {
+        if (msgId > 0) return "OK\t" + msgId;
+        if (msgId == Sender.RESULT_TIMEOUT_UNKNOWN) return "UNKNOWN\tcallback-timeout";
+        return "ERR\tsend-failed";
+    }
+
     /** TOP：按会话名 + postedAt/正文/notifId 精确解析最近会话。 */
     private static String handleTop(String[] f) {
-        if (f.length < 2) return "ERR\tneed-name";
+        return handleTop(f, DEFAULT_TOP_RESOLVER);
+    }
+
+    static String handleTop(String[] f, TopResolver resolver) {
+        if (f == null || f.length < 2) return "ERR\tneed-name";
         long postedAt = 0;
         if (f.length >= 3) {
             try { postedAt = Long.parseLong(f[2]); } catch (Throwable ignored) {}
@@ -366,28 +442,35 @@ public final class CommandServer {
         String text = null;
         if (f.length >= 4 && !f[3].isEmpty()) {
             try {
-                text = new String(android.util.Base64.decode(f[3], android.util.Base64.NO_WRAP),
-                        StandardCharsets.UTF_8);
+                text = new String(decodeBase64(f[3]), StandardCharsets.UTF_8);
             } catch (Throwable ignored) {}
         }
         int notifId = 0;
         if (f.length >= 5 && !f[4].isEmpty()) {
             try { notifId = Integer.parseInt(f[4]); } catch (Throwable ignored) {}
         }
-        RecentProbe.TopResult r = RecentProbe.findTopEx(f[1], postedAt, text, notifId);
-        if (r == null || r.entry == null) return "ERR\tno-match";
-        RecentProbe.Entry e = r.entry;
-        String uid = (e.peerUid != null && !e.peerUid.isEmpty()) ? e.peerUid : e.contactId;
-        Log.i(TAG, "TOP nameLen=" + (f[1] == null ? 0 : f[1].length())
-                + " postedAt=" + postedAt + " textLen=" + (text == null ? 0 : text.length())
-                + " -> chatType=" + e.chatType + " confident=" + r.confident);
-        return "OK\t" + e.chatType + "\t" + uid + "\t" + (e.contactId == null ? "" : e.contactId)
-                + "\t" + e.lastTime + "\t" + (r.confident ? "1" : "0");
+        RecentProbe.TopResult r = resolver.resolve(f[1], postedAt, text, notifId);
+        String resp = formatTopResult(r);
+        if (r != null && r.entry != null) {
+            if (resp.startsWith("OK\t")) {
+                Log.i(TAG, "TOP nameLen=" + (f[1] == null ? 0 : f[1].length())
+                        + " postedAt=" + postedAt + " textLen=" + (text == null ? 0 : text.length())
+                        + " -> chatType=" + r.entry.chatType + " confident=" + r.confident);
+            } else {
+                Log.w(TAG, "TOP reject invalid peerUid chatType=" + r.entry.chatType
+                        + " uidLen=" + (r.entry.peerUid == null ? 0 : r.entry.peerUid.length()));
+            }
+        }
+        return resp;
     }
 
     /** REQ：发送消息（生产/调试均保留）。 */
     private static String handleReq(String[] f) {
-        if (f.length < 4) return "ERR\tbad-args";
+        return handleReq(f, DEFAULT_REQ_EXECUTOR);
+    }
+
+    static String handleReq(String[] f, ReqExecutor executor) {
+        if (f == null || f.length < 4) return "ERR\tbad-args";
         int chatType;
         try {
             chatType = Integer.parseInt(f[1]);
@@ -397,8 +480,7 @@ public final class CommandServer {
         String peer = f[2];
         String text;
         try {
-            text = new String(android.util.Base64.decode(f[3], android.util.Base64.NO_WRAP),
-                    StandardCharsets.UTF_8);
+            text = new String(decodeBase64(f[3]), StandardCharsets.UTF_8);
         } catch (Throwable t) {
             return "ERR\tbad-b64";
         }
@@ -410,7 +492,7 @@ public final class CommandServer {
         if (f.length >= 8 && !f[7].isEmpty()) {
             try { notifId = Integer.parseInt(f[7]); } catch (Throwable ignored) {}
         }
-        if (peer.isEmpty()) return "ERR\tempty-peer";
+        if (peer == null || peer.isEmpty()) return "ERR\tempty-peer";
         if (text.isEmpty()) return "ERR\tempty-text";
 
         long msgId;
@@ -419,21 +501,14 @@ public final class CommandServer {
             if (resolvedType != null && !resolvedType.isEmpty()) {
                 try { ct = Integer.parseInt(resolvedType); } catch (Throwable ignored) {}
             }
-            msgId = Sender.sendDirect(ct, resolvedUid, text);
+            msgId = executor.sendDirect(ct, resolvedUid, text);
             Log.i(TAG, "REQ direct chatType=" + ct + " textLen=" + text.length());
         } else {
-            msgId = Sender.send(chatType, peer, text, hint, chatType, notifId);
+            msgId = executor.sendByName(chatType, peer, text, hint, chatType, notifId);
             Log.i(TAG, "REQ name chatType=" + chatType + " textLen=" + text.length()
                     + " notifId=" + notifId);
         }
-        if (msgId <= 0) return "ERR\tsend-failed";
-        return "OK\t" + msgId;
-    }
-
-    /** 多行结果压成单行返回（\n → \\n），客户端按需还原。 */
-    private static String oneLine(String s) {
-        if (s == null) return "OK\t";
-        return "OK\t" + s.replace("\r", "").replace("\n", "\\n");
+        return formatSendResult(msgId);
     }
 
     static int listeningPort() {

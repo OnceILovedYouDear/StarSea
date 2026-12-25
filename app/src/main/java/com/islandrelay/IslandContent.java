@@ -52,6 +52,9 @@ public final class IslandContent {
     private final LinkedHashMap<String, Item> items =
             new LinkedHashMap<>(8, 0.75f, false);
 
+    /** 单调递增版本号计数器，用于防止同 activityId 新旧消息交替时的 ABA 误删。 */
+    private long nextVersion = 1L;
+
     /** 最近一次投递失败的 activityId，用于重试。 */
     private String lastFailedId;
 
@@ -75,9 +78,44 @@ public final class IslandContent {
         String resolvedTitle;
         /** 未读消息累计条数（同 key 更新时自增）。 */
         int count = 1;
+        /** 单调版本号：每次新建或 ingest 更新自增。 */
+        long version;
     }
 
-    private IslandContent(IslandBridge bridge) {
+    /** 回复提交期间持有的不可变快照，彻底消除异步线程无锁读取可变 Item 字段的问题。 */
+    static final class SubmitSnapshot {
+        final String activityId;
+        final String pkg;
+        final String appLabel;
+        final String title;
+        final String peerHint;
+        final int chatTypeHint;
+        final int notifId;
+        final String notifTag;
+        final Notification notification;
+        final String resolvedUid;
+        final int resolvedType;
+        final String resolvedTitle;
+        final long version;
+
+        SubmitSnapshot(Item it) {
+            this.activityId = it.activityId;
+            this.pkg = it.pkg;
+            this.appLabel = it.appLabel;
+            this.title = it.title;
+            this.peerHint = it.peerHint;
+            this.chatTypeHint = it.chatTypeHint;
+            this.notifId = it.notifId;
+            this.notifTag = it.notifTag;
+            this.notification = it.notification;
+            this.resolvedUid = it.resolvedUid;
+            this.resolvedType = it.resolvedType;
+            this.resolvedTitle = it.resolvedTitle;
+            this.version = it.version;
+        }
+    }
+
+    IslandContent(IslandBridge bridge) {
         this.bridge = bridge;
     }
 
@@ -113,12 +151,13 @@ public final class IslandContent {
             old.peerHint = p.peerHint;
             old.chatTypeHint = p.chatTypeHint;
             old.count++;
+            old.version = nextVersion++;
             old.notification = p.notification;
             old.postedAt = p.postedAt;
             old.resolvedUid = null;
             old.resolvedType = 0;
             old.resolvedTitle = null;
-            Log.i(TAG, "ingest update " + activityId + " count=" + old.count);
+            Log.i(TAG, "ingest update " + activityId + " count=" + old.count + " ver=" + old.version);
             push(old);
             return;
         }
@@ -126,7 +165,7 @@ public final class IslandContent {
         Item it = new Item();
         it.activityId = activityId;
         it.pkg = p.pkg;
-        it.appLabel = bridge.labelOf(p.pkg);
+        it.appLabel = bridge == null ? (p.pkg == null ? "?" : p.pkg) : bridge.labelOf(p.pkg);
         it.title = clip(p.title == null ? it.appLabel : p.title, MAX_TITLE);
         it.body = clip(p.text, MAX_BODY);
         it.notifId = p.id;
@@ -136,6 +175,7 @@ public final class IslandContent {
         it.notification = p.notification;
         it.peerHint = p.peerHint;
         it.chatTypeHint = p.chatTypeHint;
+        it.version = nextVersion++;
 
         items.put(activityId, it);
         Log.i(TAG, "ingest new " + activityId + " bodyLen=" + (it.body == null ? 0 : it.body.length()));
@@ -165,12 +205,12 @@ public final class IslandContent {
             if (victim == null) break;
             items.remove(victim);
             Log.i(TAG, "evict " + victim + " (cap " + MAX_CONCURRENT + ")");
-            bridge.end(victim);
+            if (bridge != null) bridge.end(victim);
         }
     }
 
     private void push(Item it) {
-        bridge.start(it, this::onPushFailed);
+        if (bridge != null) bridge.start(it, this::onPushFailed);
     }
 
     private void onPushFailed(String activityId) {
@@ -211,8 +251,12 @@ public final class IslandContent {
         }
     }
 
-    /** 正在发送中的 activityId，防止重复点击/重放导致同一回复发多次。 */
+    /** 正在发送中的 "activityId#version"，防重复点击/重放且不阻塞同 id 新版本回复。 */
     private final java.util.Set<String> inflight = new java.util.HashSet<>();
+
+    static String inflightKey(String activityId, long version) {
+        return activityId + "#" + version;
+    }
 
     /** 回复先于通知 ingest 到达时的独立包装对象（替代 \u0000 字符串拼接）。 */
     static final class PendingReply {
@@ -297,75 +341,108 @@ public final class IslandContent {
 
     /** 完整提交：conv 会话标题 + hint（shortcutId/channelId）+ chatTypeHint（1私聊 2群）。 */
     public void onSubmit(String activityId, String text, String conv, String hint, int chatTypeHint) {
+        onSubmit(activityId, text, conv, hint, chatTypeHint, null);
+    }
+
+    /** 带完成回调的完整提交（供 BroadcastReceiver.goAsync() 释放 PendingResult）。 */
+    public void onSubmit(String activityId, String text, String conv, String hint,
+                         int chatTypeHint, Runnable onComplete) {
+        if (text == null || text.trim().isEmpty()) {
+            runQuietly(onComplete);
+            return;
+        }
+        final String t = text.trim();
         final Item it;
+        final SubmitSnapshot snap;
+        final String inflightKey;
+        final String useConv;
+        final String useHint;
+        final int useChatType;
+        final String matchedResolvedUid;
+        final int matchedResolvedType;
+
         synchronized (this) {
             it = items.get(activityId);
             if (it == null) {
-                if (text != null && !text.trim().isEmpty()) {
-                    long now = System.currentTimeMillis();
-                    pendingReplies.put(activityId,
-                            new PendingReply(text.trim(), conv, hint, chatTypeHint, now), now);
-                    Log.i(TAG, "submit queued (no item yet) " + activityId);
-                }
+                long now = System.currentTimeMillis();
+                pendingReplies.put(activityId,
+                        new PendingReply(t, conv, hint, chatTypeHint, now), now);
+                Log.i(TAG, "submit queued (no item yet) " + activityId);
+                runQuietly(onComplete);
                 return;
             }
-            if (!inflight.add(activityId)) {
-                Log.i(TAG, "submit ignored (inflight) " + activityId);
+            inflightKey = inflightKey(activityId, it.version);
+            if (!inflight.add(inflightKey)) {
+                Log.i(TAG, "submit ignored (inflight) " + inflightKey);
+                runQuietly(onComplete);
                 return;
             }
-        }
-        if (text == null || text.trim().isEmpty()) {
-            synchronized (this) { inflight.remove(activityId); }
-            return;
+            snap = new SubmitSnapshot(it);
+            useConv = (conv != null && !conv.trim().isEmpty())
+                    ? ReplyKeys.stripUnreadSuffix(conv) : snap.title;
+            useHint = (hint != null && !hint.trim().isEmpty()) ? hint.trim()
+                    : (snap.peerHint == null ? "" : snap.peerHint);
+            useChatType = chatTypeHint != 0 ? chatTypeHint : snap.chatTypeHint;
+            // 只有通知到达时锁定的会话名与本次回复的目标名一致才复用，避免串人
+            if (snap.resolvedUid != null && snap.resolvedTitle != null
+                    && snap.resolvedTitle.equals(useConv)) {
+                matchedResolvedUid = snap.resolvedUid;
+                matchedResolvedType = snap.resolvedType;
+            } else {
+                matchedResolvedUid = null;
+                matchedResolvedType = 0;
+            }
         }
 
-        final String t = text.trim();
-        final String useConv = (conv != null && !conv.trim().isEmpty())
-                ? ReplyKeys.normalizeTitle(conv) : it.title;
-        final String useHint = (hint != null && !hint.trim().isEmpty()) ? hint.trim()
-                : (it.peerHint == null ? "" : it.peerHint);
-        final int useChatType = chatTypeHint != 0 ? chatTypeHint : it.chatTypeHint;
-        Log.i(TAG, "submit target=" + activityId + " convLen=" + (useConv == null ? 0 : useConv.length())
+        Log.i(TAG, "submit target=" + inflightKey + " convLen=" + (useConv == null ? 0 : useConv.length())
                 + " hintLen=" + (useHint == null ? 0 : useHint.length())
                 + " chatType=" + useChatType + " textLen=" + t.length());
         // 投递可能要走跨进程等待/root shell，提交到有界并发回复线程池，
         // 避免单条回复超时队头阻塞其他会话。
-        boolean accepted = bridge.postReply(() -> {
+        boolean accepted = bridge != null && bridge.postReply(() -> {
             boolean ok = false;
             try {
-                String resolvedUid = null;
-                int resolvedType = 0;
-                synchronized (IslandContent.this) {
-                    // 只有通知到达时锁定的会话名与本次回复的目标名一致才复用，避免串人
-                    if (it.resolvedUid != null && it.resolvedTitle != null
-                            && it.resolvedTitle.equals(useConv)) {
-                        resolvedUid = it.resolvedUid;
-                        resolvedType = it.resolvedType;
-                    }
-                }
                 // 先走官方 RemoteInput（ReplySender 内部），失败才需要内核 peerUid。
                 // 这里不再无脑预解析：省掉每条约会触发一次的最近会话轮询与解冻。
-                Log.i(TAG, "submit target pkg=" + it.pkg + " convLen="
+                Log.i(TAG, "submit target pkg=" + snap.pkg + " convLen="
                         + (useConv == null ? 0 : useConv.length())
                         + " hintLen=" + (useHint == null ? 0 : useHint.length()));
                 ok = ReplySender.sendReply(
-                        bridge.context(), it.notification, it.pkg, t, useConv, useHint, useChatType,
-                        resolvedUid, resolvedType, it.notifId, it.notifTag);
+                        bridge.context(), snap.notification, snap.pkg, t, useConv, useHint, useChatType,
+                        matchedResolvedUid, matchedResolvedType, snap.notifId, snap.notifTag);
             } finally {
-                Log.i(TAG, "submit " + activityId + " ok=" + ok);
-                bridge.showResult(it, ok, t);
+                Log.i(TAG, "submit " + inflightKey + " ok=" + ok);
+                bridge.showResult(snap, ok, t);
                 synchronized (IslandContent.this) {
-                    inflight.remove(activityId);
-                    remove(activityId);
+                    inflight.remove(inflightKey);
+                    removeIfVersionMatches(activityId, it, snap.version);
                 }
+                runQuietly(onComplete);
             }
         });
         if (!accepted) {
-            bridge.showResult(it, false, t);
+            if (bridge != null) bridge.showResult(snap, false, t);
             synchronized (this) {
-                inflight.remove(activityId);
+                inflight.remove(inflightKey);
             }
+            runQuietly(onComplete);
         }
+    }
+
+    /** 仅当当前槽位仍是同一对象且版本号一致时才删除，根除同 id 新消息到达时的 ABA 误删。 */
+    synchronized boolean removeIfVersionMatches(String activityId, Item expectedItem, long expectedVersion) {
+        Item cur = items.get(activityId);
+        if (cur != null && cur == expectedItem && cur.version == expectedVersion) {
+            items.remove(activityId);
+            if (bridge != null) bridge.end(activityId);
+            return true;
+        }
+        return false;
+    }
+
+    private static void runQuietly(Runnable r) {
+        if (r == null) return;
+        try { r.run(); } catch (Throwable ignored) {}
     }
 
     // ───────────────────── 查询 / 生命周期 ─────────────────────
@@ -379,7 +456,7 @@ public final class IslandContent {
         for (String k : items.keySet()) {
             if (!k.equals(keep)) {
                 items.remove(k);
-                bridge.end(k);
+                if (bridge != null) bridge.end(k);
                 return k;
             }
         }
@@ -388,7 +465,7 @@ public final class IslandContent {
 
     public synchronized void remove(String activityId) {
         Item it = items.remove(activityId);
-        if (it != null) bridge.end(activityId);
+        if (it != null && bridge != null) bridge.end(activityId);
     }
 
     /** 原通知被系统撤销时联动收起岛卡片。 */
@@ -400,7 +477,7 @@ public final class IslandContent {
             if (key.equals(e.getValue().notifKey)) {
                 it.remove();
                 Log.i(TAG, "removed by system " + e.getKey());
-                bridge.end(e.getKey());
+                if (bridge != null) bridge.end(e.getKey());
                 return;
             }
         }

@@ -7,6 +7,7 @@ import android.app.PendingIntent;
 import android.app.RemoteInput;
 import android.content.Context;
 import android.content.Intent;
+import android.os.Build;
 import android.os.Bundle;
 import android.util.Log;
 
@@ -36,6 +37,7 @@ final class SelfTest {
      * 带一个指向本应用 ReplyResultReceiver 的 RemoteInput 回复 action。
      */
     static Notification postFakeQqNotification(Context ctx, String id) {
+        if (!BuildConfig.DEBUG) return null;
         NotificationManager nm = ctx.getSystemService(NotificationManager.class);
         if (nm == null) return null;
 
@@ -50,11 +52,10 @@ final class SelfTest {
         target.putExtra(ReplyKeys.EXTRA_PKG, "com.tencent.mobileqq");
         target.putExtra(ReplyKeys.EXTRA_ID, 4242);
         target.putExtra("selftest", true);
-        String tok = ChannelAuth.get(ctx);
-        if (tok != null) target.putExtra("auth_token", tok);
 
-        PendingIntent pi = PendingIntent.getBroadcast(ctx, 4242, target,
-                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_MUTABLE);
+        int piFlags = PendingIntent.FLAG_UPDATE_CURRENT
+                | (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S ? PendingIntent.FLAG_MUTABLE : 0);
+        PendingIntent pi = PendingIntent.getBroadcast(ctx, 4242, target, piFlags);
 
         RemoteInput ri = new RemoteInput.Builder(ReplyKeys.RESULT_KEY)
                 .setLabel("回复")
@@ -100,6 +101,7 @@ final class SelfTest {
 
     /** 发一条带 RemoteInput 的测试通知，返回它的 Notification。 */
     static Notification post(Context ctx, String probeText) {
+        if (!BuildConfig.DEBUG) return null;
         NotificationManager nm = ctx.getSystemService(NotificationManager.class);
         if (nm == null) return null;
 
@@ -113,11 +115,10 @@ final class SelfTest {
         target.putExtra(ReplyKeys.EXTRA_PKG, "selftest");
         target.putExtra(ReplyKeys.EXTRA_ID, 4242);
         target.putExtra("selftest", true);
-        String tok = ChannelAuth.get(ctx);
-        if (tok != null) target.putExtra("auth_token", tok);
 
-        PendingIntent pi = PendingIntent.getBroadcast(ctx, 4242, target,
-                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_MUTABLE);
+        int piFlags = PendingIntent.FLAG_UPDATE_CURRENT
+                | (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S ? PendingIntent.FLAG_MUTABLE : 0);
+        PendingIntent pi = PendingIntent.getBroadcast(ctx, 4242, target, piFlags);
 
         RemoteInput ri = new RemoteInput.Builder(ReplyKeys.RESULT_KEY)
                 .setLabel("自证回复")
@@ -148,6 +149,7 @@ final class SelfTest {
      * 返回 true 表示塞回动作成功发起。
      */
     static boolean runRoundTrip(Context ctx, String text) {
+        if (!BuildConfig.DEBUG) return false;
         post(ctx, "roundtrip probe");
         sleep(600);
 

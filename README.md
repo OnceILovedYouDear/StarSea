@@ -7,7 +7,7 @@
 | 项 | 值 |
 |---|---|
 | 包名 | `com.islandrelay` |
-| 当前版本 | **v2.30**（versionCode 33） |
+| 当前版本 | **v2.31**（versionCode 34） |
 | 运行环境 | Android 15+ / ColorOS（依赖 Hans 冻结行为）/ KernelSU + LSPosed 2.2.2 |
 | 网络权限 | **不申请** `INTERNET`（应用进程不联网） |
 | 支持范围 | **仅 QQ**；微信原生不带 `RemoteInput` 且无内核通道，暂不支持（见「已知限制」） |
@@ -16,9 +16,9 @@
 
 | 项 | 状态 |
 |---|---|
-| 真机回归 | v2.30 装机端到端回归通过（ColorOS / Android 15+，覆盖通道鉴权/稳态零写盘/看门狗/EnvSpoof/零特征残留） |
-| 单元测试 | 50/50 通过（8 个纯 JVM 测试类，0 fail / 0 err / 0 skip） |
-| Lint | 0 errors / 56 warnings（`abortOnError = true`） |
+| 真机回归 | v2.31 装机 5 项专项回归通过（ColorOS / Android 17，覆盖 KeepAlive FGS 无崩溃 / 敏感通知与看门狗 / SystemUI 接收器 nonce 鉴权 / 通道零写盘与 47721 健壮性 / 隐蔽零日志） |
+| 单元测试 | 67/67 通过（8 个纯 JVM 测试类，0 fail / 0 err / 0 skip） |
+| Lint | 0 errors / 29 warnings（较 v2.30 减少 27 条，`abortOnError = true`） |
 | CI | 通过（含 R8 release 构建门） |
 | REQ 协议 | 8 字段：op / chatType / peer / b64 / hint / uid / resolvedType / notifId |
 
@@ -119,10 +119,10 @@ sdkmanager --install "platform-tools" "platforms;android-35" "build-tools;35.0.0
 
 ### 构建注意事项
 
-- **签名说明**：作者官方发布通过受控环境变量（`STARSEA_STORE_FILE` 等）或本地 `keystore.properties` 注入正式 release 密钥（未配置时回退默认签名以兼容 CI 门禁）；本项目 LICENSE 不允许第三方构建或重新签名。
+- **签名说明**：作者官方发布通过受控环境变量（`STARSEA_STORE_FILE` 等）或本地 `keystore.properties` 注入正式 release 密钥；支持 `-PstrictReleaseSigning=true` 门禁开关（开启且未配正式密钥时抛 `GradleException` 阻断发版；默认未配置时回退 debug 签名并输出告警，以兼容 CI 门禁与构建机覆盖升级）。本项目 LICENSE 不允许第三方构建或重新签名。
 - **`assembleRelease` 是必需步骤**，不是可选项。`-repackageclasses` 与 `-allowaccessmodification` 引发的反射入口冲突只在 R8 阶段暴露，缺这一步只能等装机后才发现。CI 已把它设为门禁。
 - **依赖源顺序**：官方源（`google` / `mavenCentral` / `gradlePluginPortal`）在前，aliyun 镜像只作加速兜底。Gradle 对某仓库返回硬错误时会**整个禁用该仓库**，若镜像排在首位，一次 502 就会让构建死掉且后面的可用源根本不会被尝试。
-- **release 包日志全静默**：除 R8 `-assumenosideeffects android.util.Log` 外，`IslandRelayModule` 的 `XposedModule.log` 与 `describeActions` 诊断逻辑均已加 `BuildConfig.DEBUG` 门禁，release DEX 调试字符串 0 残留、LSPosed 模块日志 0 输出。排障只能用 debug 包，或凭 `mapping-release.txt` 还原崩溃栈。这是换取「QQ 读不到我们日志」的代价——应用无需任何权限即可读自己 UID 的 logcat。
+- **release 包日志全静默**：除 R8 `-assumenosideeffects android.util.Log` 外，`IslandRelayModule` 的 `XposedModule.log` 与 `describeActions` 诊断逻辑均已加 `BuildConfig.DEBUG` 门禁，release DEX 调试字符串 0 残留、LSPosed 模块日志 0 输出。排障只能用 debug 包，或凭 `mapping.txt`（归档为 `out/mapping-vX.Y.txt`，v2.31 起保留 `LineNumberTable` 可精确 `retrace` 且 `SourceFile` 统一擦除为 `SourceFile`）还原崩溃栈。这是换取「QQ 读不到我们日志」的代价——应用无需任何权限即可读自己 UID 的 logcat。
 
 ## 安装与启用
 
@@ -176,7 +176,8 @@ adb shell "logcat -d | grep -acE 'IslandQQSend|IslandRelay|com.islandrelay.qqsen
 
 | 版本 | 版本码 | 关键变更 | APK | SHA-256 前缀 |
 |---|---|---|---|---|
-| **v2.30** | 33 | `CommandServer` 行长上限防 OOM 与静默拒未认证；`Sender` 等待 `IOperateCallback` 并去模糊匹配；`NotifIntentStore` 并发防串话与防泄漏；`RecentProbe` 线程安全与群聊直锁；`EnvSpoof` 移除 `init.svc.*` 通配误杀/路径规范化/带参 `listFiles`；`IslandRelayModule` release 日志彻底静默/LRU 缓存防污染/有界线程池/去 NMS 死代码；非 QQ 补齐 `STATUS_UNKNOWN` 防重；`ChannelAuth` 稳态零写盘；看门狗四项加固；4 线程并发回复池与有界暂存队列；修正第三方许可并预留作者专用正式签名入口 | 573,230 B | `cfc52559` |
+| **v2.31** | 34 | `KeepAlive` 修复 `ForegroundServiceDidNotStartInTimeException` 并裁剪 release 调试分支；`IslandRelayModule` 改用 16B `reply_nonce` + 不可变内存记录（全局 `auth_token` 绝不进通知 `PendingIntent`）、透传 `UNKNOWN` 防重、`sActionCache` 标题核验与移除回调清理、彻底删除废弃 `SYSUI_SEND`；`Sender`/`CommandServer`/`QqSocketSender` 全链路打通内核回调 3s 超时 `UNKNOWN` 防重与 `su` 超时保护、`RecentProbe` 重名 fail-closed 与 `private_<uin>` 补查 `peerUin`、`NotifIntentStore` `stripUnreadSuffix` 保留冒号群名及 60s/5s 精确窗复用修复；`EnvSpoof` 加固 `matchRootCmd` 路径/包装拦截与 `hookPackageLookups`；`module.prop` 恢复 `protective`、`proguard` 保留 `LineNumberTable` 并统一擦除 `SourceFile`；`ChannelAuth` 动态多用户路径与属主/600 权限自愈；`SetupActivity` 看门狗 `ASTRA_UID` 1s 解冻 + `RECEIVE_SENSITIVE_NOTIFICATIONS` + release 零日志激活判定；`IslandContent` 版本快照防 ABA；新增 `dataExtractionRules` 排除 `channel_auth.xml`、清理冗余图标、升 `kotlin-stdlib:2.2.0` 并关闭冗余 APK 元数据、CI 与 `-PstrictReleaseSigning=true` 加固 | 546,345 B | `fb269709` |
+| v2.30 | 33 | `CommandServer` 行长上限防 OOM 与静默拒未认证；`Sender` 等待 `IOperateCallback` 并去模糊匹配；`NotifIntentStore` 并发防串话与防泄漏；`RecentProbe` 线程安全与群聊直锁；`EnvSpoof` 移除 `init.svc.*` 通配误杀/路径规范化/带参 `listFiles`；`IslandRelayModule` release 日志彻底静默/LRU 缓存防污染/有界线程池/去 NMS 死代码；非 QQ 补齐 `STATUS_UNKNOWN` 防重；`ChannelAuth` 稳态零写盘；看门狗四项加固；4 线程并发回复池与有界暂存队列；修正第三方许可并预留作者专用正式签名入口 | 573,230 B | `cfc52559` |
 | v2.29 | 32 | 许可收紧：明确禁止第三方构建与重新签名；签名固定为项目密钥，移除自签名入口 | 580,326 B | `82ef9f43` |
 | v2.28 | 31 | 回执丢失判为 UNKNOWN，不再补发内核（修复重复发送） | 580,326 B | `1295faff` |
 | v2.27 | 30 | REQ 补第 8 字段 notifId；通知 id 复用加标题校验；非 QQ 接入精确通道；看门狗 boot 等待移出循环 | 580,290 B | `b30ea828` |
@@ -197,7 +198,7 @@ adb shell "logcat -d | grep -acE 'IslandQQSend|IslandRelay|com.islandrelay.qqsen
 | Native 层 readdir | 未覆盖 | Java 层隐藏对 libc `opendir/readdir` 无效。要拦需要 inline hook 或 ptrace，属 native 注入，超出 LSPosed Java hook 范围 |
 | /data 目录枚举 | 已收敛 | 现仅清 `/data`、`/data/adb`、`/data/local`、`/data/local/tmp`、`/data/magisk`、`/data/lspd`；QQ 自身 `/data/app` 不再被误清空 |
 | SEND_ON_MAIN | 默认关闭 | 切主线程发包可让栈顶落在 `ActivityThread.main`，但真实 QQ 也在非主线程发包，且主线程阻塞往返有 ANR 风险，需实测后再定 |
-| 含冒号会话标题 | 已知行为 | `ReplyKeys.normalizeTitle` 会按首个中/英文冒号截断前缀以兼容 QQ「发送者：内容」形态；若联系人/群名自身包含冒号，将依赖 `NotifIntentStore` / `peerHint` 精确匹配 |
+| 含冒号会话标题 | 已适配 | v2.31 起 `EXTRA_CONVERSATION_TITLE`、`NotifIntentStore` 与 `Sender` 统一走 `ReplyKeys.stripUnreadSuffix` 保留含冒号群名/备注，仅普通 `EXTRA_TITLE` 走 `ReplyKeys.normalizeTitle` 兼容「发送者：内容」形态 |
 | 其他 ROM | 未验证 | 依赖 ColorOS 的 `cmd activity unfreeze` 与 Hans 冻结行为 |
 
 ## 安全模型
@@ -205,6 +206,8 @@ adb shell "logcat -d | grep -acE 'IslandQQSend|IslandRelay|com.islandrelay.qqsen
 本项目需要 root + LSPosed 并 hook SystemUI/QQ，**实际权限远高于普通联网应用**。
 
 - **本地回环鉴权**：每条连接首行必须 `AUTH` + TAB + token，token 为 32 字节随机数，由 app 私有存储生成、经 root 写入 QQ 私有目录（仅 QQ uid 可读）。未认证连接或未配置 token 时 0 字节静默断开（不暴露协议指纹），单行请求强制 64 KiB 上限防本地 OOM。
+- **PendingIntent 密钥域分离**：SystemUI 补丁向通知注入回复 `PendingIntent` 时仅携带 16 字节随机 `reply_nonce`（关联 SystemUI 进程内 128 容量 / 12h TTL 不可变内存记录），全局 `auth_token` 绝不进入通知对象；收到 `ACTION_REPLY_RESULT` 时忽略外部可经 `fillIn` 篡改的元数据 extra，仅读取 `RemoteInput` 用户文本，所有会话目标 100% 取自内存不可变记录，免疫第三方 NLS 越权篡改。
+- **备份与传输隔离**：通过 Android 12+ `dataExtractionRules`（`res/xml/data_extraction_rules.xml`）与 `fullBackupContent`（`res/xml/backup_rules.xml`）明确排除 `sharedpref` 中 `channel_auth.xml` 的云备份与 D2D 设备传输导出。
 - **端口顺延**：`.ilr_p` 记录实际端口（47721 被占用时顺延 47722–47724），客户端优先读该文件；同时校验对端为本机回环。
 - **导出组件保护**：`SetupActivity` 的 `cmd=send/dump` 等调试入口在 release 直接短路；`ReplyResultReceiver` 强制校验 `auth_token`；`XposedProvider` 仅接受 uid 0/1000/本应用。
 - **日志抑制**：release 包中 `android.util.Log` 由 R8 移除，`IslandRelayModule` 的 `XposedModule.log` 与诊断逻辑亦经 `BuildConfig.DEBUG` 门禁剥离，不止是改 tag——应用无需权限即可读自己 UID 的 logcat。

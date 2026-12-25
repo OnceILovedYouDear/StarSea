@@ -1,8 +1,12 @@
 name: CI
 
+permissions:
+  contents: read
+
 on:
   push:
     branches: [ main ]
+    tags: [ 'v*' ]
   pull_request:
 
 jobs:
@@ -45,6 +49,40 @@ jobs:
 
       - name: Lint
         run: bash ./gradlew :app:lintDebug --no-daemon --stacktrace
+
+      - name: Lint summary
+        if: ${{ !cancelled() }}
+        run: |
+          python3 - <<'PY'
+          import os, xml.etree.ElementTree as ET
+          from collections import Counter
+
+          report = "app/build/reports/lint-results-debug.xml"
+          if not os.path.isfile(report):
+              print(f"Lint report not found: {report}")
+              raise SystemExit(0)
+
+          root = ET.parse(report).getroot()
+          severities = Counter()
+          by_id = Counter()
+          for issue in root.findall("issue"):
+              sev = issue.attrib.get("severity", "Unknown")
+              severities[sev] += 1
+              by_id[(sev, issue.attrib.get("id", "Unknown"))] += 1
+
+          errors = severities["Error"] + severities["Fatal"]
+          warnings = severities["Warning"]
+          info = severities["Information"]
+          summary = f"Lint summary: {errors} errors, {warnings} warnings, {info} info"
+          print(summary)
+          for (sev, issue_id), count in by_id.most_common():
+              print(f"  [{sev}] {issue_id}: {count}")
+
+          step_summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if step_summary:
+              with open(step_summary, "a", encoding="utf-8") as fh:
+                  fh.write(f"### {summary}\n")
+          PY
 
       # v2.26: R8-time problems only surface in assembleRelease (-repackageclasses /
       # -allowaccessmodification conflicting with reflective entry points). Without this
