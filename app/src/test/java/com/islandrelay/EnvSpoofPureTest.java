@@ -219,4 +219,25 @@ public class EnvSpoofPureTest {
         assertEquals("com.islandrelay", EnvSpoof.extractLookupPackageName("com.islandrelay"));
         assertNull(EnvSpoof.extractLookupPackageName(null));
     }
+
+    // ── 5. 合并后包名、ContentProvider Authority 与 maps 隐匿 ──
+
+    @Test
+    public void mergedFacePayArtifacts_areHiddenFromQqProbes() {
+        assertTrue(EnvSpoof.isHiddenPackage("com.islandrelay"));
+        assertTrue(EnvSpoof.isHiddenPackage("com.facepayisland"));
+        assertTrue(EnvSpoof.isHiddenPackage("com.astraflow.tool"));
+        assertFalse(EnvSpoof.isHiddenPackage("com.tencent.mobileqq"));
+
+        assertTrue(EnvSpoof.isHiddenAuthority("com.islandrelay.XposedService"));
+        assertTrue(EnvSpoof.isHiddenAuthority("com.islandrelay.IslandBridge"));
+        assertTrue(EnvSpoof.isHiddenAuthority("com.facepayisland.IslandBridge"));
+        assertTrue(EnvSpoof.isHiddenAuthority("com.islandrelay.anyFutureProvider"));
+        assertFalse(EnvSpoof.isHiddenAuthority("com.tencent.mobileqq.provider"));
+        assertFalse(EnvSpoof.isHiddenAuthority(null));
+        assertFalse(EnvSpoof.isHiddenAuthority(""));
+
+        String fpApkLine = "7b50000000-7b50100000 r-xp 00000000 fd:01 205 /data/app/com.facepayisland/base.apk";
+        assertTrue(EnvSpoof.shouldHideMapsLine(fpApkLine));
+    }
 }

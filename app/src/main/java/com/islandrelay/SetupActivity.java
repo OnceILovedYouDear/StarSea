@@ -4,6 +4,11 @@ import android.app.Activity;
 import android.app.Dialog;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
+import android.content.pm.Signature;
+import android.content.pm.SigningInfo;
+import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
@@ -12,13 +17,17 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.text.TextUtils;
 import android.util.Log;
 import android.view.Gravity;
+import android.view.HapticFeedbackConstants;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowManager;
+import android.view.animation.OvershootInterpolator;
 import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
@@ -28,20 +37,23 @@ import android.widget.Switch;
 import android.widget.TextView;
 
 import com.astraisland.sdk.IslandClient;
+import com.facepayisland.app.FacePayStudioPanel;
+import com.facepayisland.app.UiVectorIconView;
 
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.Locale;
 
 /**
- * Astralshore 主界面（白色主题 + 果冻玻璃卡片 + 雾感自适应壁纸，全屏沉浸无边）：
+ * Astralshore 主界面（固定顶栏 + 3 项固定底栏 + 清晰一/二级钻取页面，待机 0% GPU）：
+ *   - 一级底栏：中继（运行概览与快捷操作）/ 动效（20 套原创人脸动画工坊）/ 设置（保活、隐私保护与合规）；
+ *   - 二级页面：运行链路与 QQ 隐藏详情 / 外观与手感微调 / 渲染引擎与触发策略（带返回顶栏与返回键支持）；
  *   - 严格遵循先告知后授权：未同意「使用前风险与权限告知」前不执行任何 Root 写盘或权限配置；
  *   - 严禁静默授予敏感通知权限（RECEIVE_SENSITIVE_NOTIFICATIONS），严禁干预星流前后台策略；
  *   - 后台防冻结看门狗默认关闭，提供独立开关 + 独立知情同意弹窗，关闭即停即删，卸载自动自检清理；
- *   - 状态区 6 张独立卡片：LSP 模块激活 / LSP API 版本 / Hook QQ / Root 权限 / 星河岛连接（官方 SDK）/ 版本号；
- *   - 全部 Root 命令经 {@link RootShell} 走 stdin，绝不使用 su -c；
- *   - 不申请 INTERNET 权限，软件不允许联网。
+ *   - 全部 Root 命令经 {@link RootShell} 走 stdin，绝不使用 su -c；不申请 INTERNET 权限。
  */
 public final class SetupActivity extends Activity {
 
@@ -52,31 +64,104 @@ public final class SetupActivity extends Activity {
     static final String WATCHDOG_PATH = "/data/adb/service.d/01-islandrelay-watchdog.sh";
 
     private static final long ROOT_CMD_TIMEOUT_MS = 8000L;
+    static final String OFFICIAL_CERT_SHA256 =
+            "87:E3:FD:4E:4C:A5:F6:C3:2A:0D:E2:4D:9C:C2:C5:2D:6A:C0:C1:7A:B6:86:A1:D6:0A:18:97:D3:BC:75:DA:24";
 
-    // 白色主题配色
-    private static final int BG_BASE = 0xFFFFFFFF;
-    private static final int CARD_BORDER = 0xFFD6E4F2;
+    // 清晰高对比浅海工具配色
+    private static final int BG_TOP = 0xFFF4F8FC;
+    private static final int BG_BOTTOM = 0xFFEAF1F9;
+    private static final int BAR_BG = 0xFAFFFFFF;
+    private static final int CARD_BG = 0xFFFFFFFF;
+    private static final int CARD_BORDER = 0xFFE2ECF5;
+    private static final int DIVIDER = 0xFFEBF2F9;
     private static final int TEXT = 0xFF0F172A;
     private static final int TEXT2 = 0xFF475569;
     private static final int TEXT3 = 0xFF64748B;
-    private static final int ACCENT = 0xFF0EA5E9;
-    private static final int ACCENT_DARK = 0xFF0284C7;
-    private static final int OK = 0xFF16A34A;
-    private static final int WARN = 0xFFD97706;
+    private static final int ACCENT = 0xFF0284C7;
+    private static final int ACCENT_DARK = 0xFF0369A1;
+    private static final int ACCENT_SOFT = 0xFFE0F2FE;
+    private static final int OK = 0xFF15803D;
+    private static final int OK_SOFT = 0xFFDCFCE7;
+    private static final int WARN = 0xFFB45309;
+    private static final int WARN_SOFT = 0xFFFEF3C7;
     private static final int DANGER = 0xFFDC2626;
+    private static final int DANGER_SOFT = 0xFFFEE2E2;
+
+    // 导航页面标识：0..2 为底栏一级页；10..12 为二级子页
+    private static final int PAGE_RELAY = 0;
+    private static final int PAGE_FACEPAY = 1;
+    private static final int PAGE_SETTINGS = 2;
+    private static final int SUB_DIAGNOSTICS = 10;
+    private static final int SUB_APPEARANCE = 11;
+    private static final int SUB_ENGINE = 12;
 
     private static volatile boolean sGranting = false;
     private static volatile boolean sSelfGranted = false;
 
     private final Handler ui = new Handler(Looper.getMainLooper());
-    private TextView modVal, apiVal, hookVal, rootVal, islandVal, verVal, actionResult;
+
+    // 顶栏与底栏容器
+    private LinearLayout topBarShell;
+    private LinearLayout topBarPrimaryRow;
+    private LinearLayout topBarSubRow;
+    private TextView topBarTitle;
+    private TextView topBarSubtitle;
+    private TextView topBarVersionPill;
+    private FrameLayout topBarRefreshBtn;
+    private TextView subBarTitle;
+    private TextView subBarParentHint;
+
+    private LinearLayout bottomNavShell;
+    private final FrameLayout[] navIconPills = new FrameLayout[3];
+    private final UiVectorIconView[] navIcons = new UiVectorIconView[3];
+    private final TextView[] navLabels = new TextView[3];
+
+    // 页面容器（各自独立 ScrollView，保持滚动位置互不干扰）
+    private ScrollView pageRelayScroll;
+    private ScrollView pageFacePayScroll;
+    private ScrollView pageSettingsScroll;
+    private ScrollView subDiagnosticsScroll;
+    private ScrollView subAppearanceScroll;
+    private ScrollView subEngineScroll;
+
+    private int activeTab = PAGE_RELAY;
+    private int currentPage = PAGE_RELAY;
+    private int subParentTab = PAGE_RELAY;
+
+    // 人脸动画多级面板控制器
+    private FacePayStudioPanel facePayPanel;
+
+    // 一级页「中继」控件
+    private View healthDot;
+    private TextView healthHeadline;
+    private TextView healthBadge;
+    private TextView ovModVal, ovHookVal, ovIslandVal, ovRootVal;
+    private TextView relayFacePaySub;
+    private TextView relaySdkSub;
+    private Button restartBtn;
+    private TextView actionResult;
+
+    // 二级页「运行链路与 QQ 隐藏」6 项明细
+    private TextView detModVal, detApiVal, detHookVal, detRootVal, detIslandVal, detVerVal;
+
+    // 一级页「设置」控件
     private TextView watchdogStatus;
     private Switch watchdogSwitch;
     private Button cleanLegacyWatchdogBtn;
-    private Button restartBtn;
+    private TextView settingsSysUiBadge;
+    private TextView settingsSysUiSub;
+    private Button settingsRequestScopeBtn;
+
     private boolean updatingWatchdogUi = false;
     private boolean rootGateShown = false;
     private boolean rootDialogShowing = false;
+
+    private final Runnable islandStateListener = () -> ui.post(() -> {
+        if (isFinishing() || isDestroyed()) return;
+        IslandBridge bridge = IslandBridge.get(this);
+        renderIslandState(bridge.isHostInstalled(), bridge.state());
+        refresh();
+    });
 
     @Override
     protected void onCreate(Bundle b) {
@@ -84,6 +169,7 @@ public final class SetupActivity extends Activity {
         setupWindow();
         handleExtra(getIntent());
         buildUi();
+        IslandBridge.get(this).addStateListener(islandStateListener);
         refresh();
         ui.postDelayed(this::refresh, 2500);
         checkRootGate();
@@ -91,7 +177,7 @@ public final class SetupActivity extends Activity {
 
     private void setupWindow() {
         Window w = getWindow();
-        w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+        w.setBackgroundDrawable(new ColorDrawable(BG_TOP));
         w.setStatusBarColor(Color.TRANSPARENT);
         w.setNavigationBarColor(Color.TRANSPARENT);
         w.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
@@ -103,20 +189,14 @@ public final class SetupActivity extends Activity {
                             | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
                             | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
         }
-        int vis = w.getDecorView().getSystemUiVisibility();
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            vis |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            vis |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
-        }
+        int vis = w.getDecorView().getSystemUiVisibility()
+                | View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+                | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
         w.getDecorView().setSystemUiVisibility(vis);
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            WindowManager.LayoutParams lp = w.getAttributes();
-            lp.layoutInDisplayCutoutMode =
-                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
-            w.setAttributes(lp);
-        }
+        WindowManager.LayoutParams lp = w.getAttributes();
+        lp.layoutInDisplayCutoutMode =
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+        w.setAttributes(lp);
     }
 
     @Override
@@ -130,6 +210,10 @@ public final class SetupActivity extends Activity {
     protected void onResume() {
         super.onResume();
         refresh();
+        if (facePayPanel != null) {
+            facePayPanel.onResume();
+            syncFacePaySummaries();
+        }
         if (!rootGateShown) checkRootGate();
         if (isRiskAcked()) {
             applySelfPermissionsIfAgreed(false);
@@ -137,9 +221,36 @@ public final class SetupActivity extends Activity {
     }
 
     @Override
+    protected void onPause() {
+        if (facePayPanel != null) {
+            facePayPanel.onPause();
+        }
+        super.onPause();
+    }
+
+    @Override
     protected void onDestroy() {
+        IslandBridge.get(this).removeStateListener(islandStateListener);
+        if (facePayPanel != null) {
+            facePayPanel.onDestroy();
+            facePayPanel = null;
+        }
         ui.removeCallbacksAndMessages(null);
         super.onDestroy();
+    }
+
+    @SuppressWarnings("deprecation")
+    @Override
+    public void onBackPressed() {
+        if (isSubPage(currentPage)) {
+            navigateBackFromSubPage();
+            return;
+        }
+        if (activeTab != PAGE_RELAY) {
+            selectBottomTab(PAGE_RELAY);
+            return;
+        }
+        super.onBackPressed();
     }
 
     private SharedPreferences uiPrefs() {
@@ -147,7 +258,18 @@ public final class SetupActivity extends Activity {
     }
 
     private boolean isRiskAcked() {
-        return uiPrefs().getBoolean(KEY_ACK, false);
+        return isRiskAcked(this);
+    }
+
+    static boolean isRiskAcked(android.content.Context ctx) {
+        if (ctx == null) return false;
+        try {
+            return ctx.getApplicationContext()
+                    .getSharedPreferences(PREFS, MODE_PRIVATE)
+                    .getBoolean(KEY_ACK, false);
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     private boolean isWatchdogPrefEnabled() {
@@ -224,7 +346,7 @@ public final class SetupActivity extends Activity {
 
     // ───────────────────── 使用前风险与权限告知弹窗 ─────────────────────
 
-    /** 完整风控与权限边界告知正文（首次必读 + 主界面随时可复阅）。 */
+    /** 完整风控与权限边界告知正文（首次必读 + 设置页随时可复阅）。 */
     static String riskDisclosureText() {
         return "1. 严格作用范围（仅 QQ）：\n"
                 + "Astralshore 仅适配 QQ（com.tencent.mobileqq）通知，不监听也不修改微信、短信、Telegram 等其他应用的通知。本应用通过星河岛官方公开 SDK（https://astraflow.cc/island/）检测并连接宿主，不耦合星流内部实现。\n\n"
@@ -235,7 +357,14 @@ public final class SetupActivity extends Activity {
                 + "4. 账号风控与免责提示：\n"
                 + "对第三方应用（QQ）执行 Hook、内核代发与环境伪装可能违反该应用的服务条款，存在触发账号风控、安全限制或随系统/客户端版本更新失效的风险。请充分评估后自愿使用，个人承担相关风险。\n\n"
                 + "5. 后台看门狗（可选，默认关闭）：\n"
-                + "本应用绝不在未经你同意时写入开机脚本，亦不干预星流前后台策略。如需缓解系统冻结，可在主界面手动开启「后台防冻结看门狗」并单独确认授权；关闭开关将立即删除脚本，卸载应用后脚本亦会自动自检清理。";
+                + "本应用绝不在未经你同意时写入开机脚本，亦不干预星流前后台策略。如需缓解系统冻结，可在设置页手动开启「后台防冻结看门狗」并单独确认授权；关闭开关将立即删除脚本，卸载应用后脚本亦会自动自检清理。\n\n"
+                + "6. 人脸支付动画增强（仅 SystemUI，零支付 App 注入）：\n"
+                + "本模块同时内置 20 套原创 60/120fps 人脸支付动效与星河岛官方公开 SDK 0.1.3 双引擎，仅在 com.android.systemui 进程内运行，绝不注入任何支付 App、不接触支付密码；官方 SDK 卡片锁屏隐藏，仅展示应用内支付验证状态而不冒充系统锁屏解锁提示；高级「静默隐藏免确认人脸支付弹窗」默认关闭并内置防死锁兜底。\n\n"
+                + "7. 开源许可与第三方 SDK 声明：\n"
+                + "Astralshore 原创源码遵循 Apache License 2.0（https://www.apache.org/licenses/LICENSE-2.0）开源。\n"
+                + "本应用内嵌星河岛官方公开 SDK（astraisland-sdk-0.1.3.aar），依 PolyForm Noncommercial License 1.0.0（https://polyformproject.org/licenses/noncommercial/1.0.0）仅限非商业用途授权。\n"
+                + "Required Notice: Copyright 2026 MuYuanXing / AstraIsland\n"
+                + "另含 libxposed 与 Kotlin Standard Library（Apache License 2.0，https://www.apache.org/licenses/LICENSE-2.0）。完整声明见安装包 assets/THIRD_PARTY_NOTICES.txt。";
     }
 
     private void showRiskDisclosureDialog(boolean requireAgree) {
@@ -320,6 +449,49 @@ public final class SetupActivity extends Activity {
         }
     }
 
+    private void showFacePayComplianceDialog() {
+        if (isFinishing() || isDestroyed()) return;
+        final Dialog d = new Dialog(this);
+        d.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        d.setCancelable(true);
+
+        LinearLayout box = makeDialogCard();
+        TextView title = new TextView(this);
+        title.setText("人脸支付动效合规边界");
+        title.setTextSize(17.5f);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setTextColor(TEXT);
+        box.addView(title);
+
+        TextView body = new TextView(this);
+        body.setText("1. 进程隔离与零密码承诺：\n"
+                + "人脸支付动效子系统仅在 com.android.systemui 进程内运行，绝不注入任何支付 App，不读取、不保存、不代填任何支付密码，QQ 进程字节码层零加载人脸动画类。\n\n"
+                + "2. 原创自绘与官方 SDK 合规边界：\n"
+                + "20 套版式（11 套经典方卡 + 9 套多元异形）均为 100% 原创矢量绘制，不逆向耦合星流内部实现；星河岛投岛严格经官方公开 SDK 0.1.3（共享连接）完成，锁屏强制隐藏（不冒充系统锁屏人脸解锁提示）。\n\n"
+                + "3. 高级弹窗静默选项默认关闭：\n"
+                + "内置纯指纹 / 需确认 / 设备凭据 100% 放行红线、全错误码自动退回与硬超时显形防死锁兜底。\n\n"
+                + "4. 上游 SDK 许可声明（仅限非商业用途）：\n"
+                + "astraisland-sdk-0.1.3.aar 遵循 PolyForm Noncommercial License 1.0.0（https://polyformproject.org/licenses/noncommercial/1.0.0）。\n"
+                + "Required Notice: Copyright 2026 MuYuanXing / AstraIsland");
+        body.setTextSize(13f);
+        body.setTextColor(TEXT2);
+        body.setLineSpacing(dp(3), 1f);
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        blp.topMargin = dp(12);
+        box.addView(body, blp);
+
+        Button close = makePrimaryDialogButton("我知道了", ACCENT);
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        clp.topMargin = dp(16);
+        box.addView(close, clp);
+        close.setOnClickListener(v -> d.dismiss());
+
+        showCenteredDialog(d, box);
+        d.show();
+    }
+
     // ───────────────────── 看门狗独立知情同意弹窗 ─────────────────────
 
     private void showWatchdogConsentDialog() {
@@ -388,11 +560,11 @@ public final class SetupActivity extends Activity {
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(dp(20), dp(20), dp(20), dp(18));
         GradientDrawable bg = new GradientDrawable();
-        bg.setColor(0xF7FFFFFF);
+        bg.setColor(0xFFFFFFFF);
         bg.setCornerRadius(dp(18));
         bg.setStroke(dp(1), CARD_BORDER);
         box.setBackground(bg);
-        box.setElevation(dp(6));
+        box.setElevation(dp(8));
         return box;
     }
 
@@ -404,7 +576,7 @@ public final class SetupActivity extends Activity {
         b.setTextColor(Color.WHITE);
         GradientDrawable abg = new GradientDrawable();
         abg.setColor(color);
-        abg.setCornerRadius(dp(10));
+        abg.setCornerRadius(dp(12));
         b.setBackground(abg);
         b.setText(label);
         return b;
@@ -420,154 +592,580 @@ public final class SetupActivity extends Activity {
         }
     }
 
-    // ───────────────────── 主界面（果冻玻璃卡片 + 雾感壁纸全屏） ─────────────────────
+    // ───────────────────── 主框架：固定顶栏 + 独立页面区 + 固定底栏 ─────────────────────
 
     private void buildUi() {
-        FrameLayout frame = new FrameLayout(this);
-        frame.setBackgroundColor(BG_BASE);
-
-        ImageView bg = new ImageView(this);
-        bg.setImageResource(R.drawable.bg_wallpaper);
-        bg.setScaleType(ImageView.ScaleType.CENTER_CROP);
-        bg.setAlpha(0.98f);
-        frame.addView(bg, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-
-        View mist = new View(this);
-        GradientDrawable mg = new GradientDrawable(
+        LinearLayout shell = new LinearLayout(this);
+        shell.setOrientation(LinearLayout.VERTICAL);
+        GradientDrawable shellBg = new GradientDrawable(
                 GradientDrawable.Orientation.TOP_BOTTOM,
-                new int[]{0x2AFFFFFF, 0x44FFFFFF, 0x60FFFFFF});
-        mist.setBackground(mg);
-        frame.addView(mist, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+                new int[]{BG_TOP, BG_BOTTOM});
+        shell.setBackground(shellBg);
 
-        ScrollView scroll = new ScrollView(this);
-        scroll.setFillViewport(true);
-        scroll.setClipToPadding(false);
-        scroll.setPadding(0, statusBarHeight(), 0, navBarHeight());
-        scroll.setOnApplyWindowInsetsListener((v, insets) -> {
-            int top = extractStatusBarInset(insets);
-            int bottom = extractNavBarInset(insets);
-            v.setPadding(0, top > 0 ? top : statusBarHeight(), 0, bottom);
-            return insets;
+        // 1. 固定顶栏（自动保护 statusBar 安全区，绝不随内容滚飞或穿入状态栏）
+        topBarShell = buildTopAppBar();
+        shell.addView(topBarShell, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // 2. 中间独立页面容器
+        FrameLayout pageContainer = new FrameLayout(this);
+
+        facePayPanel = new FacePayStudioPanel(this, new FacePayStudioPanel.HostCallbacks() {
+            @Override
+            public void onOpenAppearanceSubPage() {
+                openSubPage(SUB_APPEARANCE, PAGE_FACEPAY);
+            }
+
+            @Override
+            public void onOpenEngineSubPage() {
+                openSubPage(SUB_ENGINE, activeTab);
+            }
+
+            @Override
+            public void onFacePayStateChanged() {
+                syncFacePaySummaries();
+            }
         });
 
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        int pad = dp(16);
-        root.setPadding(pad, dp(10), pad, dp(20));
+        pageRelayScroll = wrapInScroll(buildRelayHomePage());
+        pageFacePayScroll = wrapInScroll(facePayPanel.getStudioHomeView());
+        pageSettingsScroll = wrapInScroll(buildSettingsPage());
+        subDiagnosticsScroll = wrapInScroll(buildDiagnosticsSubPage());
+        subAppearanceScroll = wrapInScroll(facePayPanel.getAppearanceSubView());
+        subEngineScroll = wrapInScroll(facePayPanel.getEngineSubView());
 
-        // ── 顶栏 ──
-        LinearLayout topBar = new LinearLayout(this);
-        topBar.setOrientation(LinearLayout.HORIZONTAL);
-        topBar.setGravity(Gravity.CENTER_VERTICAL);
+        FrameLayout.LayoutParams match = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+        pageContainer.addView(pageRelayScroll, match);
+        pageContainer.addView(pageFacePayScroll, match);
+        pageContainer.addView(pageSettingsScroll, match);
+        pageContainer.addView(subDiagnosticsScroll, match);
+        pageContainer.addView(subAppearanceScroll, match);
+        pageContainer.addView(subEngineScroll, match);
+
+        shell.addView(pageContainer, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        // 3. 固定底栏（自动保护手势条/导航栏安全区，进入二级页时自动隐藏）
+        bottomNavShell = buildBottomNavigationBar();
+        shell.addView(bottomNavShell, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // 统一监听系统 Insets，实时刷新顶栏与底栏安全区内边距
+        shell.setOnApplyWindowInsetsListener((v, insets) -> {
+            int top = extractStatusBarInset(insets);
+            int bottom = extractNavBarInset(insets);
+            applySystemBarInsets(top > 0 ? top : statusBarHeight(), bottom >= 0 ? bottom : navBarHeight());
+            return insets;
+        });
+        applySystemBarInsets(statusBarHeight(), navBarHeight());
+
+        syncFacePaySummaries();
+        renderNavigationState();
+        setContentView(shell);
+    }
+
+    private void applySystemBarInsets(int topInset, int bottomInset) {
+        if (topBarShell != null) {
+            topBarShell.setPadding(0, topInset, 0, 0);
+        }
+        if (bottomNavShell != null) {
+            bottomNavShell.setPadding(0, 0, 0, bottomInset);
+        }
+    }
+
+    private LinearLayout buildTopAppBar() {
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.VERTICAL);
+        bar.setBackgroundColor(BAR_BG);
+        bar.setElevation(dp(2));
+
+        // 一级页顶栏内容
+        topBarPrimaryRow = new LinearLayout(this);
+        topBarPrimaryRow.setOrientation(LinearLayout.HORIZONTAL);
+        topBarPrimaryRow.setGravity(Gravity.CENTER_VERTICAL);
+        topBarPrimaryRow.setPadding(dp(16), dp(10), dp(16), dp(10));
 
         ImageView brand = new ImageView(this);
         brand.setImageResource(R.mipmap.ic_launcher);
         brand.setScaleType(ImageView.ScaleType.CENTER_CROP);
         GradientDrawable bbg = new GradientDrawable();
         bbg.setColor(ACCENT);
-        bbg.setCornerRadius(dp(11));
+        bbg.setCornerRadius(dp(10));
         brand.setBackground(bbg);
         brand.setClipToOutline(true);
-        topBar.addView(brand, new LinearLayout.LayoutParams(dp(38), dp(38)));
+        topBarPrimaryRow.addView(brand, new LinearLayout.LayoutParams(dp(34), dp(34)));
 
         LinearLayout titleCol = new LinearLayout(this);
         titleCol.setOrientation(LinearLayout.VERTICAL);
-        LinearLayout.LayoutParams tclp = new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        LinearLayout.LayoutParams tclp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         tclp.leftMargin = dp(10);
-        topBar.addView(titleCol, tclp);
+        topBarPrimaryRow.addView(titleCol, tclp);
 
-        TextView title = new TextView(this);
-        title.setText("Astralshore");
-        title.setTextSize(21f);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
-        title.setTextColor(TEXT);
-        titleCol.addView(title);
+        topBarTitle = new TextView(this);
+        topBarTitle.setText("Astralshore");
+        topBarTitle.setTextSize(18.5f);
+        topBarTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        topBarTitle.setTextColor(TEXT);
+        titleCol.addView(topBarTitle);
 
-        TextView sub = new TextView(this);
-        sub.setText("ASTRALSHORE · QQ ONLY");
-        sub.setTextSize(9.5f);
-        sub.setTypeface(Typeface.DEFAULT_BOLD);
-        sub.setTextColor(ACCENT_DARK);
-        sub.setLetterSpacing(0.12f);
-        sub.setPadding(0, dp(1), 0, 0);
-        titleCol.addView(sub);
+        topBarSubtitle = new TextView(this);
+        topBarSubtitle.setText("QQ 岛中继与人脸支付动效");
+        topBarSubtitle.setTextSize(11.5f);
+        topBarSubtitle.setTextColor(TEXT3);
+        titleCol.addView(topBarSubtitle);
 
-        TextView pill = new TextView(this);
-        pill.setText("LOCAL");
-        pill.setTextSize(10f);
-        pill.setTypeface(Typeface.DEFAULT_BOLD);
-        pill.setTextColor(ACCENT_DARK);
-        pill.setGravity(Gravity.CENTER);
+        topBarRefreshBtn = new FrameLayout(this);
+        GradientDrawable rbg = new GradientDrawable();
+        rbg.setColor(BG_TOP);
+        rbg.setShape(GradientDrawable.OVAL);
+        rbg.setStroke(dp(1), CARD_BORDER);
+        topBarRefreshBtn.setBackground(rbg);
+        UiVectorIconView refIcon = new UiVectorIconView(this, UiVectorIconView.Kind.REFRESH, TEXT2);
+        FrameLayout.LayoutParams rIconLp = new FrameLayout.LayoutParams(dp(16), dp(16));
+        rIconLp.gravity = Gravity.CENTER;
+        topBarRefreshBtn.addView(refIcon, rIconLp);
+        topBarRefreshBtn.setOnClickListener(v -> {
+            v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+            refresh();
+        });
+        attachSpringTouch(topBarRefreshBtn);
+        LinearLayout.LayoutParams refLp = new LinearLayout.LayoutParams(dp(34), dp(34));
+        refLp.rightMargin = dp(8);
+        topBarPrimaryRow.addView(topBarRefreshBtn, refLp);
+
+        topBarVersionPill = new TextView(this);
+        topBarVersionPill.setText("v" + getVersionName());
+        topBarVersionPill.setTextSize(11f);
+        topBarVersionPill.setTypeface(Typeface.DEFAULT_BOLD);
+        topBarVersionPill.setTextColor(ACCENT_DARK);
+        topBarVersionPill.setPadding(dp(10), dp(4), dp(10), dp(4));
         GradientDrawable pbg = new GradientDrawable();
-        pbg.setColor(0xCCFFFFFF);
-        pbg.setCornerRadius(dp(20));
-        pbg.setStroke(dp(1), CARD_BORDER);
-        pill.setBackground(pbg);
-        pill.setPadding(dp(10), dp(5), dp(10), dp(5));
-        topBar.addView(pill);
-        root.addView(topBar);
+        pbg.setColor(ACCENT_SOFT);
+        pbg.setCornerRadius(dp(99));
+        topBarVersionPill.setBackground(pbg);
+        topBarPrimaryRow.addView(topBarVersionPill);
 
-        // ── 系统状态 · STATUS（6 张独立卡片，每行 2 张） ──
-        addSectionHeader(root, "系统状态 · STATUS", dp(14));
+        bar.addView(topBarPrimaryRow);
 
-        LinearLayout row1 = new LinearLayout(this);
-        row1.setOrientation(LinearLayout.HORIZONTAL);
-        modVal = addGridCard(row1, true, "MODULE", "LSP 模块激活");
-        apiVal = addGridCard(row1, false, "API", "LSP API 版本");
-        root.addView(row1);
+        // 二级页返回顶栏
+        topBarSubRow = new LinearLayout(this);
+        topBarSubRow.setOrientation(LinearLayout.HORIZONTAL);
+        topBarSubRow.setGravity(Gravity.CENTER_VERTICAL);
+        topBarSubRow.setPadding(dp(12), dp(8), dp(16), dp(8));
+        topBarSubRow.setVisibility(View.GONE);
 
-        LinearLayout row2 = new LinearLayout(this);
-        row2.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout.LayoutParams r2lp = new LinearLayout.LayoutParams(
+        FrameLayout backBtn = new FrameLayout(this);
+        GradientDrawable backBg = new GradientDrawable();
+        backBg.setColor(BG_TOP);
+        backBg.setShape(GradientDrawable.OVAL);
+        backBg.setStroke(dp(1), CARD_BORDER);
+        backBtn.setBackground(backBg);
+        UiVectorIconView backIcon = new UiVectorIconView(this, UiVectorIconView.Kind.BACK_ARROW, TEXT);
+        FrameLayout.LayoutParams bIconLp = new FrameLayout.LayoutParams(dp(18), dp(18));
+        bIconLp.gravity = Gravity.CENTER;
+        backBtn.addView(backIcon, bIconLp);
+        backBtn.setOnClickListener(v -> {
+            v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+            navigateBackFromSubPage();
+        });
+        attachSpringTouch(backBtn);
+        topBarSubRow.addView(backBtn, new LinearLayout.LayoutParams(dp(38), dp(38)));
+
+        LinearLayout subTitleCol = new LinearLayout(this);
+        subTitleCol.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams stlp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        stlp.leftMargin = dp(11);
+        topBarSubRow.addView(subTitleCol, stlp);
+
+        subBarTitle = new TextView(this);
+        subBarTitle.setTextSize(17f);
+        subBarTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        subBarTitle.setTextColor(TEXT);
+        subTitleCol.addView(subBarTitle);
+
+        subBarParentHint = new TextView(this);
+        subBarParentHint.setTextSize(11.5f);
+        subBarParentHint.setTextColor(TEXT3);
+        subTitleCol.addView(subBarParentHint);
+
+        bar.addView(topBarSubRow);
+
+        View bottomLine = new View(this);
+        bottomLine.setBackgroundColor(CARD_BORDER);
+        bar.addView(bottomLine, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
+        return bar;
+    }
+
+    private LinearLayout buildBottomNavigationBar() {
+        LinearLayout container = new LinearLayout(this);
+        container.setOrientation(LinearLayout.VERTICAL);
+        container.setBackgroundColor(BAR_BG);
+        container.setElevation(dp(8));
+
+        View topLine = new View(this);
+        topLine.setBackgroundColor(CARD_BORDER);
+        container.addView(topLine, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setPadding(dp(10), dp(6), dp(10), dp(6));
+
+        addBottomNavItem(row, PAGE_RELAY, UiVectorIconView.Kind.ISLAND_CAPSULE, "中继");
+        addBottomNavItem(row, PAGE_FACEPAY, UiVectorIconView.Kind.FACE_SCAN, "动效");
+        addBottomNavItem(row, PAGE_SETTINGS, UiVectorIconView.Kind.SETTINGS_GEAR, "设置");
+
+        container.addView(row, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        return container;
+    }
+
+    private void addBottomNavItem(LinearLayout row, int tabIndex, UiVectorIconView.Kind iconKind, String label) {
+        LinearLayout item = new LinearLayout(this);
+        item.setOrientation(LinearLayout.VERTICAL);
+        item.setGravity(Gravity.CENTER);
+        item.setPadding(dp(6), dp(4), dp(6), dp(4));
+        item.setMinimumHeight(dp(52));
+
+        FrameLayout pill = new FrameLayout(this);
+        UiVectorIconView icon = new UiVectorIconView(this, iconKind, TEXT3);
+        FrameLayout.LayoutParams iLp = new FrameLayout.LayoutParams(dp(20), dp(20));
+        iLp.gravity = Gravity.CENTER;
+        pill.addView(icon, iLp);
+        item.addView(pill, new LinearLayout.LayoutParams(dp(54), dp(30)));
+
+        TextView tv = new TextView(this);
+        tv.setText(label);
+        tv.setTextSize(11.5f);
+        tv.setGravity(Gravity.CENTER);
+        tv.setPadding(0, dp(3), 0, 0);
+        item.addView(tv);
+
+        item.setOnClickListener(v -> {
+            v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+            selectBottomTab(tabIndex);
+        });
+        attachSpringTouch(item);
+
+        navIconPills[tabIndex] = pill;
+        navIcons[tabIndex] = icon;
+        navLabels[tabIndex] = tv;
+        row.addView(item, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+    }
+
+    private ScrollView wrapInScroll(View content) {
+        ScrollView sv = new ScrollView(this);
+        sv.setFillViewport(true);
+        sv.setOverScrollMode(View.OVER_SCROLL_IF_CONTENT_SCROLLS);
+        LinearLayout padWrap = new LinearLayout(this);
+        padWrap.setOrientation(LinearLayout.VERTICAL);
+        padWrap.setPadding(dp(16), dp(14), dp(16), dp(22));
+        padWrap.addView(content, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        sv.addView(padWrap, new ScrollView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        return sv;
+    }
+
+    // ───────────────────── 导航切换与上下级状态机 ─────────────────────
+
+    private static boolean isSubPage(int page) {
+        return page >= SUB_DIAGNOSTICS;
+    }
+
+    private void selectBottomTab(int tab) {
+        if (currentPage == tab && activeTab == tab) return;
+        activeTab = tab;
+        currentPage = tab;
+        if (facePayPanel != null) {
+            if (tab == PAGE_FACEPAY) {
+                facePayPanel.attachStageToHome();
+                facePayPanel.onResume();
+            } else {
+                facePayPanel.onTabHidden();
+            }
+        }
+        renderNavigationState();
+        if (tab == PAGE_RELAY || tab == PAGE_SETTINGS) {
+            syncFacePaySummaries();
+        }
+    }
+
+    private void openSubPage(int subPage, int parentTab) {
+        subParentTab = parentTab;
+        currentPage = subPage;
+        if (facePayPanel != null) {
+            if (subPage == SUB_APPEARANCE) {
+                facePayPanel.attachStageToAppearance();
+                facePayPanel.onResume();
+            } else {
+                facePayPanel.onTabHidden();
+                if (subPage == SUB_ENGINE) {
+                    facePayPanel.onResume();
+                }
+            }
+        }
+        renderNavigationState();
+        ScrollView target = scrollForPage(subPage);
+        if (target != null) {
+            target.scrollTo(0, 0);
+        }
+    }
+
+    private void navigateBackFromSubPage() {
+        int backTab = subParentTab;
+        activeTab = backTab;
+        currentPage = backTab;
+        if (facePayPanel != null) {
+            if (backTab == PAGE_FACEPAY) {
+                facePayPanel.attachStageToHome();
+                facePayPanel.onResume();
+            } else {
+                facePayPanel.attachStageToHome();
+                facePayPanel.onTabHidden();
+            }
+        }
+        renderNavigationState();
+        syncFacePaySummaries();
+    }
+
+    private ScrollView scrollForPage(int page) {
+        switch (page) {
+            case PAGE_RELAY: return pageRelayScroll;
+            case PAGE_FACEPAY: return pageFacePayScroll;
+            case PAGE_SETTINGS: return pageSettingsScroll;
+            case SUB_DIAGNOSTICS: return subDiagnosticsScroll;
+            case SUB_APPEARANCE: return subAppearanceScroll;
+            case SUB_ENGINE: return subEngineScroll;
+            default: return pageRelayScroll;
+        }
+    }
+
+    private void renderNavigationState() {
+        pageRelayScroll.setVisibility(currentPage == PAGE_RELAY ? View.VISIBLE : View.GONE);
+        pageFacePayScroll.setVisibility(currentPage == PAGE_FACEPAY ? View.VISIBLE : View.GONE);
+        pageSettingsScroll.setVisibility(currentPage == PAGE_SETTINGS ? View.VISIBLE : View.GONE);
+        subDiagnosticsScroll.setVisibility(currentPage == SUB_DIAGNOSTICS ? View.VISIBLE : View.GONE);
+        subAppearanceScroll.setVisibility(currentPage == SUB_APPEARANCE ? View.VISIBLE : View.GONE);
+        subEngineScroll.setVisibility(currentPage == SUB_ENGINE ? View.VISIBLE : View.GONE);
+
+        boolean sub = isSubPage(currentPage);
+        topBarPrimaryRow.setVisibility(sub ? View.GONE : View.VISIBLE);
+        topBarSubRow.setVisibility(sub ? View.VISIBLE : View.GONE);
+        bottomNavShell.setVisibility(sub ? View.GONE : View.VISIBLE);
+
+        if (!sub) {
+            if (currentPage == PAGE_RELAY) {
+                topBarTitle.setText("Astralshore");
+                topBarSubtitle.setText("QQ 岛中继与核心链路");
+                topBarRefreshBtn.setVisibility(View.VISIBLE);
+            } else if (currentPage == PAGE_FACEPAY) {
+                topBarTitle.setText("人脸支付动画");
+                topBarSubtitle.setText("20 套原创版式与实时预览");
+                topBarRefreshBtn.setVisibility(View.GONE);
+            } else {
+                topBarTitle.setText("系统与安全");
+                topBarSubtitle.setText("保活策略 · 隐蔽保护 · 合规告知");
+                topBarRefreshBtn.setVisibility(View.GONE);
+            }
+            for (int i = 0; i < 3; i++) {
+                boolean selected = (i == activeTab);
+                GradientDrawable pbg = new GradientDrawable();
+                pbg.setCornerRadius(dp(99));
+                pbg.setColor(selected ? ACCENT_SOFT : Color.TRANSPARENT);
+                navIconPills[i].setBackground(pbg);
+                navIcons[i].setTintColor(selected ? ACCENT_DARK : TEXT3);
+                navLabels[i].setTextColor(selected ? ACCENT_DARK : TEXT3);
+                navLabels[i].setTypeface(selected ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+            }
+        } else {
+            if (currentPage == SUB_DIAGNOSTICS) {
+                subBarTitle.setText("运行链路与 QQ 隐藏");
+                subBarParentHint.setText(subParentTab == PAGE_SETTINGS ? "返回 系统与安全" : "返回 中继");
+            } else if (currentPage == SUB_APPEARANCE) {
+                subBarTitle.setText("外观与手感微调");
+                subBarParentHint.setText("返回 动效工坊");
+            } else {
+                subBarTitle.setText("渲染引擎与触发策略");
+                subBarParentHint.setText(subParentTab == PAGE_RELAY ? "返回 中继" : "返回 动效工坊");
+            }
+        }
+    }
+
+    // ───────────────────── 一级页 0：中继（QQ 岛中继首页） ─────────────────────
+
+    private View buildRelayHomePage() {
+        LinearLayout page = new LinearLayout(this);
+        page.setOrientation(LinearLayout.VERTICAL);
+
+        // 1. 运行健康总览卡（零冗余英文 kicker，清晰 4 项核心链路）
+        LinearLayout overviewCard = makeCleanCard();
+
+        LinearLayout head = new LinearLayout(this);
+        head.setOrientation(LinearLayout.HORIZONTAL);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+
+        healthDot = new View(this);
+        setCircleColor(healthDot, WARN);
+        LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(dp(10), dp(10));
+        dotLp.rightMargin = dp(8);
+        head.addView(healthDot, dotLp);
+
+        healthHeadline = new TextView(this);
+        healthHeadline.setText("正在检测服务状态");
+        healthHeadline.setTextSize(15.5f);
+        healthHeadline.setTypeface(Typeface.DEFAULT_BOLD);
+        healthHeadline.setTextColor(TEXT);
+        head.addView(healthHeadline, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        healthBadge = new TextView(this);
+        healthBadge.setTextSize(11f);
+        healthBadge.setTypeface(Typeface.DEFAULT_BOLD);
+        healthBadge.setPadding(dp(9), dp(3), dp(9), dp(3));
+        setBadge(healthBadge, "检测中", WARN, WARN_SOFT);
+        head.addView(healthBadge);
+        overviewCard.addView(head);
+
+        overviewCard.addView(makeDivider(12, 6));
+        ovModVal = addStatusKvRow(overviewCard, "LSPosed 模块");
+        overviewCard.addView(makeHairlineDivider());
+        ovHookVal = addStatusKvRow(overviewCard, "QQ 内核通道");
+        overviewCard.addView(makeHairlineDivider());
+        ovIslandVal = addStatusKvRow(overviewCard, "星河岛官方 SDK");
+        overviewCard.addView(makeHairlineDivider());
+        ovRootVal = addStatusKvRow(overviewCard, "Root 权限");
+
+        overviewCard.addView(makeDivider(6, 4));
+        LinearLayout detailLink = new LinearLayout(this);
+        detailLink.setOrientation(LinearLayout.HORIZONTAL);
+        detailLink.setGravity(Gravity.CENTER_VERTICAL);
+        detailLink.setPadding(0, dp(8), 0, dp(2));
+
+        UiVectorIconView pulse = new UiVectorIconView(this, UiVectorIconView.Kind.ACTIVITY_PULSE, ACCENT);
+        LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(dp(16), dp(16));
+        pLp.rightMargin = dp(8);
+        detailLink.addView(pulse, pLp);
+
+        TextView detailText = new TextView(this);
+        detailText.setText("查看完整链路明细与 QQ 隐藏保护");
+        detailText.setTextSize(13f);
+        detailText.setTypeface(Typeface.DEFAULT_BOLD);
+        detailText.setTextColor(ACCENT_DARK);
+        detailLink.addView(detailText, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        UiVectorIconView chev = new UiVectorIconView(this, UiVectorIconView.Kind.CHEVRON_RIGHT, ACCENT_DARK);
+        detailLink.addView(chev, new LinearLayout.LayoutParams(dp(15), dp(15)));
+
+        detailLink.setOnClickListener(v -> openSubPage(SUB_DIAGNOSTICS, PAGE_RELAY));
+        attachSpringTouch(detailLink);
+        overviewCard.addView(detailLink);
+
+        page.addView(overviewCard);
+
+        // 2. 常用操作
+        page.addView(makeGroupLabel("作用域维护", 16));
+        LinearLayout actionCard = makeCleanCard();
+
+        restartBtn = makePrimaryDialogButton("重启作用域（SystemUI / QQ）", ACCENT);
+        restartBtn.setPadding(dp(16), dp(12), dp(16), dp(12));
+        restartBtn.setOnClickListener(v -> restartScope());
+        attachSpringTouch(restartBtn);
+        actionCard.addView(restartBtn, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        TextView restartHint = new TextView(this);
+        restartHint.setText("仅重启 SystemUI 与 QQ 并同步通道密钥，绝不干预星流前后台");
+        restartHint.setTextSize(11.8f);
+        restartHint.setTextColor(TEXT3);
+        restartHint.setGravity(Gravity.CENTER);
+        restartHint.setPadding(0, dp(8), 0, 0);
+        actionCard.addView(restartHint);
+
+        actionResult = new TextView(this);
+        actionResult.setTextSize(12.2f);
+        actionResult.setTypeface(Typeface.DEFAULT_BOLD);
+        actionResult.setTextColor(ACCENT_DARK);
+        actionResult.setGravity(Gravity.CENTER);
+        actionResult.setPadding(dp(10), dp(8), dp(10), dp(8));
+        GradientDrawable arBg = new GradientDrawable();
+        arBg.setColor(ACCENT_SOFT);
+        arBg.setCornerRadius(dp(10));
+        actionResult.setBackground(arBg);
+        actionResult.setVisibility(View.GONE);
+        LinearLayout.LayoutParams arLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        r2lp.topMargin = dp(10);
-        root.addView(row2, r2lp);
-        hookVal = addGridCard(row2, true, "HOOK", "Hook QQ");
-        rootVal = addGridCard(row2, false, "ROOT", "Root 权限");
+        arLp.topMargin = dp(10);
+        actionCard.addView(actionResult, arLp);
 
-        LinearLayout row3 = new LinearLayout(this);
-        row3.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout.LayoutParams r3lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        r3lp.topMargin = dp(10);
-        root.addView(row3, r3lp);
-        islandVal = addGridCard(row3, true, "ISLAND", "星河岛连接");
-        verVal = addGridCard(row3, false, "VERSION", "应用版本号");
+        page.addView(actionCard);
 
-        // ── 后台防冻结看门狗 · WATCHDOG（默认关闭，用户同意后授权） ──
-        addSectionHeader(root, "后台保活 · WATCHDOG", dp(16));
+        // 3. 模块联动快捷入口
+        page.addView(makeGroupLabel("联动功能", 16));
+        LinearLayout quickCard = makeCleanCard();
+        quickCard.setPadding(dp(15), dp(4), dp(15), dp(4));
 
-        LinearLayout wdCard = makeGlassCard();
+        relayFacePaySub = addNavListRow(
+                quickCard,
+                UiVectorIconView.Kind.FACE_SCAN,
+                0xFF6366F1,
+                "人脸支付动画工坊",
+                "20 套原创版式 · 双引擎实时预览",
+                () -> selectBottomTab(PAGE_FACEPAY));
+
+        quickCard.addView(makeHairlineDivider());
+
+        relaySdkSub = addNavListRow(
+                quickCard,
+                UiVectorIconView.Kind.ISLAND_CAPSULE,
+                0xFF0D9488,
+                "星河岛官方 SDK 测试与策略",
+                "共享官方公开 SDK 0.1.3 · 发送 6 秒测试卡片",
+                () -> openSubPage(SUB_ENGINE, PAGE_RELAY));
+
+        page.addView(quickCard);
+        return page;
+    }
+
+    // ───────────────────── 一级页 2：设置（系统、隐蔽保护与合规） ─────────────────────
+
+    private View buildSettingsPage() {
+        LinearLayout page = new LinearLayout(this);
+        page.setOrientation(LinearLayout.VERTICAL);
+
+        // 分组 1：后台保活与作用域
+        page.addView(makeGroupLabel("后台保活与作用域", 0));
+        LinearLayout sysCard = makeCleanCard();
+
         LinearLayout wdRow = new LinearLayout(this);
         wdRow.setOrientation(LinearLayout.HORIZONTAL);
         wdRow.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout.LayoutParams wrlp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        wrlp.topMargin = dp(6);
 
         LinearLayout wdTextCol = new LinearLayout(this);
         wdTextCol.setOrientation(LinearLayout.VERTICAL);
         TextView wdTitle = new TextView(this);
         wdTitle.setText("后台防冻结看门狗（可选）");
-        wdTitle.setTextSize(14f);
+        wdTitle.setTextSize(14.2f);
         wdTitle.setTypeface(Typeface.DEFAULT_BOLD);
         wdTitle.setTextColor(TEXT);
         wdTextCol.addView(wdTitle);
 
         watchdogStatus = new TextView(this);
         watchdogStatus.setText("检测中…");
-        watchdogStatus.setTextSize(11.5f);
+        watchdogStatus.setTextSize(12f);
         watchdogStatus.setTextColor(TEXT2);
-        watchdogStatus.setPadding(0, dp(3), 0, 0);
+        watchdogStatus.setPadding(0, dp(3), dp(8), 0);
         wdTextCol.addView(watchdogStatus);
 
         wdRow.addView(wdTextCol, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        watchdogSwitch = new Switch(this);
+        watchdogSwitch = makeStyledSwitch();
         watchdogSwitch.setChecked(isWatchdogPrefEnabled());
         watchdogSwitch.setOnCheckedChangeListener((btn, isChecked) -> {
             if (updatingWatchdogUi) return;
@@ -577,7 +1175,6 @@ public final class SetupActivity extends Activity {
                 return;
             }
             if (isChecked) {
-                // 未点击知情同意弹窗「同意并开启」前不生效
                 setWatchdogSwitchChecked(false);
                 showWatchdogConsentDialog();
             } else {
@@ -585,17 +1182,17 @@ public final class SetupActivity extends Activity {
             }
         });
         wdRow.addView(watchdogSwitch);
-        wdCard.addView(wdRow, wrlp);
+        sysCard.addView(wdRow);
 
         TextView wdDesc = new TextView(this);
-        wdDesc.setText("仅维持本应用不被冻结并在回复时按需解冻 QQ；绝不干预星流前后台与任务栈；关闭即立即删除脚本，卸载应用后自动自检清理。");
-        wdDesc.setTextSize(11.5f);
+        wdDesc.setText("仅维持本应用不被冻结并在回复时按需解冻 QQ；绝不干预星流前后台与任务栈；关闭即删脚本，卸载后自动自检清理。");
+        wdDesc.setTextSize(11.8f);
         wdDesc.setTextColor(TEXT3);
         wdDesc.setLineSpacing(dp(2f), 1f);
         LinearLayout.LayoutParams wdlp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         wdlp.topMargin = dp(8);
-        wdCard.addView(wdDesc, wdlp);
+        sysCard.addView(wdDesc, wdlp);
 
         cleanLegacyWatchdogBtn = makeSecondaryButton("清除残留看门狗脚本");
         cleanLegacyWatchdogBtn.setTextColor(DANGER);
@@ -604,48 +1201,436 @@ public final class SetupActivity extends Activity {
         LinearLayout.LayoutParams cllp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         cllp.topMargin = dp(10);
-        wdCard.addView(cleanLegacyWatchdogBtn, cllp);
-        root.addView(wdCard);
+        sysCard.addView(cleanLegacyWatchdogBtn, cllp);
 
-        // ── 快捷操作 · ACTIONS（重启作用域） ──
-        addSectionHeader(root, "快捷操作 · ACTIONS", dp(16));
+        // SystemUI 作用域同步状态
+        sysCard.addView(makeDivider(12, 10));
+        LinearLayout sysUiRow = new LinearLayout(this);
+        sysUiRow.setOrientation(LinearLayout.HORIZONTAL);
+        sysUiRow.setGravity(Gravity.CENTER_VERTICAL);
 
-        LinearLayout actionCard = makeGlassCard();
-        restartBtn = makeSecondaryButton("重启作用域（SystemUI / QQ）");
-        restartBtn.setOnClickListener(v -> restartScope());
-        actionCard.addView(restartBtn);
+        LinearLayout sysUiCol = new LinearLayout(this);
+        sysUiCol.setOrientation(LinearLayout.VERTICAL);
+        TextView sysUiTitle = new TextView(this);
+        sysUiTitle.setText("SystemUI 作用域与配置同步");
+        sysUiTitle.setTextSize(14f);
+        sysUiTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        sysUiTitle.setTextColor(TEXT);
+        sysUiCol.addView(sysUiTitle);
 
-        actionResult = new TextView(this);
-        actionResult.setTextSize(12f);
-        actionResult.setTextColor(TEXT2);
-        actionResult.setGravity(Gravity.CENTER);
-        actionResult.setPadding(0, dp(10), 0, 0);
-        actionCard.addView(actionResult);
-        root.addView(actionCard);
+        settingsSysUiSub = new TextView(this);
+        settingsSysUiSub.setText("检测中…");
+        settingsSysUiSub.setTextSize(11.8f);
+        settingsSysUiSub.setTextColor(TEXT3);
+        settingsSysUiSub.setPadding(0, dp(3), dp(8), 0);
+        sysUiCol.addView(settingsSysUiSub);
 
-        // ── 风险与合规说明 · NOTICE ──
-        addSectionHeader(root, "风险告知与说明 · NOTICE", dp(16));
+        sysUiRow.addView(sysUiCol, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        LinearLayout noticeCard = makeGlassCard();
-        TextView notice = new TextView(this);
-        notice.setText("Astralshore 仅适配 QQ 通知，不申请 INTERNET 权限，无联网或数据外传。模块通过 Root 与 LSPosed 对 SystemUI 与 QQ 进行本机 Hook，具备读取 QQ 通知、内核代发消息与环境伪装能力，使用前请评估第三方应用条款与账号风控风险。");
-        notice.setTextSize(12f);
-        notice.setTextColor(TEXT2);
-        notice.setLineSpacing(dp(2.5f), 1f);
-        noticeCard.addView(notice);
+        settingsSysUiBadge = new TextView(this);
+        settingsSysUiBadge.setTextSize(11f);
+        settingsSysUiBadge.setTypeface(Typeface.DEFAULT_BOLD);
+        settingsSysUiBadge.setPadding(dp(8), dp(3), dp(8), dp(3));
+        sysUiRow.addView(settingsSysUiBadge);
+        sysCard.addView(sysUiRow);
 
-        Button viewNoticeBtn = makeSecondaryButton("查看完整风险与权限告知");
-        viewNoticeBtn.setOnClickListener(v -> showRiskDisclosureDialog(false));
-        LinearLayout.LayoutParams vnlp = new LinearLayout.LayoutParams(
+        settingsRequestScopeBtn = makePrimaryDialogButton("申请 com.android.systemui 作用域", ACCENT);
+        settingsRequestScopeBtn.setVisibility(View.GONE);
+        settingsRequestScopeBtn.setOnClickListener(v -> {
+            if (facePayPanel != null) facePayPanel.requestSystemUiScopeFromExternal();
+        });
+        LinearLayout.LayoutParams srLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        vnlp.topMargin = dp(10);
-        noticeCard.addView(viewNoticeBtn, vnlp);
-        root.addView(noticeCard);
+        srLp.topMargin = dp(10);
+        sysCard.addView(settingsRequestScopeBtn, srLp);
 
-        scroll.addView(root);
-        frame.addView(scroll, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        setContentView(frame);
+        page.addView(sysCard);
+
+        // 分组 2：隐蔽保护与合规
+        page.addView(makeGroupLabel("隐蔽保护与合规告知", 16));
+        LinearLayout secCard = makeCleanCard();
+        secCard.setPadding(dp(15), dp(4), dp(15), dp(4));
+
+        addNavListRow(
+                secCard,
+                UiVectorIconView.Kind.SHIELD,
+                OK,
+                "QQ 环境隐藏（EnvSpoof）与链路明细",
+                "6 组反检测 · Provider 隐匿 · QQ 进程零加载人脸代码",
+                () -> openSubPage(SUB_DIAGNOSTICS, PAGE_SETTINGS));
+
+        secCard.addView(makeHairlineDivider());
+
+        addNavListRow(
+                secCard,
+                UiVectorIconView.Kind.ACTIVITY_PULSE,
+                ACCENT,
+                "人脸支付动效合规边界",
+                "仅运行于 SystemUI · 零支付 App 注入 · 零密码托管",
+                this::showFacePayComplianceDialog);
+
+        secCard.addView(makeHairlineDivider());
+
+        addNavListRow(
+                secCard,
+                UiVectorIconView.Kind.SLIDERS,
+                WARN,
+                "使用前风险与权限告知",
+                "严格仅 QQ · 不申请 INTERNET 权限 · 查阅完整 7 条声明",
+                () -> showRiskDisclosureDialog(false));
+
+        page.addView(secCard);
+
+        // 分组 3：关于
+        page.addView(makeGroupLabel("关于", 16));
+        LinearLayout aboutCard = makeCleanCard();
+        addStaticKvRow(aboutCard, "应用版本", "Astralshore v" + getVersionName() + " (" + BuildConfig.VERSION_CODE + ")");
+        aboutCard.addView(makeHairlineDivider());
+        addStaticKvRow(aboutCard, "应用包名", getPackageName());
+        aboutCard.addView(makeHairlineDivider());
+        addStaticKvRow(aboutCard, "开源许可", "Apache-2.0（源码）/ PolyForm NC（SDK）");
+        aboutCard.addView(makeHairlineDivider());
+        addStaticKvRow(aboutCard, "网络权限", "零 INTERNET 权限（纯本机运行）");
+        aboutCard.addView(makeHairlineDivider());
+        addStaticKvRow(aboutCard, "安装包签名", formatSignatureSummary(readCurrentApkCertSha256()));
+        page.addView(aboutCard);
+
+        return page;
+    }
+
+    /** 读取当前已安装 APK 签名证书的 SHA-256 指纹（冒号分隔大写十六进制），失败返回 null。 */
+    @SuppressWarnings("deprecation")
+    private String readCurrentApkCertSha256() {
+        try {
+            PackageManager pm = getPackageManager();
+            PackageInfo pi = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                    ? pm.getPackageInfo(getPackageName(),
+                    PackageManager.PackageInfoFlags.of(PackageManager.GET_SIGNING_CERTIFICATES))
+                    : pm.getPackageInfo(getPackageName(), PackageManager.GET_SIGNING_CERTIFICATES);
+            SigningInfo si = pi == null ? null : pi.signingInfo;
+            if (si == null) return null;
+            Signature[] sigs = si.hasMultipleSigners()
+                    ? si.getApkContentsSigners()
+                    : si.getSigningCertificateHistory();
+            if (sigs == null || sigs.length == 0 || sigs[0] == null) return null;
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(sigs[0].toByteArray());
+            StringBuilder sb = new StringBuilder(digest.length * 3);
+            for (int i = 0; i < digest.length; i++) {
+                if (i > 0) sb.append(':');
+                sb.append(String.format(Locale.US, "%02X", digest[i] & 0xFF));
+            }
+            return sb.toString();
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    /** 格式化当前安装包签名摘要，明确区分官方预编译包与开源社区自编译包（纯静态可测）。 */
+    static String formatSignatureSummary(String certSha256Colon) {
+        if (certSha256Colon == null) return "未知";
+        String norm = certSha256Colon.trim().toUpperCase(Locale.US);
+        if (norm.isEmpty()) return "未知";
+        String abbr = norm.length() > 20
+                ? norm.substring(0, 11) + "…" + norm.substring(norm.length() - 8)
+                : norm;
+        if (OFFICIAL_CERT_SHA256.equals(norm)) {
+            return "官方构建 (" + abbr + ")";
+        }
+        return "自编译构建 (" + abbr + ")";
+    }
+
+    // ───────────────────── 二级页 A：运行链路与 QQ 隐藏详情 ─────────────────────
+
+    private View buildDiagnosticsSubPage() {
+        LinearLayout page = new LinearLayout(this);
+        page.setOrientation(LinearLayout.VERTICAL);
+
+        page.addView(makeGroupLabel("系统与模块运行明细", 0));
+        LinearLayout detailCard = makeCleanCard();
+        detModVal = addStatusKvRow(detailCard, "LSPosed 模块激活");
+        detailCard.addView(makeHairlineDivider());
+        detApiVal = addStatusKvRow(detailCard, "LSP API 版本");
+        detailCard.addView(makeHairlineDivider());
+        detHookVal = addStatusKvRow(detailCard, "Hook QQ 内核通道");
+        detailCard.addView(makeHairlineDivider());
+        detRootVal = addStatusKvRow(detailCard, "Root 权限");
+        detailCard.addView(makeHairlineDivider());
+        detIslandVal = addStatusKvRow(detailCard, "星河岛官方 SDK");
+        detailCard.addView(makeHairlineDivider());
+        detVerVal = addStatusKvRow(detailCard, "应用版本号");
+        page.addView(detailCard);
+
+        page.addView(makeGroupLabel("QQ 进程隐藏隔离保护（EnvSpoof）", 16));
+        LinearLayout guardCard = makeCleanCard();
+
+        addGuardCheckItem(guardCard,
+                "QQ 进程字节码层零加载人脸模块",
+                "IslandRelayModule 仅在 com.android.systemui 进程经静态桥接懒加载人脸动效，QQ 进程零类引用、零附加 Hook、零额外线程。");
+        guardCard.addView(makeHairlineDivider());
+        addGuardCheckItem(guardCard,
+                "包名与 ContentProvider 全量隐匿",
+                "拦截 PackageManager 枚举与直查，隐藏 com.islandrelay / com.facepayisland / com.astraflow.tool，并阻断 queryContentProviders / resolveContentProvider / getProviderInfo 探测 IslandBridge 与 XposedService。");
+        guardCard.addView(makeHairlineDivider());
+        addGuardCheckItem(guardCard,
+                "6 组系统属性、路径与 Turing maps 清洗",
+                "覆盖 SystemProperties、规范化路径与 .ilr_t/.ilr_p 通道文件隐藏、Settings/Debug、Runtime.exec 及 Turing 209311 环境 Map 与 maps 文本过滤。");
+        guardCard.addView(makeHairlineDivider());
+        addGuardCheckItem(guardCard,
+                "Release 零日志与包名扁平化",
+                "生产包经 R8 物理移除 android.util.Log 与调试日志，内部类全部扁平化至 a.* 且抹除源文件名，防止 QQ 侧栈回溯与 logcat 探测。");
+
+        page.addView(guardCard);
+        return page;
+    }
+
+    // ───────────────────── UI 组件工厂 ─────────────────────
+
+    private LinearLayout makeCleanCard() {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(15), dp(14), dp(15), dp(14));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(CARD_BG);
+        bg.setCornerRadius(dp(18));
+        bg.setStroke(dp(1), CARD_BORDER);
+        card.setBackground(bg);
+        card.setElevation(dp(1.5f));
+        return card;
+    }
+
+    private TextView makeGroupLabel(String label, int topMarginDp) {
+        TextView h = new TextView(this);
+        h.setText(label);
+        h.setTextSize(12.5f);
+        h.setTypeface(Typeface.DEFAULT_BOLD);
+        h.setTextColor(TEXT2);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.leftMargin = dp(4);
+        lp.topMargin = dp(topMarginDp);
+        lp.bottomMargin = dp(8);
+        h.setLayoutParams(lp);
+        return h;
+    }
+
+    private TextView addStatusKvRow(LinearLayout parent, String label) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(10), 0, dp(10));
+
+        TextView k = new TextView(this);
+        k.setText(label);
+        k.setTextSize(13.5f);
+        k.setTextColor(TEXT2);
+        row.addView(k, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView v = new TextView(this);
+        v.setText("检测中…");
+        v.setTextSize(13.5f);
+        v.setTypeface(Typeface.DEFAULT_BOLD);
+        v.setTextColor(TEXT);
+        v.setSingleLine(true);
+        v.setEllipsize(TextUtils.TruncateAt.END);
+        row.addView(v);
+
+        parent.addView(row);
+        return v;
+    }
+
+    private void addStaticKvRow(LinearLayout parent, String label, String value) {
+        TextView v = addStatusKvRow(parent, label);
+        v.setText(value);
+        v.setTextColor(TEXT);
+        v.setTypeface(Typeface.DEFAULT);
+    }
+
+    private TextView addNavListRow(LinearLayout parent,
+                                   UiVectorIconView.Kind iconKind,
+                                   int iconColor,
+                                   String title,
+                                   String subtitle,
+                                   Runnable onClick) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(12), 0, dp(12));
+
+        FrameLayout iconBox = new FrameLayout(this);
+        GradientDrawable ibg = new GradientDrawable();
+        ibg.setColor(blendWithWhite(iconColor, 0.88f));
+        ibg.setCornerRadius(dp(10));
+        iconBox.setBackground(ibg);
+        UiVectorIconView icon = new UiVectorIconView(this, iconKind, iconColor);
+        FrameLayout.LayoutParams iLp = new FrameLayout.LayoutParams(dp(18), dp(18));
+        iLp.gravity = Gravity.CENTER;
+        iconBox.addView(icon, iLp);
+        LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(dp(34), dp(34));
+        bLp.rightMargin = dp(11);
+        row.addView(iconBox, bLp);
+
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+
+        TextView t = new TextView(this);
+        t.setText(title);
+        t.setTextSize(14f);
+        t.setTypeface(Typeface.DEFAULT_BOLD);
+        t.setTextColor(TEXT);
+        col.addView(t);
+
+        TextView s = new TextView(this);
+        s.setText(subtitle);
+        s.setTextSize(11.8f);
+        s.setTextColor(TEXT3);
+        s.setPadding(0, dp(2), dp(8), 0);
+        s.setSingleLine(true);
+        s.setEllipsize(TextUtils.TruncateAt.END);
+        col.addView(s);
+
+        row.addView(col, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        UiVectorIconView chev = new UiVectorIconView(this, UiVectorIconView.Kind.CHEVRON_RIGHT, TEXT3);
+        row.addView(chev, new LinearLayout.LayoutParams(dp(16), dp(16)));
+
+        row.setOnClickListener(v -> onClick.run());
+        attachSpringTouch(row);
+        parent.addView(row);
+        return s;
+    }
+
+    private void addGuardCheckItem(LinearLayout parent, String title, String desc) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setPadding(0, dp(10), 0, dp(10));
+
+        FrameLayout iconWrap = new FrameLayout(this);
+        GradientDrawable ibg = new GradientDrawable();
+        ibg.setShape(GradientDrawable.OVAL);
+        ibg.setColor(OK_SOFT);
+        iconWrap.setBackground(ibg);
+        UiVectorIconView check = new UiVectorIconView(this, UiVectorIconView.Kind.CHECK, OK);
+        FrameLayout.LayoutParams cLp = new FrameLayout.LayoutParams(dp(12), dp(12));
+        cLp.gravity = Gravity.CENTER;
+        iconWrap.addView(check, cLp);
+        LinearLayout.LayoutParams wLp = new LinearLayout.LayoutParams(dp(22), dp(22));
+        wLp.topMargin = dp(2);
+        wLp.rightMargin = dp(10);
+        row.addView(iconWrap, wLp);
+
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+
+        TextView t = new TextView(this);
+        t.setText(title);
+        t.setTextSize(13.8f);
+        t.setTypeface(Typeface.DEFAULT_BOLD);
+        t.setTextColor(TEXT);
+        col.addView(t);
+
+        TextView d = new TextView(this);
+        d.setText(desc);
+        d.setTextSize(12f);
+        d.setTextColor(TEXT2);
+        d.setLineSpacing(dp(2), 1.05f);
+        d.setPadding(0, dp(3), 0, 0);
+        col.addView(d);
+
+        row.addView(col, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        parent.addView(row);
+    }
+
+    private Switch makeStyledSwitch() {
+        Switch sw = new Switch(this);
+        int[][] states = new int[][]{
+                new int[]{android.R.attr.state_checked},
+                new int[]{-android.R.attr.state_checked}
+        };
+        sw.setThumbTintList(new ColorStateList(states, new int[]{ACCENT, 0xFFF8FAFC}));
+        sw.setTrackTintList(new ColorStateList(states, new int[]{0xFF7DD3FC, 0xFFCBD5E1}));
+        return sw;
+    }
+
+    private Button makeSecondaryButton(String text) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setAllCaps(false);
+        b.setTextSize(13.8f);
+        b.setTypeface(Typeface.DEFAULT_BOLD);
+        b.setTextColor(ACCENT_DARK);
+        GradientDrawable rbg = new GradientDrawable();
+        rbg.setColor(BG_TOP);
+        rbg.setCornerRadius(dp(12));
+        rbg.setStroke(dp(1), CARD_BORDER);
+        b.setBackground(rbg);
+        b.setPadding(dp(16), dp(11), dp(16), dp(11));
+        b.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        return b;
+    }
+
+    private View makeDivider(int topDp, int bottomDp) {
+        View v = new View(this);
+        v.setBackgroundColor(DIVIDER);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(1));
+        lp.topMargin = dp(topDp);
+        lp.bottomMargin = dp(bottomDp);
+        v.setLayoutParams(lp);
+        return v;
+    }
+
+    private View makeHairlineDivider() {
+        View v = new View(this);
+        v.setBackgroundColor(DIVIDER);
+        v.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
+        return v;
+    }
+
+    private void setBadge(TextView tv, String text, int fg, int bg) {
+        if (tv == null) return;
+        tv.setText(text);
+        tv.setTextColor(fg);
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(bg);
+        d.setCornerRadius(dp(99));
+        tv.setBackground(d);
+    }
+
+    private void setCircleColor(View v, int color) {
+        if (v == null) return;
+        GradientDrawable d = new GradientDrawable();
+        d.setShape(GradientDrawable.OVAL);
+        d.setColor(color);
+        v.setBackground(d);
+    }
+
+    @android.annotation.SuppressLint("ClickableViewAccessibility")
+    private void attachSpringTouch(View target) {
+        target.setOnTouchListener((v, event) -> {
+            int action = event.getActionMasked();
+            if (action == MotionEvent.ACTION_DOWN) {
+                v.animate().cancel();
+                v.animate().scaleX(0.97f).scaleY(0.97f).setDuration(80L).start();
+            } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                v.animate().cancel();
+                v.animate().scaleX(1f).scaleY(1f)
+                        .setDuration(130L)
+                        .setInterpolator(new OvershootInterpolator(1.5f))
+                        .start();
+            }
+            return false;
+        });
+    }
+
+    private static int blendWithWhite(int color, float whiteRatio) {
+        float inv = 1f - whiteRatio;
+        int r = Math.round(Color.red(color) * inv + 255f * whiteRatio);
+        int g = Math.round(Color.green(color) * inv + 255f * whiteRatio);
+        int b = Math.round(Color.blue(color) * inv + 255f * whiteRatio);
+        return Color.rgb(Math.min(255, r), Math.min(255, g), Math.min(255, b));
     }
 
     private void setWatchdogSwitchChecked(boolean checked) {
@@ -658,114 +1643,33 @@ public final class SetupActivity extends Activity {
         }
     }
 
-    private void addSectionHeader(LinearLayout root, String label, int topMargin) {
-        TextView h = new TextView(this);
-        h.setText(label);
-        h.setTextSize(11f);
-        h.setTypeface(Typeface.DEFAULT_BOLD);
-        h.setTextColor(ACCENT_DARK);
-        h.setLetterSpacing(0.10f);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.topMargin = topMargin;
-        lp.bottomMargin = dp(8);
-        root.addView(h, lp);
+    private void syncFacePaySummaries() {
+        if (facePayPanel == null) return;
+        if (relayFacePaySub != null) {
+            relayFacePaySub.setText(facePayPanel.getRelayOverviewSummary());
+        }
+        if (settingsSysUiBadge != null && settingsSysUiSub != null) {
+            boolean active = facePayPanel.isSystemUiActivated();
+            setBadge(settingsSysUiBadge,
+                    facePayPanel.getSystemUiStatusLabel(),
+                    active ? OK : WARN,
+                    active ? OK_SOFT : WARN_SOFT);
+            settingsSysUiSub.setText(facePayPanel.getSystemUiDetailSummary());
+            if (settingsRequestScopeBtn != null) {
+                boolean showBtn = XposedServiceHolder.available() && !XposedServiceHolder.isSystemUiInScope();
+                settingsRequestScopeBtn.setVisibility(showBtn ? View.VISIBLE : View.GONE);
+            }
+        }
     }
 
-    /** 果冻玻璃质感卡片：更透明渐变 + 高光边 + 柔和投影。 */
-    private LinearLayout makeGlassCard() {
-        LinearLayout card = new LinearLayout(this);
-        card.setOrientation(LinearLayout.VERTICAL);
-        GradientDrawable cg = new GradientDrawable(
-                GradientDrawable.Orientation.TOP_BOTTOM,
-                new int[]{0xD9FFFFFF, 0xB8F5FAFF, 0x99ECF5FD});
-        cg.setCornerRadius(dp(18));
-        cg.setStroke(dp(1), 0xCCFFFFFF);
-        card.setBackground(cg);
-        card.setElevation(dp(3.5f));
-        card.setPadding(dp(15), dp(14), dp(15), dp(14));
-        card.setClipToOutline(true);
-
-        View highlight = new View(this);
-        GradientDrawable hg = new GradientDrawable(
-                GradientDrawable.Orientation.LEFT_RIGHT,
-                new int[]{0x00FFFFFF, 0xE6FFFFFF, 0x00FFFFFF});
-        highlight.setBackground(hg);
-        card.addView(highlight, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(1.4f)));
-        return card;
-    }
-
-    private TextView addGridCard(LinearLayout row, boolean left, String eyebrow, String label) {
-        LinearLayout card = new LinearLayout(this);
-        card.setOrientation(LinearLayout.VERTICAL);
-        GradientDrawable cg = new GradientDrawable(
-                GradientDrawable.Orientation.TOP_BOTTOM,
-                new int[]{0xD4FFFFFF, 0xB0F5FAFF, 0x90ECF5FD});
-        cg.setCornerRadius(dp(16));
-        cg.setStroke(dp(1), 0xCCFFFFFF);
-        card.setBackground(cg);
-        card.setElevation(dp(3));
-        card.setPadding(dp(12), dp(10), dp(12), dp(10));
-        card.setClipToOutline(true);
-
-        View highlight = new View(this);
-        GradientDrawable hg = new GradientDrawable(
-                GradientDrawable.Orientation.LEFT_RIGHT,
-                new int[]{0x00FFFFFF, 0xE0FFFFFF, 0x00FFFFFF});
-        highlight.setBackground(hg);
-        card.addView(highlight, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(1.2f)));
-
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.MATCH_PARENT, 1f);
-        if (left) lp.rightMargin = dp(5);
-        else lp.leftMargin = dp(5);
-        row.addView(card, lp);
-
-        TextView e = new TextView(this);
-        e.setText(eyebrow);
-        e.setTextSize(9f);
-        e.setTypeface(Typeface.DEFAULT_BOLD);
-        e.setTextColor(ACCENT_DARK);
-        e.setLetterSpacing(0.12f);
-        e.setPadding(0, dp(6), 0, 0);
-        card.addView(e);
-
-        TextView l = new TextView(this);
-        l.setText(label);
-        l.setTextSize(11.5f);
-        l.setTextColor(TEXT3);
-        l.setPadding(0, dp(3), 0, dp(3));
-        card.addView(l);
-
-        TextView v = new TextView(this);
-        v.setText("检测中…");
-        v.setTextSize(13f);
-        v.setTypeface(Typeface.DEFAULT_BOLD);
-        v.setTextColor(TEXT);
-        v.setSingleLine(true);
-        v.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        card.addView(v);
-        return v;
-    }
-
-    private Button makeSecondaryButton(String text) {
-        Button b = new Button(this);
-        b.setText(text);
-        b.setAllCaps(false);
-        b.setTextSize(14f);
-        b.setTypeface(Typeface.DEFAULT_BOLD);
-        b.setTextColor(ACCENT_DARK);
-        GradientDrawable rbg = new GradientDrawable();
-        rbg.setColor(0xCCFFFFFF);
-        rbg.setCornerRadius(dp(12));
-        rbg.setStroke(dp(1), CARD_BORDER);
-        b.setBackground(rbg);
-        b.setPadding(dp(18), dp(12), dp(18), dp(12));
-        b.setLayoutParams(new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        return b;
+    private void showActionMessage(String msg) {
+        if (actionResult == null) return;
+        if (msg == null || msg.isEmpty()) {
+            actionResult.setVisibility(View.GONE);
+        } else {
+            actionResult.setText(msg);
+            actionResult.setVisibility(View.VISIBLE);
+        }
     }
 
     private int statusBarHeight() {
@@ -817,6 +1721,7 @@ public final class SetupActivity extends Activity {
     }
 
     private void setVal(TextView tv, String text, int color) {
+        if (tv == null) return;
         tv.setText(text);
         tv.setTextColor(color);
     }
@@ -839,26 +1744,67 @@ public final class SetupActivity extends Activity {
 
             ui.post(() -> {
                 if (isFinishing() || isDestroyed()) return;
-                setVal(rootVal, root ? "已获取" : "未获取", root ? OK : DANGER);
-                setVal(modVal, modState, modActive ? OK : (modState.startsWith("已启用") ? WARN : DANGER));
-                setVal(apiVal, api, api.startsWith("未检测") ? WARN : OK);
-                setVal(hookVal, hook[0], "1".equals(hook[1]) ? OK : ("2".equals(hook[1]) ? WARN : DANGER));
+                int modColor = modActive ? OK : (modState.startsWith("已启用") ? WARN : DANGER);
+                int apiColor = api.startsWith("未检测") ? WARN : OK;
+                int hookColor = "1".equals(hook[1]) ? OK : ("2".equals(hook[1]) ? WARN : DANGER);
+                int rootColor = root ? OK : DANGER;
+
+                String modCombined = modState + (api.startsWith("未检测") ? "" : " · API " + api);
+                setVal(ovModVal, modCombined, modColor);
+                setVal(ovHookVal, hook[0], hookColor);
+                setVal(ovRootVal, root ? "已获取" : "未获取", rootColor);
+
+                setVal(detModVal, modState, modColor);
+                setVal(detApiVal, api, apiColor);
+                setVal(detHookVal, hook[0], hookColor);
+                setVal(detRootVal, root ? "已获取" : "未获取", rootColor);
+                setVal(detVerVal, "v" + ver, ACCENT_DARK);
+
                 renderIslandState(hostInstalled, islandState);
-                setVal(verVal, "v" + ver, ACCENT_DARK);
+                renderOverallHealth(root, modActive, "1".equals(hook[1]),
+                        hostInstalled && islandState == IslandClient.State.READY);
                 renderWatchdogState(wdPref, wdInstalled);
+                syncFacePaySummaries();
             });
         }).start());
     }
 
-    private void renderIslandState(boolean hostInstalled, IslandClient.State state) {
-        if (!hostInstalled || state == IslandClient.State.NOT_INSTALLED) {
-            setVal(islandVal, "未安装/不兼容", DANGER);
-        } else if (state == IslandClient.State.READY) {
-            setVal(islandVal, "READY", OK);
-        } else if (state == IslandClient.State.REJECTED) {
-            setVal(islandVal, "连接被拒", DANGER);
+    private void renderOverallHealth(boolean rootOk, boolean modOk, boolean hookOk, boolean islandOk) {
+        if (rootOk && modOk && hookOk && islandOk) {
+            setCircleColor(healthDot, OK);
+            healthHeadline.setText("全部核心链路运行正常");
+            setBadge(healthBadge, "全部就绪", OK, OK_SOFT);
+        } else if (!rootOk) {
+            setCircleColor(healthDot, DANGER);
+            healthHeadline.setText("未获取 Root 权限");
+            setBadge(healthBadge, "需授权", DANGER, DANGER_SOFT);
         } else {
-            setVal(islandVal, "等待连接", WARN);
+            setCircleColor(healthDot, WARN);
+            healthHeadline.setText("部分链路待加载或等待连接");
+            setBadge(healthBadge, "待就绪", WARN, WARN_SOFT);
+        }
+    }
+
+    private void renderIslandState(boolean hostInstalled, IslandClient.State state) {
+        String text;
+        int color;
+        if (!hostInstalled || state == IslandClient.State.NOT_INSTALLED) {
+            text = "未安装/不兼容";
+            color = DANGER;
+        } else if (state == IslandClient.State.READY) {
+            text = "已连接 READY";
+            color = OK;
+        } else if (state == IslandClient.State.REJECTED) {
+            text = "连接被拒";
+            color = DANGER;
+        } else {
+            text = "等待连接";
+            color = WARN;
+        }
+        setVal(ovIslandVal, text, color);
+        setVal(detIslandVal, text, color);
+        if (relaySdkSub != null) {
+            relaySdkSub.setText(text + " · 共享官方 SDK 0.1.3 · 6 秒测试卡片");
         }
     }
 
@@ -993,13 +1939,6 @@ public final class SetupActivity extends Activity {
 
     // ───────────────────── 同意后的本应用自身授权（零敏感通知静默赋权 · 零星流干预 · 零静默看门狗） ─────────────────────
 
-    /**
-     * 构造本应用自身最小必要权限配置脚本（纯静态，便于单元测试核验边界）：
-     *   - 仅作用于本应用自身（pkg）；
-     *   - 严禁静默授予 RECEIVE_SENSITIVE_NOTIFICATIONS；
-     *   - 严禁触碰星流（com.astraflow.tool）或其他无关应用；
-     *   - 严禁静默写入看门狗脚本。
-     */
     static String buildSelfGrantCmd(String pkg) {
         return "cmd notification allow_listener " + pkg + "/" + pkg + ".RelayListener; "
                 + "pm grant " + pkg + " android.permission.POST_NOTIFICATIONS; "
@@ -1023,7 +1962,7 @@ public final class SetupActivity extends Activity {
                 if (!RootUi.available()) return;
                 String pkg = getPackageName();
                 execRoot(buildSelfGrantCmd(pkg));
-                // 仅当用户此前在开关中明确知情同意开启了看门狗，才同步更新看门狗中的当前 UID。
+                QqSocketSender.syncChannelIfAgreed(getApplicationContext());
                 if (isWatchdogPrefEnabled()) {
                     deployWatchdogInternal(pkg);
                 }
@@ -1042,7 +1981,7 @@ public final class SetupActivity extends Activity {
 
     private void enableWatchdog() {
         watchdogSwitch.setEnabled(false);
-        actionResult.setText("正在按授权写入并启动后台防冻结看门狗…");
+        setVal(watchdogStatus, "正在按授权写入并启动…", ACCENT_DARK);
         new Thread(() -> {
             boolean ok = false;
             try {
@@ -1058,8 +1997,8 @@ public final class SetupActivity extends Activity {
             final boolean fok = ok;
             ui.post(() -> {
                 watchdogSwitch.setEnabled(true);
-                actionResult.setText(fok
-                        ? "后台防冻结看门狗已启用（可随时关闭清除）"
+                showActionMessage(fok
+                        ? "后台防冻结看门狗已启用（可随时在设置页关闭清除）"
                         : "看门狗启用失败，请确认 Root 权限后重试");
                 refresh();
             });
@@ -1069,7 +2008,7 @@ public final class SetupActivity extends Activity {
     private void disableWatchdog() {
         watchdogSwitch.setEnabled(false);
         cleanLegacyWatchdogBtn.setEnabled(false);
-        actionResult.setText("正在停止并清除后台看门狗脚本…");
+        setVal(watchdogStatus, "正在停止并清除脚本…", WARN);
         new Thread(() -> {
             boolean ok = false;
             try {
@@ -1084,7 +2023,7 @@ public final class SetupActivity extends Activity {
             ui.post(() -> {
                 watchdogSwitch.setEnabled(true);
                 cleanLegacyWatchdogBtn.setEnabled(true);
-                actionResult.setText(fok
+                showActionMessage(fok
                         ? "后台看门狗已停止并彻底删除"
                         : "看门狗清理命令执行异常，请重试");
                 refresh();
@@ -1102,7 +2041,6 @@ public final class SetupActivity extends Activity {
         return execRoot(buildWatchdogInstallCmd(WATCHDOG_PATH, b64)) != null;
     }
 
-    /** 从应用 UID 推导 Android userId（主空间为 0，分身/多用户为 uid / 100000）。 */
     static int parseUserIdFromUid(String uidStr) {
         if (uidStr != null) {
             String s = uidStr.trim();
@@ -1116,13 +2054,6 @@ public final class SetupActivity extends Activity {
         return 0;
     }
 
-    /**
-     * 构造最小化防冻结看门狗脚本（纯静态方法，便于单元测试核验安全与合规不变式）：
-     *   - 仅管理本应用（pkg / APP_UID）防冻结与回复触发时的 QQ_UID 按需解冻；
-     *   - 绝不包含星流（com.astraflow.tool）任何保活、代理探测、模拟 HOME 键或任务栈清理逻辑；
-     *   - 内置卸载自检清理：检测到本应用目录不存在且 pm path 无安装记录时，立即自删脚本并退出；
-     *   - 所有 uid_ 路径展开受 [ -n "$..._UID" ] 保护，pidof 逐 PID 遍历设置 oom_score_adj。
-     */
     static String buildWatchdogScript(String pkg, String appUid, String qqUid) {
         String safeApp = appUid == null ? "" : appUid.trim();
         String safeQq = qqUid == null ? "" : qqUid.trim();
@@ -1173,11 +2104,6 @@ public final class SetupActivity extends Activity {
                 + "done\n";
     }
 
-    /**
-     * 构造写入并重启看门狗的 shell 脚本（经 RootShell stdin 执行，base64 内容走 heredoc 不进命令行参数）：
-     *   - 先写 .tmp 并 chmod 755 后 mv -f 原子替换；
-     *   - 停掉旧看门狗进程后通过 setsid 脱离终端与标准流启动。
-     */
     static String buildWatchdogInstallCmd(String wd, String b64) {
         String tmp = wd + ".tmp";
         return "mkdir -p /data/adb/service.d || exit 1\n"
@@ -1194,7 +2120,6 @@ public final class SetupActivity extends Activity {
                 + "true";
     }
 
-    /** 构造停止运行中的看门狗进程并彻底删除脚本与临时文件的 shell 脚本。 */
     static String buildWatchdogRemoveCmd(String wd) {
         String tmp = wd + ".tmp";
         return "OLD=$(ps -A -o PID,ARGS | awk -v wd=\"" + wd + "\" -v self=\"$$\" "
@@ -1204,7 +2129,6 @@ public final class SetupActivity extends Activity {
                 + "true";
     }
 
-    /** 校验应用 UID 是否有效：排除 0 / 999 私有 mount namespace 假 UID，兼容多用户 7 位 UID。 */
     static boolean isValidUid(String raw) {
         if (raw == null) return false;
         String s = raw.trim();
@@ -1245,7 +2169,7 @@ public final class SetupActivity extends Activity {
             return;
         }
         restartBtn.setEnabled(false);
-        actionResult.setText("正在重启作用域（SystemUI / QQ）…");
+        showActionMessage("正在重启作用域（SystemUI / QQ）…");
         new Thread(() -> {
             execRoot(buildRestartScopeCmd());
             boolean up = false;
@@ -1262,8 +2186,8 @@ public final class SetupActivity extends Activity {
             final boolean fup = up;
             ui.postDelayed(() -> {
                 restartBtn.setEnabled(true);
-                actionResult.setText(fup
-                        ? "作用域已重启，QQ 服务已恢复"
+                showActionMessage(fup
+                        ? "作用域已重启，QQ 内核通道已恢复"
                         : "作用域已重启，QQ 服务加载中，请稍候或打开 QQ 后重试");
                 refresh();
             }, 1200);

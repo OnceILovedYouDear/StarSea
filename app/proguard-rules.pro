@@ -4,7 +4,30 @@
     public <init>();
     public void onModuleLoaded(io.github.libxposed.api.XposedModuleInterface$ModuleLoadedParam);
     public void onPackageLoaded(io.github.libxposed.api.XposedModuleInterface$PackageLoadedParam);
+    public boolean onHotReloading(io.github.libxposed.api.XposedModuleInterface$HotReloadingParam);
 }
+
+# 人脸支付官方 SDK 状态桥接 Provider（Manifest 声明）
+-keep class com.facepayisland.app.IslandBridgeProvider {
+    public <init>();
+}
+
+# Android 隐藏覆写回调：CameraManager.AvailabilityCallback 的 4 个虚方法
+# 用于 SystemUI 内按需监听白名单原生刷脸前摄（绝不移除或重命名）
+-keepclassmembers class * extends android.hardware.camera2.CameraManager$AvailabilityCallback {
+    public void onCameraOpened(java.lang.String, java.lang.String);
+    public void onCameraClosed(java.lang.String);
+    public void onCameraAvailable(java.lang.String);
+    public void onCameraUnavailable(java.lang.String);
+}
+
+# 保留 TaskStackListener 回调
+-keepclassmembers class * extends android.app.TaskStackListener {
+    public void onTaskStackChanged();
+    public void onTaskMovedToFront(...);
+    public void onTaskRemoved(int);
+}
+-dontwarn android.app.TaskStackListener
 
 # QQ 进程内本地通道。
 # v2.26：删掉 QQEntry / CommandServer 的 keep。
@@ -13,9 +36,11 @@
 # 保留它们只会让这两个类名明文出现在 QQ 侧 sendMsg 线程栈里。
 # DebugOps 属 debug 源集，release 不存在，按名反射失败即返回 debug-unavailable（预期）。
 
-# 星河岛 SDK（Kotlin 编写，含 Parcelable/反射调用）
+# 星河岛官方公开 SDK 0.1.3（AAR 未自带 consumer proguard.txt，必须同时保护 protocol AIDL/Wire 与 sdk 包，
+# 防止 -repackageclasses / -allowaccessmodification 重命名或剥离跨进程通信结构）
+-keep class com.astraisland.protocol.** { *; }
 -keep class com.astraisland.sdk.** { *; }
--dontwarn com.astraisland.sdk.**
+-dontwarn com.astraisland.**
 
 # libxposed service 接口（运行时由 LSPosed 通过 XposedProvider 传入 binder，需保留 AIDL Stub/Proxy）
 -keep class io.github.libxposed.service.** { *; }

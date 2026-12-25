@@ -3,6 +3,7 @@ package com.islandrelay;
 import android.app.Notification;
 import android.util.Log;
 
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Iterator;
@@ -26,10 +27,16 @@ public final class IslandContent {
 
     private static final String TAG = com.islandrelay.BuildConfig.DEBUG ? "IslandRelay" : "System";
 
-    /** 星流协议限额（IslandProtocol 常量）。 */
-    static final int MAX_CONCURRENT = 3;
+    /**
+     * 星流协议每应用总并发限额为 3 条：
+     * 合并后人脸支付卡片（facepay_auth）固定预留 1 条，QQ 通知中继上限收敛为 2 条（2 + 1 = 3），
+     * 避免并发投递互相触发 QUOTA_EXCEEDED。
+     */
+    static final int MAX_CONCURRENT = 2;
     static final int MAX_TITLE = 128;
     static final int MAX_BODY = 4096;
+    /** 官方 SDK 全卡 UTF-8 总文字上限 8192B，正文预算 4096B 为标题/胶囊/按钮/读屏留足余量。 */
+    static final int MAX_BODY_UTF8_BYTES = 4096;
     static final int MAX_ACTIONS = 4;
 
     /** 卡片上的动作 id。回复走内联回复行（setReplyEnabled），不再占按钮位。 */
@@ -413,7 +420,8 @@ public final class IslandContent {
                 bridge.showResult(snap, ok, t);
                 synchronized (IslandContent.this) {
                     inflight.remove(inflightKey);
-                    removeIfVersionMatches(activityId, it, snap.version);
+                    // showResult 已用 Outro 结束星河岛卡片，这里仅清本地槽位，绝不再发第二次 end() 抹掉 1.6s 收尾
+                    removeIfVersionMatches(activityId, it, snap.version, false);
                 }
                 runQuietly(onComplete);
             }
@@ -429,10 +437,15 @@ public final class IslandContent {
 
     /** 仅当当前槽位仍是同一对象且版本号一致时才删除，根除同 id 新消息到达时的 ABA 误删。 */
     synchronized boolean removeIfVersionMatches(String activityId, Item expectedItem, long expectedVersion) {
+        return removeIfVersionMatches(activityId, expectedItem, expectedVersion, true);
+    }
+
+    synchronized boolean removeIfVersionMatches(String activityId, Item expectedItem,
+                                                long expectedVersion, boolean sendEndToBridge) {
         Item cur = items.get(activityId);
         if (cur != null && cur == expectedItem && cur.version == expectedVersion) {
             items.remove(activityId);
-            if (bridge != null) bridge.end(activityId);
+            if (sendEndToBridge && bridge != null) bridge.end(activityId);
             return true;
         }
         return false;
@@ -466,6 +479,12 @@ public final class IslandContent {
         if (it != null && bridge != null) bridge.end(activityId);
     }
 
+    /** 星河岛宿主主动结束（EXPIRED / REMOVED）时仅同步清理本地槽位，不回发重复 end()。 */
+    public synchronized boolean onHostEnded(String activityId) {
+        if (activityId == null) return false;
+        return items.remove(activityId) != null;
+    }
+
     /** 原通知被系统撤销时联动收起岛卡片。 */
     public synchronized void onNotificationRemoved(String key) {
         if (key == null) return;
@@ -496,17 +515,64 @@ public final class IslandContent {
     }
 
     static String clip(String s, int max) {
-        if (s == null) return "";
-        return s.length() <= max ? s : s.substring(0, max - 1) + "…";
+        return shorten(s, max);
+    }
+
+    /** 返回去首尾空白后的非空字符串；空白或 null 时返回 fallback（满足 SDK 非空白校验）。 */
+    static String nonBlank(String s, String fallback) {
+        if (s != null) {
+            String trimmed = s.trim();
+            if (!trimmed.isEmpty()) return trimmed;
+        }
+        return fallback;
     }
 
     /** 按字符边界安全截断（避免切在代理对中间）。 */
     static String shorten(String s, int n) {
         if (s == null) return "";
+        if (n <= 0) return "";
         if (s.length() <= n) return s;
         int end = n - 1;
         if (end > 0 && Character.isHighSurrogate(s.charAt(end - 1))) end--;
-        return s.substring(0, end) + "…";
+        return s.substring(0, Math.max(0, end)) + "…";
+    }
+
+    /**
+     * 同时受 UTF-16 字符数与 UTF-8 字节数双重约束的安全截断（绝不切在代理对中间），
+     * 防止长中文消息触发星河岛 SDK 8192 UTF-8 字节总上限异常。
+     */
+    static String clipUtf8Safe(String s, int maxChars, int maxUtf8Bytes) {
+        if (s == null || maxChars <= 0 || maxUtf8Bytes <= 0) return "";
+        String charClipped = shorten(s, maxChars);
+        if (charClipped.getBytes(StandardCharsets.UTF_8).length <= maxUtf8Bytes) {
+            return charClipped;
+        }
+        // "…" 占 3 个 UTF-8 字节
+        int budget = maxUtf8Bytes - 3;
+        if (budget <= 0) return "";
+        StringBuilder sb = new StringBuilder();
+        int used = 0;
+        int i = 0;
+        while (i < s.length()) {
+            int cp = s.codePointAt(i);
+            int charCount = Character.charCount(cp);
+            int byteLen = utf8ByteLength(cp);
+            if (used + byteLen > budget || sb.length() + charCount > maxChars - 1) {
+                break;
+            }
+            sb.appendCodePoint(cp);
+            used += byteLen;
+            i += charCount;
+        }
+        if (sb.length() == 0) return "";
+        return sb.append('…').toString();
+    }
+
+    private static int utf8ByteLength(int codePoint) {
+        if (codePoint <= 0x7F) return 1;
+        if (codePoint <= 0x7FF) return 2;
+        if (codePoint <= 0xFFFF) return 3;
+        return 4;
     }
 
     private static boolean eq(String a, String b) {

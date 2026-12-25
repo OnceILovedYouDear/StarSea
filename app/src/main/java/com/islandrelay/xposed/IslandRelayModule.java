@@ -76,6 +76,28 @@ public final class IslandRelayModule extends XposedModule {
 
     private static final AtomicBoolean sPiHooked = new AtomicBoolean(false);
 
+    /**
+     * 人脸支付动画 SystemUI 专属懒加载桥接器（以 Object 隔离类型引用，确保 QQ 进程类验证期
+     * 与运行期均零加载 com.facepayisland.* 任何字节码）。
+     */
+    private volatile Object facePayBridge;
+
+    private static final class SysUiFacePayBridge {
+        private final com.facepayisland.xposed.FacePayHooker hooker;
+
+        SysUiFacePayBridge(XposedModule module) {
+            this.hooker = new com.facepayisland.xposed.FacePayHooker(module);
+        }
+
+        void onSystemUiLoaded(ClassLoader cl) {
+            hooker.onSystemUiLoaded(cl);
+        }
+
+        void onHotReloading() {
+            hooker.onHotReloading();
+        }
+    }
+
     public IslandRelayModule() {
         super();
     }
@@ -179,6 +201,30 @@ public final class IslandRelayModule extends XposedModule {
         captureContext(cl);
         hookGetNotification(cl);
         hookOnPosted(cl);
+
+        // 挂载合并的人脸支付动画引擎（仅 SystemUI，独立异常隔离，绝不影响 QQ 通知补丁）
+        try {
+            SysUiFacePayBridge bridge = (SysUiFacePayBridge) facePayBridge;
+            if (bridge == null) {
+                bridge = new SysUiFacePayBridge(this);
+                facePayBridge = bridge;
+            }
+            bridge.onSystemUiLoaded(cl);
+        } catch (Throwable t) {
+            if (DBG) dlog(Log.ERROR, "FacePayHooker init fail: " + t);
+        }
+    }
+
+    @Override
+    public boolean onHotReloading(XposedModuleInterface.HotReloadingParam param) {
+        try {
+            Object b = facePayBridge;
+            if (b instanceof SysUiFacePayBridge) {
+                ((SysUiFacePayBridge) b).onHotReloading();
+            }
+        } catch (Throwable ignored) {
+        }
+        return true;
     }
 
     /**

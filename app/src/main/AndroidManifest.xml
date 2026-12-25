@@ -59,8 +59,7 @@
             android:name=".SetupActivity"
             android:exported="true"
             android:launchMode="singleTop"
-            android:theme="@android:style/Theme.Material.Light.NoActionBar"
-            android:label="Astralshore">
+            android:theme="@android:style/Theme.Material.Light.NoActionBar">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -74,7 +73,8 @@
         -->
         <receiver
             android:name=".ReplyResultReceiver"
-            android:exported="true">
+            android:exported="true"
+            tools:ignore="ExportedReceiver">
             <intent-filter>
                 <action android:name="com.islandrelay.action.REPLY_RESULT" />
                 <action android:name="com.islandrelay.action.REPLY_DONE" />
@@ -86,14 +86,22 @@
         <provider
             android:name=".XposedProvider"
             android:authorities="com.islandrelay.XposedService"
-            android:exported="true" />
+            android:exported="true"
+            tools:ignore="ExportedContentProvider" />
+
+        <!-- 人脸支付官方 SDK 桥接 Provider（仅放行本应用与 com.android.systemui 调用） -->
+        <provider
+            android:name="com.facepayisland.app.IslandBridgeProvider"
+            android:authorities="com.islandrelay.IslandBridge"
+            android:exported="true"
+            tools:ignore="ExportedContentProvider" />
 
         <meta-data
             android:name="xposedmodule"
             android:value="true" />
         <meta-data
             android:name="xposeddescription"
-            android:value="给 QQ 通知补 RemoteInput 并提供内核直发通道，让星河岛显示内联回复行" />
+            android:value="Astralshore：QQ 通知内核直达回复 + 20 套原创人脸支付动画双引擎（星河岛官方 SDK 0.1.3 + SystemUI 独立自绘），无联网权限" />
         <meta-data
             android:name="xposedminversion"
             android:value="82" />

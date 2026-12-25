@@ -77,12 +77,14 @@ public final class KeepAlive extends Service {
             ExecutorService ex = channelSync;
             if (ex != null && !ex.isShutdown()) {
                 final android.content.Context app = getApplicationContext();
-                try {
-                    ex.execute(() -> {
-                        try { ChannelAuth.pushTokenToQq(app); }
-                        catch (Throwable t) { Log.w(TAG, "channel sync fail", t); }
-                    });
-                } catch (Throwable ignored) {}
+                if (SetupActivity.isRiskAcked(app)) {
+                    try {
+                        ex.execute(() -> {
+                            try { ChannelAuth.pushTokenToQq(app); }
+                            catch (Throwable t) { Log.w(TAG, "channel sync fail", t); }
+                        });
+                    } catch (Throwable ignored) {}
+                }
             }
             if (ui != null) ui.postDelayed(this, SWEEP_MS);
         }

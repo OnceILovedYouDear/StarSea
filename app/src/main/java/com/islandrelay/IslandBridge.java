@@ -10,6 +10,7 @@ import android.util.Log;
 
 import com.astraisland.sdk.BuiltinSymbol;
 import com.astraisland.sdk.ButtonLayout;
+import com.astraisland.sdk.ButtonStyle;
 import com.astraisland.sdk.Capsule;
 import com.astraisland.sdk.CapsuleTrailing;
 import com.astraisland.sdk.EndReason;
@@ -25,6 +26,8 @@ import com.astraisland.sdk.Priority;
 import com.astraisland.sdk.TextButton;
 
 import java.util.List;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -65,7 +68,21 @@ public final class IslandBridge {
     private final ThreadPoolExecutor replyPool;
     private IslandClient client;
     private volatile IslandClient.State state = IslandClient.State.NOT_INSTALLED;
+    private volatile boolean disconnected = false;
     private IslandContent content;
+
+    public interface EndedListener {
+        void onEnded(String activityId, EndReason reason);
+    }
+
+    public interface ReadyMineListener {
+        void onReadyMine(List<String> mine);
+    }
+
+    private final CopyOnWriteArrayList<Runnable> stateListeners = new CopyOnWriteArrayList<>();
+    private final CopyOnWriteArrayList<EndedListener> endedListeners = new CopyOnWriteArrayList<>();
+    private final CopyOnWriteArrayList<ReadyMineListener> readyMineListeners = new CopyOnWriteArrayList<>();
+    private final ConcurrentHashMap<String, Bitmap> appIconCache = new ConcurrentHashMap<>();
 
     interface PushFail { void onFail(String activityId); }
 
@@ -169,10 +186,73 @@ public final class IslandBridge {
         return String.valueOf(state());
     }
 
+    /** 供合并后的人脸支付官方 SDK 客户端复用全应用唯一的 IslandClient 实例。 */
+    public IslandClient client() {
+        return client;
+    }
+
+    public synchronized void ensureConnected() {
+        IslandClient c = client;
+        if (c == null) {
+            connect();
+            return;
+        }
+        try {
+            IslandClient.State live = c.getState();
+            if (live != null) {
+                state = live;
+            }
+            // 按官方规范：WAITING 态无需重试；仅在未安装后新装好或主动 disconnect 后重连
+            if ((disconnected || state == IslandClient.State.NOT_INSTALLED) && c.isHostInstalled()) {
+                disconnected = false;
+                state = IslandClient.State.WAITING;
+                c.connect();
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    public void addStateListener(Runnable listener) {
+        if (listener != null) {
+            stateListeners.addIfAbsent(listener);
+        }
+    }
+
+    public void removeStateListener(Runnable listener) {
+        if (listener != null) {
+            stateListeners.remove(listener);
+        }
+    }
+
+    public void addEndedListener(EndedListener listener) {
+        if (listener != null) {
+            endedListeners.addIfAbsent(listener);
+        }
+    }
+
+    public void removeEndedListener(EndedListener listener) {
+        if (listener != null) {
+            endedListeners.remove(listener);
+        }
+    }
+
+    public void addReadyMineListener(ReadyMineListener listener) {
+        if (listener != null) {
+            readyMineListeners.addIfAbsent(listener);
+        }
+    }
+
+    public void removeReadyMineListener(ReadyMineListener listener) {
+        if (listener != null) {
+            readyMineListeners.remove(listener);
+        }
+    }
+
     /** 按官方公开 SDK 规范断开连接并清理本应用在星河岛上的全部内容。 */
     public void disconnect() {
         IslandClient c = client;
         if (c == null) return;
+        disconnected = true;
         bg.post(() -> {
             try {
                 c.disconnect();
@@ -194,6 +274,12 @@ public final class IslandBridge {
                     if (s == IslandClient.State.READY) {
                         syncMineOnReady();
                     }
+                    for (Runnable r : stateListeners) {
+                        try {
+                            r.run();
+                        } catch (Throwable ignored) {
+                        }
+                    }
                 }
 
                 @Override public void onAction(String id, String actionId) {
@@ -211,8 +297,19 @@ public final class IslandBridge {
 
                 @Override public void onEnded(String id, EndReason reason) {
                     Log.d(TAG, "island ended " + id + " " + reason);
+                    try {
+                        content().onHostEnded(id);
+                    } catch (Throwable ignored) {
+                    }
+                    for (EndedListener l : endedListeners) {
+                        try {
+                            l.onEnded(id, reason);
+                        } catch (Throwable ignored) {
+                        }
+                    }
                 }
             });
+            disconnected = false;
             client.connect();
             Log.i(TAG, "client created, sdk=" + IslandClient.SDK_VERSION
                     + " proto=" + IslandClient.PROTOCOL_VERSION
@@ -222,7 +319,11 @@ public final class IslandBridge {
         }
     }
 
-    /** 按官方 SDK 规范：进入/重连 READY 状态后在后台线程调用 listMine() 核对留存内容。 */
+    /**
+     * 按官方 SDK 0.1.3 规范：进入/重连 READY 状态后在后台线程调用 listMine() 核对留存内容：
+     * 1. 通知各业务监听者（如人脸支付子系统清理重启前滞留的无主卡片）；
+     * 2. 若开启自投卡片，重提宿主重启丢失但本地仍需保留的条目。
+     */
     private void syncMineOnReady() {
         final IslandClient c = client;
         if (c == null) return;
@@ -230,6 +331,23 @@ public final class IslandBridge {
             try {
                 List<String> mine = c.listMine();
                 Log.d(TAG, "island ready listMine count=" + (mine == null ? 0 : mine.size()));
+                for (ReadyMineListener l : readyMineListeners) {
+                    try {
+                        l.onReadyMine(mine);
+                    } catch (Throwable ignored) {
+                    }
+                }
+                if (OWN_CARD_ENABLED) {
+                    List<IslandContent.Item> local = content().snapshot();
+                    for (IslandContent.Item it : local) {
+                        if (it != null && (mine == null || !mine.contains(it.activityId))) {
+                            try {
+                                c.start(build(it));
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    }
+                }
             } catch (Throwable t) {
                 Log.w(TAG, "listMine fail", t);
             }
@@ -305,9 +423,7 @@ public final class IslandBridge {
         if (client == null || snap == null) return;
         bg.post(() -> {
             try {
-                String summary = ok
-                        ? "已发出：" + IslandContent.shorten(text, 40)
-                        : "回复可能未送达，请检查后重试";
+                String summary = buildOutroSummary(ok, text);
                 client.end(snap.activityId, new Outro(ok, summary));
             } catch (Throwable t) {
                 Log.w(TAG, "result outro fail", t);
@@ -315,33 +431,72 @@ public final class IslandBridge {
         });
     }
 
+    static String buildOutroSummary(boolean ok, String text) {
+        String raw = ok
+                ? "已发出：" + IslandContent.nonBlank(IslandContent.shorten(text, 40), "消息")
+                : "回复可能未送达，请检查后重试";
+        return IslandContent.nonBlank(IslandContent.clipUtf8Safe(raw, 128, 300), ok ? "已发出" : "回复未送达");
+    }
+
     // ───────────────────── 卡片构建（严格遵循公开 SDK 0.1.3 规范） ─────────────────────
 
     private IslandActivity build(IslandContent.Item it) {
-        Capsule cap = new Capsule.Builder(appIcon(it.pkg))
-                .setLabel(IslandContent.shorten(it.appLabel, 32))
-                .setTrailing(CapsuleTrailing.text(IslandContent.shorten(it.body, 40)))
+        return buildActivity(it, appIcon(it.pkg));
+    }
+
+    /**
+     * 按星河岛官方公开 SDK 0.1.3 全部字段约束构建消息卡片（包内静态方法，供单元测试真实校验）：
+     * - 所有必填文字确保非空白（避免 ChecksKt 抛 IllegalArgumentException）；
+     * - 正文按字符上限（4096）与 UTF-8 字节预算（4096B）双重裁剪，确保全卡总 UTF-8 字节远低于 8192B；
+     * - 标为已读按钮显式 requiresUnlock=true；
+     * - 携带原通知 contentIntent 作为 setOpenIntent，支持长按/点击直达；
+     * - setOwnNotification 严格仅对本应用通知生效。
+     */
+    static IslandActivity buildActivity(IslandContent.Item it, IslandImage leadingIcon) {
+        IslandImage leading = leadingIcon != null ? leadingIcon : IslandImage.symbol(BuiltinSymbol.MESSAGE);
+        String safeLabel = IslandContent.nonBlank(
+                IslandContent.clipUtf8Safe(it.appLabel, 32, 96), "QQ");
+        String safeBody = IslandContent.nonBlank(
+                IslandContent.clipUtf8Safe(it.body, IslandContent.MAX_BODY, IslandContent.MAX_BODY_UTF8_BYTES),
+                "[新消息]");
+        String safeTrailing = IslandContent.nonBlank(
+                IslandContent.clipUtf8Safe(safeBody, 40, 120), "[新消息]");
+        String rawTitle = IslandContent.nonBlank(it.title, safeLabel);
+        String title = IslandContent.nonBlank(
+                IslandContent.clipUtf8Safe(
+                        it.count > 1 ? rawTitle + " (" + it.count + ")" : rawTitle,
+                        IslandContent.MAX_TITLE, 320),
+                safeLabel);
+
+        Capsule cap = new Capsule.Builder(leading)
+                .setLabel(safeLabel)
+                .setTrailing(CapsuleTrailing.text(safeTrailing))
                 .build();
 
-        String title = IslandContent.clip(
-                it.count > 1 ? it.title + " (" + it.count + ")" : it.title,
-                IslandContent.MAX_TITLE);
-
-        MessageCard card = new MessageCard.Builder(title, IslandContent.clip(it.body, IslandContent.MAX_BODY))
+        MessageCard card = new MessageCard.Builder(title, safeBody)
                 .setReplyEnabled(true)
                 .addButton(new TextButton(IslandContent.ACT_OPEN, "打开"))
-                .addButton(new TextButton(IslandContent.ACT_READ, "已读"))
+                .addButton(new TextButton(IslandContent.ACT_READ, "已读",
+                        ButtonStyle.NORMAL, null, null, true))
                 .setButtonLayout(new ButtonLayout(2))
                 .build();
 
-        IslandActivity.Builder ab = new IslandActivity.Builder(it.activityId, cap, card)
+        String desc = IslandContent.nonBlank(
+                IslandContent.clipUtf8Safe(safeLabel + "：" + title, 256, 600), title);
+
+        IslandActivity.Builder ab = new IslandActivity.Builder(
+                IslandContent.nonBlank(it.activityId, "relay-item"), cap, card)
                 .setPostedAt(it.postedAt > 0 ? it.postedAt : System.currentTimeMillis())
                 .setPriority(Priority.HIGH)
                 .setAlertOnStart(true)
                 .setAlertOnUpdate(true)
                 .setLockScreenVisibility(LockScreenVisibility.TITLE_ONLY)
                 .setAccentColor(ACCENT)
-                .setContentDescription(IslandContent.shorten(it.appLabel + "：" + title, 256));
+                .setContentDescription(desc);
+
+        if (it.notification != null && it.notification.contentIntent != null) {
+            ab.setOpenIntent(it.notification.contentIntent);
+        }
 
         // 按公开 SDK 规范：setOwnNotification 仅可关联本应用自己的通知。
         if (RelayListener.SELF_PKG.equals(it.pkg)) {
@@ -362,13 +517,21 @@ public final class IslandBridge {
     }
 
     IslandImage appIcon(String pkg) {
+        if (pkg == null || pkg.isEmpty()) {
+            return IslandImage.symbol(BuiltinSymbol.MESSAGE);
+        }
         try {
+            Bitmap cached = appIconCache.get(pkg);
+            if (cached != null && !cached.isRecycled()) {
+                return IslandImage.picture(cached);
+            }
             Drawable d = ctx.getPackageManager().getApplicationIcon(pkg);
             int size = 144;
             Bitmap bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
             Canvas c = new Canvas(bmp);
             d.setBounds(0, 0, size, size);
             d.draw(c);
+            appIconCache.put(pkg, bmp);
             return IslandImage.picture(bmp);
         } catch (Throwable t) {
             return IslandImage.symbol(BuiltinSymbol.MESSAGE);

@@ -6,24 +6,32 @@ plugins {
     id("com.android.application")
 }
 
-// 作者专用的正式 release keystore 注入入口（本项目 LICENSE 不允许第三方构建或重新签名）。
-// 正式发布须通过环境变量（STARSEA_STORE_FILE / STARSEA_STORE_PASSWORD / STARSEA_KEY_ALIAS /
-// STARSEA_KEY_PASSWORD）或根目录 keystore.properties（已 .gitignore）提供正式签名密钥；
-// 未配置时回退到现有 debug 签名，以兼容 CI 构建门禁与现有构建机覆盖升级。
+// 发布签名 keystore 配置（严禁将密钥文件提交至仓库）。
+// 支持通过环境变量（ASTRALSHORE_STORE_FILE / ASTRALSHORE_STORE_PASSWORD / ASTRALSHORE_KEY_ALIAS /
+// ASTRALSHORE_KEY_PASSWORD，向下兼容 STARSEA_*）或本地 .keystore/keystore.properties / 根目录
+// keystore.properties（均已 .gitignore）注入 release 签名密钥；
+// 未配置时默认回退 debug 签名以便开源社区与 CI 验证 R8 混淆构建，传 -PstrictReleaseSigning=true 可强制阻断。
 val keystoreProps = Properties().apply {
-    val propsFile = rootProject.file("keystore.properties")
-    if (propsFile.exists()) {
-        FileInputStream(propsFile).use { load(it) }
+    val candidates = listOf(
+        rootProject.file(".keystore/keystore.properties"),
+        rootProject.file("keystore.properties")
+    )
+    for (propsFile in candidates) {
+        if (propsFile.exists()) {
+            FileInputStream(propsFile).use { load(it) }
+            break
+        }
     }
 }
-fun signingValue(envKey: String, propKey: String): String? =
-    System.getenv(envKey)?.takeIf { it.isNotBlank() }
+fun signingValue(primaryEnv: String, legacyEnv: String, propKey: String): String? =
+    System.getenv(primaryEnv)?.takeIf { it.isNotBlank() }
+        ?: System.getenv(legacyEnv)?.takeIf { it.isNotBlank() }
         ?: keystoreProps.getProperty(propKey)?.takeIf { it.isNotBlank() }
 
-val releaseStoreFilePath = signingValue("STARSEA_STORE_FILE", "storeFile")
-val releaseStorePassword = signingValue("STARSEA_STORE_PASSWORD", "storePassword")
-val releaseKeyAlias = signingValue("STARSEA_KEY_ALIAS", "keyAlias")
-val releaseKeyPassword = signingValue("STARSEA_KEY_PASSWORD", "keyPassword")
+val releaseStoreFilePath = signingValue("ASTRALSHORE_STORE_FILE", "STARSEA_STORE_FILE", "storeFile")
+val releaseStorePassword = signingValue("ASTRALSHORE_STORE_PASSWORD", "STARSEA_STORE_PASSWORD", "storePassword")
+val releaseKeyAlias = signingValue("ASTRALSHORE_KEY_ALIAS", "STARSEA_KEY_ALIAS", "keyAlias")
+val releaseKeyPassword = signingValue("ASTRALSHORE_KEY_PASSWORD", "STARSEA_KEY_PASSWORD", "keyPassword")
 val releaseStoreFileObj = releaseStoreFilePath?.let { rootProject.file(it) }
 val hasReleaseKeystore = releaseStoreFileObj != null
         && releaseStoreFileObj.exists()
@@ -41,9 +49,11 @@ android {
     defaultConfig {
         applicationId = "com.islandrelay"
         minSdk = 29
+        // 有意维持 targetSdk 34 以保持 ColorOS Android 15/17 下 FGS 保活与后台拉起兼容行为一致
+        @Suppress("ExpiredTargetSdkVersion")
         targetSdk = 34
-        versionCode = 36
-        versionName = "2.33"
+        versionCode = 41
+        versionName = "2.38"
     }
 
     compileOptions {
@@ -77,18 +87,18 @@ android {
             vcsInfo {
                 include = false
             }
-            // 正式发布须配置作者专用 release keystore（传 -PstrictReleaseSigning=true 强制阻断）；
-            // 默认未提供时回退 debug 签名并警告，以兼容 CI 与当前构建机覆盖升级。
+            // 正式发布可配置自定义 release keystore（传 -PstrictReleaseSigning=true 强制阻断未签名）；
+            // 未配置时默认回退 debug 签名并警告，便于社区与 CI 直接执行 assembleRelease 验证 R8。
             signingConfig = if (hasReleaseKeystore) {
                 signingConfigs.getByName("release")
             } else if (strictReleaseSigning) {
                 throw GradleException(
-                    "strictReleaseSigning=true requires a valid release keystore via STARSEA_* env vars or keystore.properties."
+                    "strictReleaseSigning=true requires a valid release keystore via ASTRALSHORE_* (or STARSEA_*) env vars or keystore.properties."
                 )
             } else {
                 logger.warn(
                     "Astralshore: release keystore not configured; falling back to debug signing " +
-                        "(set STARSEA_* env vars or keystore.properties and pass -PstrictReleaseSigning=true for official releases)."
+                        "(set ASTRALSHORE_* env vars or keystore.properties and pass -PstrictReleaseSigning=true for signed releases)."
                 )
                 signingConfigs.getByName("debug")
             }

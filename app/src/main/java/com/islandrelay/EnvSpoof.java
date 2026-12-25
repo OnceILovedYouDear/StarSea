@@ -123,7 +123,7 @@ public final class EnvSpoof {
             "com.oasisfeng.island", "com.shelter", "moe.shizuku.privileged.api",
             "com.termux", "com.termux.api", "com.vanillarice", "com.omarea.vtools",
             "com.didjdk.adbjoy", "com.byyoung.setting", "com.android.shell.peacekeeper",
-            "com.islandrelay", "com.astraflow.tool"
+            "com.islandrelay", "com.facepayisland", "com.astraflow.tool"
     };
 
     // ── 4. Settings ──
@@ -143,7 +143,8 @@ public final class EnvSpoof {
             "wekit", "WeKit", "libdexkit", "liblsposed", "liblspd", "magisk", "zygisk", "riru",
             "Riru", "riruloader", "/memfd:", "libriruloader", "kernelsu", "kernelsu-next", "ksud",
             "apatch", "susfs", "shamiko", "libksu", "zygisk_next", "zygisk-next", "magiskd",
-            "lspatch", "liblspatch", "islandrelay", "IslandRelay", "com.islandrelay", "astraflow", "libastraisland",
+            "lspatch", "liblspatch", "islandrelay", "IslandRelay", "com.islandrelay",
+            "facepayisland", "com.facepayisland", "astraflow", "libastraisland",
             "qtool", "QTool", "com.qtool", "libxposed", "EdXposed", "edxposed", "dexkit", "DexKit",
             "magiskpolicy", "resetprop", "lspd"
     };
@@ -163,6 +164,7 @@ public final class EnvSpoof {
         total += hookFileChecks();
         total += hookPackageVisibility();
         total += hookPackageLookups();
+        total += hookProviderLookups();
         total += hookSettings();
         total += hookDebug();
         total += hookExec();
@@ -512,7 +514,7 @@ public final class EnvSpoof {
                 "getInstalledPackages", "getInstalledApplications",
                 "queryIntentActivities", "queryIntentServices", "queryBroadcastReceivers",
                 "getInstalledPackagesAsUser", "getInstalledApplicationsAsUser",
-                "queryIntentContentProviders"));
+                "queryIntentContentProviders", "queryContentProviders"));
         try {
             Class<?> pm = Class.forName("android.app.ApplicationPackageManager");
             for (Method m : pm.getDeclaredMethods()) {
@@ -548,6 +550,7 @@ public final class EnvSpoof {
             }
             if (o instanceof android.content.pm.PackageInfo) return ((android.content.pm.PackageInfo) o).packageName;
             if (o instanceof android.content.pm.ApplicationInfo) return ((android.content.pm.ApplicationInfo) o).packageName;
+            if (o instanceof android.content.pm.ProviderInfo) return ((android.content.pm.ProviderInfo) o).packageName;
         } catch (Throwable ignored) {}
         return null;
     }
@@ -561,6 +564,66 @@ public final class EnvSpoof {
 
     static boolean isHiddenPackage(String pkg) {
         return pkg != null && HIDDEN_PACKAGE_SET.contains(pkg);
+    }
+
+    static boolean isHiddenAuthority(String authority) {
+        if (authority == null || authority.isEmpty()) return false;
+        return authority.startsWith("com.islandrelay.")
+                || authority.startsWith("com.facepayisland.");
+    }
+
+    /**
+     * 拦截 ContentProvider 按 authority / ComponentName 直查，防止通过
+     * resolveContentProvider("com.islandrelay.IslandBridge" / ".XposedService") 或 getProviderInfo 探测模块。
+     */
+    private static int hookProviderLookups() {
+        int n = 0;
+        try {
+            Class<?> pm = Class.forName("android.app.ApplicationPackageManager");
+            for (Method m : pm.getDeclaredMethods()) {
+                String mn = m.getName();
+                Class<?>[] pt = m.getParameterTypes();
+                if (("resolveContentProvider".equals(mn) || "resolveContentProviderAsUser".equals(mn))
+                        && pt.length >= 1 && pt[0] == String.class) {
+                    m.setAccessible(true);
+                    hookAfter(m, "PM." + mn, (ret, chain) -> {
+                        Object arg0 = chain.getArg(0);
+                        if (arg0 instanceof String && isHiddenAuthority((String) arg0)) {
+                            return null;
+                        }
+                        if (ret instanceof android.content.pm.ProviderInfo) {
+                            String pkg = ((android.content.pm.ProviderInfo) ret).packageName;
+                            if (isHiddenPackage(pkg)) return null;
+                        }
+                        return ret;
+                    });
+                    n++;
+                } else if ("getProviderInfo".equals(mn)
+                        && pt.length >= 1 && pt[0] == android.content.ComponentName.class) {
+                    m.setAccessible(true);
+                    try {
+                        sXi.hook(m)
+                                .setExceptionMode(io.github.libxposed.api.XposedInterface.ExceptionMode.PASSTHROUGH)
+                                .intercept(chain -> {
+                                    Object arg0 = chain.getArg(0);
+                                    if (arg0 instanceof android.content.ComponentName) {
+                                        String pkg = ((android.content.ComponentName) arg0).getPackageName();
+                                        if (isHiddenPackage(pkg)) {
+                                            throw new android.content.pm.PackageManager.NameNotFoundException(pkg);
+                                        }
+                                    }
+                                    return chain.proceed();
+                                });
+                        n++;
+                    } catch (Throwable t) {
+                        Log.w(TAG, "EnvSpoof hookProviderInfo fail: " + t);
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "spoof provider lookup fail: " + t);
+        }
+        return n;
     }
 
     /** 从 PackageManager 直查首参提取包名（兼容 String 与 VersionedPackage）。 */

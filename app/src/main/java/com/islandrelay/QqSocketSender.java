@@ -36,29 +36,59 @@ final class QqSocketSender {
 
     private QqSocketSender() {}
 
-    /** 应用进程初始化：同步缓存 token 与 wake 文件路径（不发 su），再后台把 token/端口同步到 QQ 与 systemui。 */
+    /**
+     * 应用进程初始化：仅同步缓存 token 与 wake 文件路径（不发 su）。
+     * 严守先告知后授权红线：仅当用户已同意「使用前风险与权限告知」（risk_ack_v2）时，
+     * 才在后台将 token/端口写入 QQ 与 systemui 私有目录；未同意前绝不执行任何 Root 写盘。
+     */
     static void init(Context ctx) {
-        if (ctx != null && sWakeFile == null) {
+        if (ctx == null) return;
+        final Context app = ctx.getApplicationContext();
+        if (sWakeFile == null) {
             try {
-                File dir = ctx.getApplicationContext().getFilesDir();
+                File dir = app.getFilesDir();
                 if (dir != null) sWakeFile = new File(dir, "wake_qq");
             } catch (Throwable ignored) {}
         }
-        if (sToken != null) return;
-        try {
-            sToken = ChannelAuth.getOrCreate(ctx);
-        } catch (Throwable t) {
-            Log.w(TAG, "qqsend: init fail " + t);
-            return;
+        if (sToken == null) {
+            try {
+                sToken = ChannelAuth.getOrCreate(app);
+            } catch (Throwable t) {
+                Log.w(TAG, "qqsend: init fail " + t);
+                return;
+            }
         }
-        // pushTokenToQq 会起 su 子进程并 waitFor，不能阻塞 Service.onCreate 主线程。
+        syncChannelIfAgreed(app);
+    }
+
+    /** 若用户已同意风险告知，则后台同步通道鉴权凭据至 QQ 与 SystemUI；未同意时直接短路（0 Root）。 */
+    static boolean syncChannelIfAgreed(Context ctx) {
+        if (ctx == null) return false;
         final Context app = ctx.getApplicationContext();
+        if (!shouldSyncChannelToDisk(SetupActivity.isRiskAcked(app))) {
+            return false;
+        }
+        if (sToken == null) {
+            try {
+                sToken = ChannelAuth.getOrCreate(app);
+            } catch (Throwable t) {
+                Log.w(TAG, "qqsend: token get fail " + t);
+                return false;
+            }
+        }
+        // pushTokenToQq 会起 su 子进程并 waitFor，不能阻塞主线程。
         Thread t = new Thread(() -> {
             try { ChannelAuth.pushTokenToQq(app); }
             catch (Throwable e) { Log.w(TAG, "qqsend: init push fail " + e); }
         });
         t.setDaemon(true);
         t.start();
+        return true;
+    }
+
+    /** 纯静态门禁（供单元测试核验：同意风险告知前绝不执行 Root 写盘同步）。 */
+    static boolean shouldSyncChannelToDisk(boolean riskAcked) {
+        return riskAcked;
     }
 
     private static String token() {

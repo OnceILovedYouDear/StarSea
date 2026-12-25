@@ -1,6 +1,13 @@
 package com.islandrelay;
 
+import com.astraisland.sdk.BuiltinSymbol;
+import com.astraisland.sdk.IslandActivity;
+import com.astraisland.sdk.IslandImage;
+import com.astraisland.sdk.Outro;
+
 import org.junit.Test;
+
+import java.nio.charset.StandardCharsets;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -254,6 +261,28 @@ public class AppLogicTest {
         assertTrue(disclosure.contains("INTERNET"));
         assertTrue(disclosure.contains("敏感通知权限"));
         assertTrue(disclosure.contains("看门狗"));
+        assertTrue(disclosure.contains("人脸支付动画"));
+        assertTrue(disclosure.contains("20 套原创"));
+        // Apache-2.0 原创开源 + PolyForm Noncommercial 1.0.0 必需声明与 APK 随包告知
+        assertTrue(disclosure.contains("Apache License 2.0"));
+        assertTrue(disclosure.contains("https://www.apache.org/licenses/LICENSE-2.0"));
+        assertTrue(disclosure.contains("Required Notice: Copyright 2026 MuYuanXing / AstraIsland"));
+        assertTrue(disclosure.contains("https://polyformproject.org/licenses/noncommercial/1.0.0"));
+        assertTrue(disclosure.contains("THIRD_PARTY_NOTICES.txt"));
+
+        // 安装包签名摘要区分官方构建与社区自编译构建
+        assertEquals("官方构建 (87:E3:FD:4E…75:DA:24)",
+                SetupActivity.formatSignatureSummary(SetupActivity.OFFICIAL_CERT_SHA256));
+        assertEquals("官方构建 (87:E3:FD:4E…75:DA:24)",
+                SetupActivity.formatSignatureSummary(SetupActivity.OFFICIAL_CERT_SHA256.toLowerCase(java.util.Locale.US)));
+        assertEquals("自编译构建 (AA:BB:CC:DD…11:22:33)",
+                SetupActivity.formatSignatureSummary("AA:BB:CC:DD:EE:FF:00:11:22:33"));
+        assertEquals("未知", SetupActivity.formatSignatureSummary(null));
+        assertEquals("未知", SetupActivity.formatSignatureSummary("   "));
+
+        // 未同意风险告知前绝不执行 Root 写盘同步通道凭据
+        assertFalse(QqSocketSender.shouldSyncChannelToDisk(false));
+        assertTrue(QqSocketSender.shouldSyncChannelToDisk(true));
     }
 
     @Test
@@ -381,5 +410,74 @@ public class AppLogicTest {
         // 仅当对象与版本号精确匹配时允许删除
         assertTrue(content.removeIfVersionMatches(activityId, recreated, recreated.version));
         assertNull(content.find(activityId));
+    }
+
+    @Test
+    public void islandBridge_sdk013LimitsUtf8BlankSurrogateAndQuota() {
+        // 合并后为 facepay_auth 预留 1 个名额，QQ 通知中继最多占 2 条（2 + 1 = 3）
+        assertEquals(2, IslandContent.MAX_CONCURRENT);
+
+        // 1. 5000 汉字超长消息（原 15,000B UTF-8 > 8192B 上限）经 buildActivity 必须合法且零异常
+        StringBuilder bigCjk = new StringBuilder();
+        for (int i = 0; i < 5000; i++) bigCjk.append('星');
+        IslandContent.Item longItem = new IslandContent.Item();
+        longItem.activityId = "relay-com_tencent_mobileqq-9001";
+        longItem.pkg = "com.tencent.mobileqq";
+        longItem.appLabel = "QQ";
+        longItem.title = "测试群聊";
+        longItem.body = bigCjk.toString();
+        longItem.postedAt = 1_700_000_000_000L;
+        IslandActivity actLong = IslandBridge.buildActivity(
+                longItem, IslandImage.symbol(BuiltinSymbol.MESSAGE));
+        assertNotNull(actLong);
+        String clippedBody = IslandContent.clipUtf8Safe(
+                bigCjk.toString(), IslandContent.MAX_BODY, IslandContent.MAX_BODY_UTF8_BYTES);
+        assertTrue(clippedBody.getBytes(StandardCharsets.UTF_8).length <= IslandContent.MAX_BODY_UTF8_BYTES);
+
+        // 2. 空白字符串输入必须被保底填充，绝不触发 SDK ChecksKt IllegalArgumentException
+        IslandContent.Item blankItem = new IslandContent.Item();
+        blankItem.activityId = "   ";
+        blankItem.pkg = "com.tencent.mobileqq";
+        blankItem.appLabel = "   ";
+        blankItem.title = "";
+        blankItem.body = "  \n\t ";
+        IslandActivity actBlank = IslandBridge.buildActivity(blankItem, null);
+        assertNotNull(actBlank);
+
+        // 3. Emoji 代理对截断不得切出孤立高代理
+        StringBuilder emojis = new StringBuilder();
+        for (int i = 0; i < 30; i++) emojis.append("\uD83D\uDE00");
+        String cutEmoji = IslandContent.clipUtf8Safe(emojis.toString(), 11, 20);
+        for (int i = 0; i < cutEmoji.length(); i++) {
+            char ch = cutEmoji.charAt(i);
+            if (Character.isHighSurrogate(ch)) {
+                assertTrue("lone high surrogate",
+                        i + 1 < cutEmoji.length() && Character.isLowSurrogate(cutEmoji.charAt(i + 1)));
+            }
+        }
+
+        // 4. Outro 摘要对空白与超长文本均满足官方 Outro 构造约束
+        Outro outroOk = new Outro(true, IslandBridge.buildOutroSummary(true, "   "));
+        Outro outroLong = new Outro(true, IslandBridge.buildOutroSummary(true, bigCjk.toString()));
+        Outro outroFail = new Outro(false, IslandBridge.buildOutroSummary(false, null));
+        assertNotNull(outroOk);
+        assertNotNull(outroLong);
+        assertNotNull(outroFail);
+
+        // 5. 宿主 onEnded 同步清理本地槽位，且不越界影响其他条目
+        IslandContent content = new IslandContent(null);
+        IslandBridge.Pending p = new IslandBridge.Pending();
+        p.pkg = "com.tencent.mobileqq";
+        p.id = 888;
+        p.key = "0|com.tencent.mobileqq|888|null|10375";
+        p.title = "测试好友";
+        p.text = "在吗";
+        p.postedAt = 1000L;
+        content.ingest(p);
+        String aid = IslandContent.idOf(p);
+        assertNotNull(content.find(aid));
+        assertTrue(content.onHostEnded(aid));
+        assertNull(content.find(aid));
+        assertFalse(content.onHostEnded(aid));
     }
 }

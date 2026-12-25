@@ -1,57 +1,74 @@
-# Astralshore（原 StarSea / 岛中继 IslandRelay）
+# Astralshore
 
-仅面向 **QQ（`com.tencent.mobileqq`）** 的本地通知中继与回复模块：通过星河岛官方公开 SDK（<https://astraflow.cc/island/>）接入星河岛，并借助 LSPosed 在本机把 SystemUI 侧的 QQ 通知回复通道接回 QQ 内核，缓解后台冻结导致的回复失败。
+[![License](https://img.shields.io/badge/License-Apache_2.0-0284C7.svg)](LICENSE)
+[![Release](https://img.shields.io/badge/Release-v2.38-6366F1.svg)](https://github.com/OnceILovedYouDear/StarSea/releases)
+[![API](https://img.shields.io/badge/libxposed-API_102-10B981.svg)](https://github.com/libxposed/libxposed)
+[![Android](https://img.shields.io/badge/Android-10%2B-334155.svg)](#从源码构建)
+[![CI](https://github.com/OnceILovedYouDear/StarSea/actions/workflows/ci.yml/badge.svg)](https://github.com/OnceILovedYouDear/StarSea/actions/workflows/ci.yml)
 
-> **闭源专有软件（源码公开仅限阅读、审计与透明度，非开源许可）。** 本项目**不允许第三方自行编译、修改或重新签名**；仅允许从作者官方 Releases 或**经作者提交/书面授权的应用与模块商店**下载未经修改的官方原签 APK 进行个人非商业使用（详见 [LICENSE](LICENSE)）。
+**Astralshore**（原 StarSea / 岛中继，包名 `com.islandrelay`，当前版本 **`v2.38`**）是一款开源的 Android / ColorOS LSPosed 二合一模块，基于纯 Java 17 与 `libxposed API 102`（`exceptionMode=protective`）构建：
+
+1. **QQ 本地通知中继与内核直达回复**：严格仅面向 **QQ（`com.tencent.mobileqq`）** 的通知接管与双向回复通道；
+2. **20 套原创 60/120fps 人脸支付动效双引擎**（整合自开源项目 `Siderealocean v1.4.0`）：仅运行于 **`com.android.systemui`**，QQ 进程零加载人脸动画代码、绝不注入任何支付 App 且零密码托管。
+
+两者共同复用唯一星河岛官方公开 SDK 0.1.3（<https://astraflow.cc/island/>）连接，零宿主私有耦合、零 `INTERNET` 权限。
+
+> **开源许可说明**：本项目的原创源码采用 **[Apache License 2.0](LICENSE)** 开源，欢迎阅读、自行构建、修改与提交 PR；仓库内附带的第三方预编译组件 `app/libs/astraisland-sdk-0.1.3.aar` 不在 Apache-2.0 覆盖范围内，继续适用其上游 **PolyForm Noncommercial License 1.0.0**（仅限非商业用途）并保留必需声明 `Required Notice: Copyright 2026 MuYuanXing / AstraIsland`，详见 [NOTICE.md](NOTICE.md)。
 
 | 项 | 值 |
-|---|---|
+| --- | --- |
 | 包名 | `com.islandrelay` |
-| 当前版本 | **v2.33**（versionCode 36） |
-| 官方签名指纹（SHA-256） | `87:E3:FD:4E:4C:A5:F6:C3:2A:0D:E2:4D:9C:C2:C5:2D:6A:C0:C1:7A:B6:86:A1:D6:0A:18:97:D3:BC:75:DA:24` |
-| 运行环境 | Android 15+ / ColorOS（依赖 Hans 冻结行为）/ KernelSU + LSPosed 2.2.2 |
-| 网络权限 | **不申请** `INTERNET`（应用进程不联网，无任何对外网络通信或数据外传） |
-| 支持范围 | **严格仅限 QQ（`com.tencent.mobileqq`）**；不监听、不补丁、不代发微信、短信、Telegram 或其他应用 |
+| 当前版本 | **v2.38**（`versionCode = 41`） |
+| 开源协议 | **Apache License 2.0**（原创源码）；`astraisland-sdk-0.1.3.aar` 适用 **PolyForm Noncommercial 1.0.0** |
+| 官方发布签名指纹（SHA-256） | `87:E3:FD:4E:4C:A5:F6:C3:2A:0D:E2:4D:9C:C2:C5:2D:6A:C0:C1:7A:B6:86:A1:D6:0A:18:97:D3:BC:75:DA:24` |
+| 运行环境 | Android 10+（推荐 Android 15+ / ColorOS）+ Root + LSPosed（API 102） |
+| 网络权限 | **不申请** `INTERNET`（纯本机运行，无任何对外网络请求或数据外传） |
+| 作用域与边界 | `com.android.systemui` + `com.tencent.mobileqq`；通知链路严格仅限 QQ，人脸支付动效仅限 SystemUI |
 | 官方 SDK 接入 | `astraisland-sdk-0.1.3.aar`（协议版本 7，规范见 <https://astraflow.cc/island/>），零宿主内部耦合 |
+
+---
 
 ## 风险与高权限能力告知
 
-> **请在安装与使用前充分知悉以下能力与风险：**
+> **请在安装、构建与使用前充分知悉以下能力与风险：**
 >
-> 1. **高权限与深度 Hook 能力**：本模块需要 **Root + LSPosed**，作用域覆盖 `com.android.systemui` 与 `com.tencent.mobileqq`。在启用期间，本模块具备**读取本机 QQ 通知、经 QQ 本地内核通道代发回复消息、以及在 QQ 进程内执行本地环境伪装（反 Root/Hook 检测）**的能力。
-> 2. **零联网与隐私边界**：本应用**不申请 `INTERNET` 权限**，无任何对外联网、埋点或数据外传行为；**不会静默授予** `RECEIVE_SENSITIVE_NOTIFICATIONS`（敏感通知权限）；严格仅处理 QQ 通知，绝不越界监听其他通讯软件。
-> 3. **用户知情同意与可控看门狗**：未同意应用内「使用前风险与权限告知」前不执行任何 Root 授权或写盘。后台防冻结看门狗（`/data/adb/service.d/01-islandrelay-watchdog.sh`）**默认关闭**，仅在用户于主界面开关中单独知情同意后才写入；看门狗**绝不干预星流前后台策略、不模拟按键、不操作任务栈**；关闭开关即立即终止并删除脚本，应用卸载后脚本亦会自动自检删除并退出。
-> 4. **账号风控与合规免责**：对第三方客户端（QQ）实施进程 Hook、内核代发与环境伪装可能违反第三方应用的服务条款，存在触发账号风控、安全限制或随客户端/系统更新失效的潜在风险。请个人自行评估并承担全部使用风险，严禁用于商业或非法用途。
+> 1. **高权限与深度 Hook 能力**：本模块需要 **Root + LSPosed**，作用域覆盖 `com.android.systemui` 与 `com.tencent.mobileqq`。启用期间具备**读取本机 QQ 通知、经 QQ 本地内核通道代发回复消息、在 QQ 进程内执行本地环境伪装（反 Root/Hook 检测）以及在 SystemUI 中渲染人脸支付动效**的能力。
+> 2. **零联网与隐私边界**：本应用**不申请 `INTERNET` 权限**，无任何对外联网、埋点或数据外传；**不会静默授予** `RECEIVE_SENSITIVE_NOTIFICATIONS`（敏感通知权限）；通知中继严格仅处理 QQ，人脸支付动效绝不注入任何支付 App 且零密码托管。
+> 3. **用户知情同意与可控看门狗**：未同意应用内「使用前风险与权限告知」前不执行任何 Root 授权或写盘。后台防冻结看门狗（`/data/adb/service.d/01-islandrelay-watchdog.sh`）**默认关闭**，仅在用户于设置页主动开启并同意独立弹窗后写入；**绝不干预星流前后台策略、不模拟按键、不操作任务栈**；关闭开关即停即删，卸载后自动自检清理。
+> 4. **账号风控与免责**：对第三方客户端（QQ）执行 Hook、内核代发与环境伪装可能违反第三方应用的服务条款，存在触发账号风控、安全限制或随系统/客户端版本更新失效的风险。请自行评估并承担全部使用风险，严禁用于商业或非法用途。
 
-## 状态
+---
 
-| 项 | 状态 |
-|---|---|
-| 合规与安全整改（v2.33） | 全面落实预审 4 项要求并在 RMX3800（Android 17 / ColorOS）完成正式签名覆盖装机全链路实测：同意前 0 静默写看门狗 / 0 静默授 `RECEIVE_SENSITIVE_NOTIFICATIONS`；风险告知弹窗与看门狗独立开关实测通过（1327 B 零星流脚本、单进程、真机 `mksh` 卸载自检清理通过）；6 卡全绿（官方 SDK `READY`）、47721 鉴权与 68 KiB 防 OOM/静默拒连/24s 零写盘/非 QQ 拒绝/零报错零特征词全部通过 |
-| 单元测试 | 全部纯 JVM 单元测试通过（覆盖协议、并发、风控隐蔽、严格仅 QQ 范围、`reply_nonce` 15min 吊销、`RootShell` stdin 规范与看门狗卸载自检） |
-| Lint | 0 errors（`abortOnError = true`） |
-| CI | 通过（单测 + Lint + R8 release 构建门） |
-| REQ 协议 | 8 字段：op / chatType / peer / b64 / hint / uid / resolvedType / notifId |
+## 核心特性
 
-## 功能特性
+### 1. 严格仅 QQ 的通知中继与双通道回复
 
-- **严格仅限 QQ 的通知中继**：`NotificationListenerService`（`RelayListener`）与 SystemUI 通知补丁严格只针对 `com.tencent.mobileqq` 生效，不监听也不修改微信、短信、Telegram 等其他应用。
-- **官方公开 SDK 规范接入**：通过 `com.astraisland.sdk.IslandClient` 公开接口完成宿主可用性检查（`isHostInstalled()`）、状态监听（`NOT_INSTALLED` / `WAITING` / `REJECTED` / `READY`）、重连 `listMine()` 核对与官方 `Outro` 收尾；清单权限与 `<queries>` 由官方 `astraisland-sdk-0.1.3.aar` 自动合并，不读取宿主私有配置、不调用宿主私有组件或私有 Provider。
-- **回复双通道**：官方原生 `RemoteInput` 优先，其次 SystemUI 内核直连，最后本应用侧内核兜底（均仅限 QQ）。全程自动，无无障碍点击或剪贴板劫持。
-- **会话精确解析**：优先用通知 `PendingIntent` extras 的 `key_peerId` / `key_peerUin` 锁定目标；带标题一致性校验与含冒号群名保护，QQ 复用通知 id 时不会串话。
-- **防重复发送**：回执丢失或内核回调超时均判为 `UNKNOWN`（结果未知），不再补发内核，避免同一条消息发两次。
-- **可控后台看门狗（可选，默认关闭）**：仅维护本应用自身防冻结与用户发起回复时的 QQ 按需短暂解冻；需用户在主界面主动开启并同意独立弹窗才写入，关闭立即停删，卸载后自动检测并自删退出；零星流干预。
-- **环境隔离（EnvSpoof）**：仅在 QQ 进程内运行，对抗常规 Root / LSPosed / KernelSU / Magisk / Frida / 模拟器检测。
+- **白名单仅限 QQ**：`RelayListener`（`NotificationListenerService`）与 SystemUI 通知补丁严格仅放行 `com.tencent.mobileqq`，绝不监听或修改微信、短信、Telegram 等其他应用。
+- **回复分级通道**：官方原生 `RemoteInput` 优先 → SystemUI 内核直连 → 本应用侧内核兜底（均仅限 QQ）；全程自动，无无障碍点击或剪贴板劫持。
+- **精确会话路由与防重复发送**：结合 `PendingIntent` extras（`key_peerId` / `key_peerUin`）、`shortcutId` 与标题一致性校验，防止 QQ 复用通知 ID 时串话；回执丢失或内核回调超时均判 `UNKNOWN`（结果未知），绝不盲目重发。
+- **QQ 进程隐蔽与隔离（`EnvSpoof`）**：仅在 QQ 进程内运行，覆盖 6 组反检测与 `ContentProvider` 隐匿；QQ 进程字节码层零加载人脸支付动效类。
+- **可选防冻结看门狗（默认关闭）**：仅维护本应用防冻结与回复发起时的 QQ 按需解冻；零星流干预，卸载自检自删。
+
+### 2. 20 套原创 60/120fps 人脸支付动效双引擎（仅 SystemUI）
+
+- **20 套零 `onDraw` 内存分配原创版式**：
+  - **经典方卡系列（11 套）**：星海棱镜、虹膜光圈、日珥日冕、量子晶格、双螺旋链、流体液滴、折纸风车、脉冲心电、星门隧道、赛博取景、引力星系；
+  - **多元异形系列（9 套）**：灵动胶囊、生物横幅、极光圆章、拓扑网格、瑞士极简、声波脉动、星轨雷达、液态星云、机甲切角；
+  - 支持 6 档强调色系、3 档缩放、自定义圆角、竖屏位置微调及微粒/抖动开关，内置高活力原生工坊且待机严格 **0 帧渲染空转**。
+- **官方公开 SDK 0.1.3 + 独立自绘双引擎**：支持「官方 SDK 优先（未就绪自动回退自绘）」「仅官方 SDK」「仅独立自绘」三档切换；官方 SDK 卡片锁屏强制 `HIDDEN`，支持 `SOURCE_DISABLED` / `NO_PERMISSION` 30 秒冷却熔断与 `RATE_LIMITED` 10 秒冷却、多线程 `ipcLock` 串行化与重连 `listMine()` 残留清理。
+- **严格隔离与防死锁**：仅挂钩 `com.android.systemui`（`BiometricPrompt` + 支付宝/微信/云闪付原生刷脸前摄按需监听），高级「静默隐藏免确认人脸支付弹窗」默认关闭并内置纯指纹/需确认/设备凭据 100% 放行红线与硬超时兜底。
+
+---
 
 ## 链路架构
 
-```
-① 通知与官方 SDK 链路（严格仅 QQ）
+```text
+① QQ 通知中继与官方 SDK 链路（严格仅 QQ）
 QQ 通知 → NMS 投递 → RelayListener（仅放行 com.tencent.mobileqq）
-  → IslandContent（排重 / 并发上限 3 / 不可变版本快照）
-  → IslandBridge（官方 AstraIsland SDK 0.1.3 公开接口：https://astraflow.cc/island/）
+  → IslandContent（排重 / 双业务配额 2+1 / 不可变版本快照 / UTF-8 安全截断）
+  → IslandBridge（官方 AstraIsland SDK 0.1.3 唯一共享连接，协议版本 7）
 
-② 回复执行链路（ACTION_REPLY_EXEC，仅 QQ）
+② QQ 回复执行链路（ACTION_REPLY_EXEC，仅 QQ）
 ReplySender → ReplyProbe.requestSysuiReply（带 notifId/notifTag，等真实回执）
   → SystemUI: sendNativeForNotification（严格按 pkg/id/tag 精确取原生 action，禁 latest 回退）
        ├─ 命中 → OK_NATIVE
@@ -59,144 +76,187 @@ ReplySender → ReplyProbe.requestSysuiReply（带 notifId/notifTag，等真实�
   → 仅明确返回 ERR 时 → app 侧 QqSocketSender（经 RootShell su stdin + heredoc）兜底
 
 ③ QQ 发送内核（scope: com.tencent.mobileqq）
-QQEntry.boot → CommandServer（127.0.0.1:47721，token 鉴权，64 KiB 单行上限，未认证静默断开）
-  ├─ PING / TOP / REQ（release 仅此三项，其余指令一律 unknown-op）
+QQEntry.boot → CommandServer（127.0.0.1:47721，32B token 鉴权，64 KiB 单行上限，未认证 0B 静默断开）
+  ├─ PING / TOP / REQ（release 仅此三项；app/src/debug/ 调试探针在 release 物理剥离）
   ├─ NotifIntentStore：抓 key_peerId / key_peerUin，带标题一致性保护
   └─ Sender / RecentProbe：按 peerUid 精确解析并发送，重名 fail-closed
+
+④ 人脸支付动效双引擎链路（scope: com.android.systemui，QQ 进程零加载）
+BiometricPrompt / 白名单刷脸前摄 → FacePayHooker / CameraFaceMonitor
+  → AuthStateMachine（防串会话 / 硬超时兜底） → CompositeFaceRenderer
+       ├─ 引擎 1：OfficialIslandIpcClient → IslandBridgeProvider（callingUid 强鉴权）
+       │            → OfficialIslandClient（ipcLock 串行） → 共享 IslandBridge 官方 SDK 0.1.3
+       └─ 引擎 2：OverlayController → FacePayOverlayView（20 套 60/120fps 独立自绘浮层）
 ```
 
-## 关键设计（踩过的坑）
-
-### 1. 为什么不用 LocalSocket 抽象命名空间
-QQ 运行在 `untrusted_app_34`，SystemUI 在 `platform_app`，跨域 `unix_stream_socket` 在 SELinux Enforcing 下被拒（设备上直接抓到 `avc: denied { connectto }`）。**本地 TCP 回环是唯一可行传输**，固定端口 47721 是这条路的固有代价。
-
-### 2. 为什么通道文件不能放 /data/local/tmp
-该目录 SELinux 上下文是 `shell_data_file`，`untrusted_app` 域读不到，迁过去会让内核通道直接失效（实测全部回复 `no-token-configured`）。最终留在 QQ filesDir，改名 `.ilr_t` / `.ilr_p` 并由 EnvSpoof 定向隐藏。
-
-### 3. 为什么隐藏 hook 不能走 File.exists
-EnvSpoof 的隐藏逻辑对模块自身同样生效。`CommandServer` 改用 `FileInputStream` 直读避免被自身过滤规则拦截。
-
-### 4. 为什么 isOurs() 不能只看 creator
-ColorOS 自己的「浮窗回复」action 的 creator 也是 `com.android.systemui`，旧判据会把 ROM 的原生入口误判成我方注入而跳过。现改为先匹配 `RemoteInput.getResultKey()`。
-
-### 5. 为什么禁止 pkg + /latest 回退
-多会话并发时 `pkg/latest` 会把给 A 的回复错发到 B。现全链路只按精确 `pkg/id/tag` 与会话标题一致性匹配，未命中直接交由内核兜底。
-
-### 6. 为什么超时不能当失败
-`OK_NATIVE` / `OK_KERNEL` / `ERR` / `UNKNOWN` 四种状态含义不同。超时表示「请求已送达但结果未知」——SystemUI 或 QQ 内核可能已经发出去了，此时补发就是重复消息。`UNKNOWN` 直接按失败上抛，只有确认的 `ERR` 才允许兜底。
+---
 
 ## 目录结构
 
 | 路径 | 职责 |
-|---|---|
-| `RelayListener.java` | NLS，严格仅捕获 QQ 通知与周期 sweep |
-| `IslandContent.java` | 排重、并发上限、回复目标解析与提交（含 `inflight` 防连点与不可变版本快照） |
-| `IslandBridge.java` | 按官方公开 SDK 0.1.3 规范接入星河岛（`IslandClient` / `listMine` / `Outro`） |
-| `IslandTheme.java` / `IslandGeometry.java` / `ReplyPanelActivity.java` | 本应用纯本地默认回复面板样式与界面（零 Root、零外部配置读取） |
-| `ReplySender.java` / `ReplyKeys.java` / `ReplyProbe.java` / `ReplyNonceStore.java` | 仅 QQ 回复分级投递、跨进程常量、15 分钟短效 nonce 仓库 |
-| `RootShell.java` / `RootUi.java` | 统一 Root stdin 执行器（无 `su -c`，支持 heredoc 防参数泄露） |
-| `xposed/IslandRelayModule.java` | libxposed 入口：仅 QQ 的 SystemUI 通知补丁、回复执行、QQ notify/EnvSpoof 挂载 |
-| `qqsend/CommandServer.java` | QQ 进程内命令服务（token 鉴权 + 64 KiB 上限 + 8 字段 REQ） |
-| `qqsend/Sender.java` / `RecentProbe.java` / `NotifIntentStore.java` | 会话解析与内核发送（重名 fail-closed） |
-| `qqsend/QQEntry.java` | QQ 主进程判定与 CommandServer 启动 |
-| `EnvSpoof.java` | QQ 进程环境伪装与风控隐藏 |
-| `ChannelAuth.java` | 通道 token/端口同步（`RootShell` `su -M` stdin + heredoc） |
-| `KeepAlive.java` / `SetupActivity.java` | 前台保活、风险与权限告知弹窗、可选看门狗开关与作用域重启 |
-| `app/proguard-rules.pro` | R8：入口最小化 keep、包扁平化、release 日志抑制 |
-| `.github/workflows/ci.yml` | CI：单测 + Lint + R8 release 构建门 |
+| --- | --- |
+| `app/src/main/java/com/islandrelay/` | **QQ 通知中继与宿主主界面** |
+| `  SetupActivity.java` / `KeepAlive.java` | 三栏多级原生主界面（中继 / 动效 / 设置）、15s 风险告知门禁、可选看门狗与前台保活 |
+| `  RelayListener.java` / `IslandContent.java` / `IslandBridge.java` | 仅 QQ 通知捕获、并发配额与版本快照、官方 SDK 0.1.3 共享连接（`OWN_CARD_ENABLED` 默认关闭，作 SDK 预留能力维护） |
+| `  ReplySender.java` / `ReplyKeys.java` / `ReplyProbe.java` / `ReplyNonceStore.java` | 仅 QQ 分级回复投递、跨进程常量、15 分钟短效 `reply_nonce` 仓库 |
+| `  ReplyPanelActivity.java` / `IslandTheme.java` / `IslandGeometry.java` | 本地默认回复面板界面与样式（零 Root、零外部配置读取） |
+| `  ChannelAuth.java` / `QqSocketSender.java` / `RootShell.java` / `RootUi.java` | 32B 通道 token 同步、回环兜底、纯 `stdin` + heredoc Root 执行器（无 `su -c`） |
+| `  EnvSpoof.java` | 仅 QQ 进程运行的 6 组环境隔离与 Provider 隐匿 |
+| `  XposedProvider.java` / `XposedServiceHolder.java` | `libxposed` 服务发现与调用方 UID 强鉴权 |
+| `  xposed/IslandRelayModule.java` | `libxposed API 102` 统一入口（按进程隔离挂载 QQ 通道或 SystemUI 通知/人脸引擎） |
+| `  qqsend/QQEntry.java` / `CommandServer.java` / `Sender.java` / `RecentProbe.java` / `NotifIntentStore.java` | QQ 主进程内核发送服务（token 鉴权 + 64 KiB 上限 + 重名 fail-closed） |
+| `app/src/main/java/com/facepayisland/` | **20 套原创人脸支付动效子系统（整合自 Siderealocean v1.4.0）** |
+| `  core/`（11 类） | 纯 Java 状态机、20 套版式/色系/尺寸/几何算法、白名单与静默弹窗安全红线（零 Android 依赖） |
+| `  ui/`（5 类） | 60/120fps 零分配 Canvas 自绘视图、SystemUI 浮层控制器、双引擎复合调度器、官方 SDK IPC 冷却客户端 |
+| `  xposed/`（2 类） | `FacePayHooker`（BiometricPrompt 反射 Hook）与 `CameraFaceMonitor`（白名单前摄按需监听） |
+| `  app/`（7 类） | 原生动画工坊面板、矢量图标/舞台组件、RemotePreferences 配置同步、`OfficialIslandClient` 与 `IslandBridgeProvider` |
+| `app/src/debug/java/com/islandrelay/qqsend/` | **仅 Debug 源集探针**（`DebugOps` / `Dumper` / `Struct` / `ContactProbe` / `SendProbe`），Release 构建物理剔除 |
+| `app/src/test/java/` | **117+ 项纯 JVM 单元测试**（覆盖协议、安全鉴权、隐蔽过滤、风控红线、状态机与 SDK 约束） |
+| `app/proguard-rules.pro` | R8 最小化 keep（保护 `com.astraisland.protocol.**` / `sdk.**`、前摄回调与 `libxposed`）、包扁平化与 release 日志物理剥离 |
+| `.github/workflows/ci.yml` | GitHub Actions CI：JVM 单元测试 + Android Lint + R8 `assembleRelease` 门禁 |
 
-第三方依赖（`app/libs/`，随仓库提供），均不受 Astralshore 专有许可条款覆盖，各自遵循上游协议与版权声明：
+---
 
-- `astraisland-sdk-0.1.3.aar`（AstraIsland SDK，<https://astraflow.cc/island/>）：采用 **PolyForm Noncommercial License 1.0.0**（<https://polyformproject.org/licenses/noncommercial/1.0.0>），仅限非商业用途；保留上游声明 `Required Notice: Copyright 2026 MuYuanXing / AstraIsland`。
-- `libxposed-api-102.jar`、`libxposed-interface-102.jar`：源自开源项目 **`io.github.libxposed`**（<https://github.com/libxposed/libxposed>），采用 **Apache License 2.0**（<https://www.apache.org/licenses/LICENSE-2.0>）。
+## 工程质量与校验
 
-## 构建（仅限作者）
+- **单元测试**：117+ 项纯 JVM JUnit 用例全通过（无需真机或模拟器即可一键运行）。
+- **静态检查**：Android Lint `0 errors`（`abortOnError = true`）。
+- **CI 门禁**：每次 `push` / `pull_request` 自动运行单测、Lint 汇总与 R8 `assembleRelease`。
 
-> 本节仅供本项目作者维护使用。**第三方不得据此构建本项目**，见 [LICENSE](LICENSE)。
-> 普通使用者请从官方 [Releases](../../releases) 或经作者授权的应用/模块商店下载官方原签 APK。
+### 关键设计决策（踩过的坑）
 
-要求 **JDK 17+** 与 **Android SDK**（Platform 35 / Build-Tools 35.0.0 / Platform-Tools）。Gradle 8.11.1 由 wrapper 下载。
+1. **为什么使用本地回环 TCP（`127.0.0.1:47721`）而非 `LocalSocket`**：QQ 位于 `untrusted_app_34` 域，SystemUI 位于 `platform_app` 域，SELinux Enforcing 会直接拒绝跨域 `unix_stream_socket`（`avc: denied { connectto }`）。本地回环 TCP + 32B 随机 token 鉴权 + 0B 静默断开是目前唯一可行且可控的方案。
+2. **为什么通道文件放在 QQ `filesDir`（`.ilr_t` / `.ilr_p`）而非 `/data/local/tmp`**：`/data/local/tmp` 的 SELinux 上下文为 `shell_data_file`，`untrusted_app` 无法读取；放在 QQ 私有目录并由 `EnvSpoof` 定向隐藏，模块自身走 `FileInputStream` 直读避开 `File.exists` 拦截。
+3. **为什么禁止 `pkg/latest` 回退且 `UNKNOWN` 不补发**：多会话并发时 `latest` 回退会导致串话；回执丢失或内核回调超时可能消息已实际发出，统一判 `UNKNOWN` 上抛绝不重复补发，仅明确 `ERR` 允许兜底。
+4. **为什么 `isOurs()` 优先匹配 `RemoteInput.getResultKey()`**：ColorOS 自带浮窗回复 action 的 creator 同样是 `com.android.systemui`，仅看 creator 会误跳原生入口。
+
+---
+
+## 从源码构建
+
+欢迎自由克隆、修改和从源码自行构建。
+
+### 环境要求
+
+- **JDK 17+**
+- **Android SDK**：`platform-tools`、`platforms;android-35`、`build-tools;35.0.0`
+- **Gradle 8.11.1**（通过仓库内置 `./gradlew` 自动下载）
+
+### 1. 运行单元测试、Lint 与调试包（免签名密钥）
 
 ```bash
 export ANDROID_HOME=/path/to/Android/Sdk
 export JAVA_HOME=/path/to/jdk-17
 
-sdkmanager --install "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
+```
 
-./gradlew :app:testDebugUnitTest :app:lintDebug
+### 2. 构建 Release（R8 混淆验证 / 自签名发布包）
+
+直接运行 `./gradlew :app:assembleRelease` 时，若未配置签名密钥会默认回退 debug 签名并给出提示，方便本地与 CI 直接验证 R8 混淆和资源压缩结果。
+
+如需使用你自己的正式发布密钥签名，可通过环境变量（`ASTRALSHORE_STORE_FILE`、`ASTRALSHORE_STORE_PASSWORD`、`ASTRALSHORE_KEY_ALIAS`、`ASTRALSHORE_KEY_PASSWORD`，向下兼容 `STARSEA_*`）或本地 `.keystore/keystore.properties` / 根目录 `keystore.properties`（均已加入 `.gitignore`，**严禁提交至 Git**）配置：
+
+```properties
+# .keystore/keystore.properties（示例，勿提交）
+storeFile=.keystore/your-release.p12
+storePassword=YOUR_STORE_PASSWORD
+keyAlias=your_alias
+keyPassword=YOUR_KEY_PASSWORD
+```
+
+然后启用严格签名门禁（未配置有效密钥时自动失败，防止误发 debug 签名包）：
+
+```bash
 ./gradlew :app:assembleRelease -PstrictReleaseSigning=true
 ```
 
-### 构建注意事项
+> **提示**：`-repackageclasses` 与 `-allowaccessmodification` 引起的反射入口问题只在 R8 阶段暴露，改动反射或 Hook 代码后请务必运行一次 `:app:assembleRelease`。
 
-- **正式签名与验证**：作者官方发布通过环境变量（`STARSEA_STORE_FILE` 等）或本地 `keystore.properties` 注入正式 release 密钥，并开启 `-PstrictReleaseSigning=true` 强制阻断未签名构建。
-- **`assembleRelease` 是必需步骤**：`-repackageclasses` 与 `-allowaccessmodification` 引发的反射入口冲突只在 R8 阶段暴露，CI 已将其设为门禁。
-- **release 包日志全静默**：除 R8 `-assumenosideeffects android.util.Log` 外，`IslandRelayModule` 的 `XposedModule.log` 与诊断逻辑亦经 `BuildConfig.DEBUG` 门禁剥离，release DEX 调试字符串 0 残留、LSPosed 模块日志 0 输出。
+---
+
+## 官方 Release 预编译包签名指纹
+
+从本仓库 [GitHub Releases](https://github.com/OnceILovedYouDear/StarSea/releases) 下载的官方预编译 APK 均使用 4096-bit RSA 证书签名（APK Signature Scheme v2 + v3），可用于校验文件未被篡改：
+
+- **Subject**：`CN=Astralshore, OU=Release, O=Astralshore, C=CN`
+- **SHA-256**：`87:E3:FD:4E:4C:A5:F6:C3:2A:0D:E2:4D:9C:C2:C5:2D:6A:C0:C1:7A:B6:86:A1:D6:0A:18:97:D3:BC:75:DA:24`
+
+社区从源码自行编译的 APK 将携带你自己的签名指纹，应用「设置 → 关于 → 安装包签名」会自动识别并标注为「官方构建」或「自编译构建」。
+
+---
 
 ## 安装与启用
 
-1. 从官方 Releases 或经作者授权的商店下载官方原签 APK 并安装，核对证书指纹为 `87:E3:FD:4E:4C:A5:F6:C3:2A:0D:E2:4D:9C:C2:C5:2D:6A:C0:C1:7A:B6:86:A1:D6:0A:18:97:D3:BC:75:DA:24`。
-2. 打开 Astralshore，阅读并同意「使用前风险与权限告知」后完成本应用基础权限配置（不会静默授予敏感通知权限）。
-3. LSPosed 中启用「Astralshore（`com.islandrelay`）」，作用域勾选 `com.android.systemui` 与 `com.tencent.mobileqq`。
-4. 如遇系统后台冻结，可在主界面按需手动开启「后台防冻结看门狗（可选）」并同意独立弹窗；关闭开关即刻删除脚本，卸载应用后亦会自动清理。
-5. 点击「重启作用域（SystemUI / QQ）」，等待 QQ 内核 47721 端口恢复。
+1. 从 [Releases](https://github.com/OnceILovedYouDear/StarSea/releases) 下载官方预编译 APK（或使用你自行编译的 APK）安装。
+2. 在 Root 管理器中授予 **Astralshore** Root 权限，并在 LSPosed 管理器中启用模块，确认作用域勾选 **`com.android.systemui`** 与 **`com.tencent.mobileqq`**。
+3. 打开 Astralshore，阅读并同意「使用前风险与权限告知」（不会静默授予敏感通知权限）。
+4. 如启用星河岛官方 SDK 模式，请在星流「外部应用接入」页允许 **Astralshore**；若希望每次刷脸都展示 20 套原创动效，在「动效 → 引擎与策略」切至「仅独立自绘」。
+5. 点击「重启作用域（SystemUI / QQ）」，等待状态卡全部就绪。如遇系统后台冻结，可按需在设置页手动开启「后台防冻结看门狗（可选）」。
+
+---
 
 ## 自检与排障
 
 ```bash
-# 1) 取通道 token（44 字符）
+# 1) 读取通道 token（44 字符）
 adb shell su -M -c "cat /data/user/0/com.tencent.mobileqq/files/.ilr_t"
 
-# 2) 通道是否在线（把 <TOKEN> 替换为上一步输出）
+# 2) 检测本地回环通道在线状态（将 <TOKEN> 替换为上一步输出）
 adb shell "su -c 'printf \"AUTH\\t<TOKEN>\\nPING\\n\" | timeout 5 nc -w 3 127.0.0.1 47721'"
 # 期望：OK authed 然后 OK pong
 
-# 3) 未认证连接静默断开校验
+# 3) 验证未认证连接静默断开（期望 0 字节输出）
 adb shell "su -c 'printf \"PING\\n\" | timeout 3 nc -w 2 127.0.0.1 47721'"
-# 期望：0 字节输出（静默断开，不暴露协议指纹）
 
-# 4) 是否有残留特征（release 期望 0）
+# 4) 验证 release 日志无残留特征（期望 0）
 adb shell "logcat -d | grep -acE 'IslandQQSend|IslandRelay|com.islandrelay.qqsend'"
 ```
+
+---
+
+## 安全模型
+
+详见 [SECURITY.md](SECURITY.md)。核心防线包括：
+
+- **零联网权限**：不申请 `INTERNET`，无任何对外网络请求或数据上传。
+- **纯 `stdin` Root 执行**：全仓 Root 调用统一经 `RootShell` 通过 `su` / `su -M` 的 `stdin` + `heredoc` 执行，杜绝 `/proc/<pid>/cmdline` 泄露与参数注入。
+- **双域凭据隔离**：回环通道使用 32B 随机 `auth_token` + 64 KiB 行上限 + 未认证 0B 静默断开；通知 `PendingIntent` 仅携带 15 分钟短效 `reply_nonce`（通知移除即吊销），且忽略外部 `fillIn` 篡改字段。
+- **最小范围与防死锁**：通知链路白名单仅放行 QQ、不静默授敏感通知；人脸动效仅限 SystemUI 且默认关闭静默隐藏；`channel_auth.xml` 排除云备份与换机迁移；所有导出组件均做运行时调用方 UID / token 强鉴权；release 包物理剥离 `android.util.Log` 与 `src/debug`。
+
+---
+
+## 开源许可与第三方组件校验
+
+- **Astralshore 原创源码**：**[Apache License, Version 2.0](LICENSE)**
+- **第三方二进制依赖（不归属 Apache-2.0，随仓提供以便离线可复现构建，完整声明见 [NOTICE.md](NOTICE.md) 及 APK 内 `assets/THIRD_PARTY_NOTICES.txt`）**：
+
+| 文件 | 许可证 | SHA-256 校验值 | 说明 |
+| --- | --- | --- | --- |
+| `app/libs/astraisland-sdk-0.1.3.aar` | **PolyForm Noncommercial 1.0.0** | `dfac528518e446e3d880979a448bf1607d682ac8cc56bb375e79b3bdea72f449` | 星河岛官方公开 SDK（<https://astraflow.cc/island/>）；**仅限非商业用途**；保留 `Required Notice: Copyright 2026 MuYuanXing / AstraIsland` |
+| `app/libs/libxposed-api-102.jar` | **Apache License 2.0** | `a515dd7a53cd7a47c05e101dff77d61acb3091a97b20a885b9ea3494412db985` | 源自 [io.github.libxposed](https://github.com/libxposed/libxposed) |
+| `app/libs/libxposed-interface-102.jar` | **Apache License 2.0** | `08711eceb0ffb64cbade3536fa7bb48a5fe3420dfdb1e3edde12cea006ae207f` | 源自 [io.github.libxposed](https://github.com/libxposed/libxposed) |
+| `gradle/wrapper/gradle-wrapper.jar` | **Apache License 2.0** | `2db75c40782f5e8ba1fc278a5574bab070adccb2d21ca5a6e5ed840888448046` | 官方 Gradle 8.11.1 Wrapper |
+
+---
 
 ## 版本历史（近期）
 
 | 版本 | 版本码 | 关键变更 |
-|---|---|---|
-| **v2.33** | 36 | 预审合规与安全加固：① 看门狗改为默认关闭 + 独立开关 + 独立知情同意弹窗 + 关闭即停即删 + 卸载自动自检清理，彻底移除对星流前后台策略干预、模拟 HOME 键及删任务栈逻辑；② 彻底移除静默授予 `RECEIVE_SENSITIVE_NOTIFICATIONS`，监听/补丁/回复全链路严格收窄至仅 QQ（移除微信/短信/Telegram）；③ 移除硬编码 `.LauncherBlueLight`、私有代理探测（`content://com.astraflow.tool.proxy`）与 Root 读 `island_app.xml`，按星河岛官方公开 SDK 0.1.3 规范接入（`isHostInstalled`/`state`/`listMine`/`Outro`/AAR 自动合并清单）；④ `reply_nonce` 有效期收紧至 15 分钟并联动通知移除即时吊销，全仓 `su` 经 `RootShell` 改走 `stdin` + heredoc，升级应用内风控与权限告知弹窗，并在 `LICENSE` 与 `README` 补充商店分发许可 |
-| v2.32 | 35 | 品牌焕新为 `Astralshore`、替换全套 5 密度图标、启用正式 RSA 4096（v2+v3）独立签名发布 |
-| v2.31 | 34 | 修复 `KeepAlive` FGS 崩溃、`reply_nonce` 密钥域隔离、全链路 `UNKNOWN` 防重、`RecentProbe` 重名 fail-closed、Android 12+ 备份隔离与 Lint 清理 |
-| v2.30 | 33 | `CommandServer` 行长防 OOM 与静默拒未认证、`Sender` 等待 `IOperateCallback`、`EnvSpoof` 移除 `init.svc.*` 通配误杀、release 日志全静默 |
+| --- | --- | --- |
+| **v2.38** | 41 | **正式转为 Apache License 2.0 开源仓库**：① 替换标准 Apache-2.0 `LICENSE`，更新 `NOTICE.md`、`assets/THIRD_PARTY_NOTICES.txt` 与应用内风险告知明确切割「原创源码 Apache-2.0 / 星河岛 SDK PolyForm Noncommercial 1.0.0」边界并公开全部随仓二进制 SHA-256；② 应用「设置 → 关于」新增开源许可展示并升级为动态读取 APK 签名证书自动区分「官方构建 / 自编译构建」；③ 补全 `.gitattributes`、`SECURITY.md` 与 `.gitignore` 密钥规则，`build.gradle.kts` 支持 `ASTRALSHORE_*` 环境变量（向下兼容 `STARSEA_*`）；④ 重写完整开源 `README.md`（补齐人脸支付子系统架构、完整目录结构与社区自编译指引） |
+| v2.37 | 40 | 开发要求二次深审全部收口：`IslandBridgeProvider` 透传 `result_code` 对 `SOURCE_DISABLED`/`NO_PERMISSION` 冷却 30s、`RATE_LIMITED` 冷却 10s；`OfficialIslandClient` 引入独立 `ipcLock` 串行化根治多线程 IPC 乱序竞态；补全无障碍读屏说明与 UTF-16 代理对安全截断；删除残留废弃壁纸并清零全部有效 Lint 告警 |
+| v2.36 | 39 | 星流开发者平台接入全量加固：补全 PolyForm 全链路与 APK 内嵌声明；`proguard-rules.pro` 保护 `com.astraisland.protocol.**` 全部 12 类与前摄回调；根治首次同意风险告知前提前 Root 写盘漏洞；修复负数测试会话防串校验、重连 `readyLatch` 与 `listMine()` 残留清理及自投路径 UTF-8 / 配额缺陷 |
+| v2.35 | 38 | 底栏多级导航 UI 重构（固定顶栏 + 3 项底栏 + 3 二级钻取页，待机 0% GPU）+ `EnvSpoof` 新增 `ContentProvider` 全量隐匿与 QQ 进程字节码层零加载人脸模块隔离 |
+| v2.34 | 37 | 深度整合 `Siderealocean v1.4.0` 20 套原创 60/120fps 人脸支付动效双引擎，复用唯一官方 SDK 0.1.3 连接，仅运行于 `com.android.systemui` |
+| v2.33 | 36 | 预审合规与安全加固：看门狗默认关闭 + 独立开关/同意弹窗 + 卸载自删 + 零星流干预；严窄仅 QQ 与去静默敏感通知赋权；15 分钟 `reply_nonce`；全仓 `RootShell` 纯 `stdin` + heredoc |
 
-## 安全模型
+---
 
-本项目需要 root + LSPosed 并 hook SystemUI 与 QQ，**实际权限远高于普通联网应用**，并严格执行最小权限与纵深防御：
+## 参与贡献
 
-- **零联网权限**：不申请 `INTERNET`，无任何对外网络请求或数据上传。
-- **Root 执行安全（纯 `stdin`）**：全仓所有 Root 调用统一通过 `RootShell` 经 `su` / `su -M` 的 `stdin` 执行（绝不向 `su -c` 传命令参数），token、消息负载与脚本内容均经 `heredoc` 传入，避免 `/proc/<pid>/cmdline` 泄露与参数注入。
-- **本地回环鉴权**：每条连接首行必须 `AUTH` + TAB + 32 字节随机 token；未认证连接 0 字节静默断开，单行请求强制 64 KiB 上限防本地 OOM，仅限本机回环地址。
-- **PendingIntent 短效 `reply_nonce` 密钥域分离**：SystemUI 补丁向通知注入的 `PendingIntent` 仅携带 16 字节随机 `reply_nonce`（全局 `auth_token` 绝不进入通知对象）；内存不可变记录有效期收紧为 **15 分钟**（上限 64 条），同一通知刷新立即作废旧 nonce，通知移除时经 `onNotificationRemoved` 即时吊销；处理回复时忽略外部可经 `fillIn` 篡改的元数据 extra。
-- **严格仅 QQ 范围与权限最小化**：监听、补丁、回投、回复全链路严格白名单仅放行 `com.tencent.mobileqq`；不静默授予 `RECEIVE_SENSITIVE_NOTIFICATIONS`；看门狗默认关闭，须用户知情同意后启用，可随时关闭清除且卸载自检自删。
-- **备份与传输隔离**：通过 Android 12+ `dataExtractionRules` 与 `fullBackupContent` 显式排除 `channel_auth.xml` 的云备份与换机迁移。
-- **导出组件保护与日志抑制**：`SetupActivity` 调试入口在 release 直接短路；`ReplyResultReceiver` 强制校验 `auth_token` 与仅 QQ 包名；`XposedProvider` 仅接受 uid 0/1000/本应用；release 包移除全部 `android.util.Log` 与 `XposedModule.log`。
+欢迎通过 [Issues](https://github.com/OnceILovedYouDear/StarSea/issues) 反馈适配问题或提交 Pull Request！提交前请确认：
 
-## 许可与商店分发
-
-**闭源专有软件。保留所有权利（All Rights Reserved）。** 详见 [LICENSE](LICENSE)。
-
-**允许**：
-
-- 阅读与审计本仓库源码（仅供阅读参考、安全审查与透明度）；
-- 从官方 [Releases](../../releases) 或**经版权人提交或书面授权的应用/模块商店**下载未经修改且保持官方原签名的 APK，并在你自己的设备上个人非商业使用；
-- **经版权人提交上架或书面授权的应用/模块商店**，可在保持官方原签 APK 字节级完整未修改、保留署名/许可声明/风险提示、且免费非商业分发的前提下托管与向用户分发本软件（版权人保留随时更新或撤回授权的权利）。
-
-**不允许**（未经作者书面许可）：
-
-- **自行构建、编译或从源码产出任何二进制**；
-- **用任何密钥为本软件签名或重新签名**；
-- 在授权商店与官方 Releases 之外再分发、镜像、转传本软件或其构建产物；
-- 发布修改版、fork、捆绑包或二次打包版本；
-- 商业使用、售卖、出租或转授权；
-- 换标、去除署名、风险告知或许可声明。
-
-> 只有带有官方证书指纹（`87:E3:FD:4E:4C:A5:F6:C3:2A:0D:E2:4D:9C:C2:C5:2D:6A:C0:C1:7A:B6:86:A1:D6:0A:18:97:D3:BC:75:DA:24`）且经官方 Releases 或授权商店分发的未修改 APK 属于授权安装产物。
+1. 本地运行 `./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleRelease` 全部通过；
+2. 遵循 [SECURITY.md](SECURITY.md) 中的安全红线（不引入 `INTERNET` 权限、不扩大通知作用域、不向 `su -c` 传参、不读取第三方私有配置）；
+3. 勿提交任何签名密钥、混淆映射表或个人设备标识信息。

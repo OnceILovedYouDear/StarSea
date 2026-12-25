@@ -10,9 +10,14 @@ local.properties
 Thumbs.db
 *.apk
 *.log
+mapping*.txt
+*-src.zip
 
 # Signing material - never commit
+.keystore/
 *.jks
 *.keystore
 *.bks
+*.p12
+*.pem
 keystore.properties

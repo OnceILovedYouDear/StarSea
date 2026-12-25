@@ -1,0 +1,26 @@
+Astralshore - Open Source & Third-Party Notices
+
+Astralshore Original Source Code
+  Repository: https://github.com/OnceILovedYouDear/StarSea
+  Copyright 2026 Astralshore Contributors
+  License: Apache License, Version 2.0
+  License URL: https://www.apache.org/licenses/LICENSE-2.0
+
+Third-Party Components (NOT covered by Astralshore's Apache-2.0 license):
+
+1. AstraIsland SDK (astraisland-sdk-0.1.3.aar)
+   Website: https://astraflow.cc/island/
+   SHA-256: dfac528518e446e3d880979a448bf1607d682ac8cc56bb375e79b3bdea72f449
+   License: PolyForm Noncommercial License 1.0.0
+   License URL: https://polyformproject.org/licenses/noncommercial/1.0.0
+   Required Notice: Copyright 2026 MuYuanXing / AstraIsland
+   Note: Strictly for noncommercial use only.
+
+2. libxposed (libxposed-api-102.jar, libxposed-interface-102.jar)
+   Website: https://github.com/libxposed/libxposed
+   License: Apache License, Version 2.0
+   License URL: https://www.apache.org/licenses/LICENSE-2.0
+
+3. Kotlin Standard Library (org.jetbrains.kotlin:kotlin-stdlib)
+   License: Apache License, Version 2.0
+   License URL: https://www.apache.org/licenses/LICENSE-2.0
