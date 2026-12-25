@@ -17,7 +17,8 @@ import android.view.View;
 import android.view.animation.LinearInterpolator;
 
 /**
- * Astralshore 首次启动「星海初绽」开启动画全屏浮层（纯 Java Canvas 60/120fps，零 onDraw 分配）。
+ * Astralshore「星海初绽」全屏开启动画浮层（纯 Java Canvas 60/120fps，零 onDraw 分配）。
+ * 每次打开应用（冷启动与后台重返前台）自动播放，亦可在设置页手动重播。
  *
  * 动画分三幕（总时长 2100ms，轻点任意处可平滑跳过）：
  *   1. 0.00–0.30：星海暮光背景渐显，中心棱镜星核苏醒，三层天青/紫藤/樱粉星环与 28 颗星尘花瓣放射绽放；

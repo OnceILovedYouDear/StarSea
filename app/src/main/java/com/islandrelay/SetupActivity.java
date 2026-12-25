@@ -62,7 +62,6 @@ public final class SetupActivity extends Activity {
     private static final String TAG = com.islandrelay.BuildConfig.DEBUG ? "IslandRelay" : "System";
     private static final String PREFS = "islandrelay_ui";
     static final String KEY_ACK = "risk_ack_v2";
-    static final String KEY_INTRO_SHOWN = "intro_anim_shown_v1";
     static final String KEY_WATCHDOG_ENABLED = "watchdog_enabled";
     static final String WATCHDOG_PATH = "/data/adb/service.d/01-islandrelay-watchdog.sh";
 
@@ -166,10 +165,18 @@ public final class SetupActivity extends Activity {
     private boolean rootDialogShowing = false;
     private boolean riskDialogShowing = false;
     private boolean introPlaying = false;
+    private boolean returnedFromBackground = false;
 
-    /** 是否应播放首次启动开启动画（纯静态可测）。 */
-    static boolean shouldPlayLaunchIntro(boolean shownBefore) {
-        return !shownBefore;
+    /** 冷启动/新打开页面是否播放开启动画：非系统配置重建时每次打开均播放（纯静态可测）。 */
+    static boolean shouldPlayLaunchIntroOnCreate(boolean isRestoredFromState) {
+        return !isRestoredFromState;
+    }
+
+    /** 退后台后重新打开前台是否播放开启动画：避免重入或覆盖门禁弹窗（纯静态可测）。 */
+    static boolean shouldPlayLaunchIntroOnStart(boolean returnedFromBackground,
+                                                boolean introPlaying,
+                                                boolean hasBlockingDialog) {
+        return returnedFromBackground && !introPlaying && !hasBlockingDialog;
     }
 
     /** 启动门禁决策动作（纯静态可测）。 */
@@ -203,8 +210,7 @@ public final class SetupActivity extends Activity {
         IslandBridge.get(this).addStateListener(islandStateListener);
         refresh();
         ui.postDelayed(this::refresh, 2500);
-        if (shouldPlayLaunchIntro(isIntroShown())) {
-            uiPrefs().edit().putBoolean(KEY_INTRO_SHOWN, true).apply();
+        if (shouldPlayLaunchIntroOnCreate(b != null)) {
             playLaunchIntro(true);
         } else {
             checkRootGate();
@@ -244,6 +250,19 @@ public final class SetupActivity extends Activity {
     }
 
     @Override
+    protected void onStart() {
+        super.onStart();
+        if (returnedFromBackground) {
+            boolean shouldPlay = shouldPlayLaunchIntroOnStart(
+                    true, introPlaying, rootDialogShowing || riskDialogShowing);
+            returnedFromBackground = false;
+            if (shouldPlay) {
+                playLaunchIntro(!rootGateChecked);
+            }
+        }
+    }
+
+    @Override
     protected void onResume() {
         super.onResume();
         refresh();
@@ -263,6 +282,27 @@ public final class SetupActivity extends Activity {
             facePayPanel.onPause();
         }
         super.onPause();
+    }
+
+    @Override
+    protected void onStop() {
+        if (!isChangingConfigurations() && !isFinishing()) {
+            returnedFromBackground = true;
+        }
+        if (introOverlay != null) {
+            introOverlay.stopAndRelease();
+            if (rootHost != null) {
+                rootHost.removeView(introOverlay);
+            }
+            introOverlay = null;
+            introPlaying = false;
+            if (mainShell != null) {
+                mainShell.animate().cancel();
+                mainShell.setScaleX(1f);
+                mainShell.setScaleY(1f);
+            }
+        }
+        super.onStop();
     }
 
     @Override
@@ -317,11 +357,7 @@ public final class SetupActivity extends Activity {
         return uiPrefs().getBoolean(KEY_WATCHDOG_ENABLED, false);
     }
 
-    private boolean isIntroShown() {
-        return uiPrefs().getBoolean(KEY_INTRO_SHOWN, false);
-    }
-
-    /** 播放首次启动（或用户手动重播）的星海初绽开启动画，结束后自动移除视图确保待机 0 帧。 */
+    /** 播放每次打开（或用户手动重播）的星海初绽开启动画，结束后自动移除视图确保待机 0 帧。 */
     private void playLaunchIntro(boolean runGateAfter) {
         if (rootHost == null || isFinishing() || isDestroyed()) {
             if (runGateAfter) checkRootGate();
@@ -1484,8 +1520,8 @@ public final class SetupActivity extends Activity {
                 aboutCard,
                 UiVectorIconView.Kind.SPARKLE_DICE,
                 SAKURA,
-                "重播首次开启动画",
-                "欣赏「星海初绽」60/120fps 全屏开屏动效（轻触可跳过）",
+                "重播开启动画",
+                "每次打开自动播放 · 欣赏「星海初绽」60/120fps 全屏开屏动效（轻触可跳过）",
                 () -> playLaunchIntro(false));
         page.addView(aboutCard);
 
