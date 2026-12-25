@@ -280,6 +280,16 @@ public class AppLogicTest {
         assertEquals("未知", SetupActivity.formatSignatureSummary(null));
         assertEquals("未知", SetupActivity.formatSignatureSummary("   "));
 
+        // 启动门禁：无 Root 阻断；有 Root 未同意直达风险告知；有 Root 已同意静默进入不重复弹窗
+        assertEquals(SetupActivity.StartupGateAction.BLOCK_NO_ROOT,
+                SetupActivity.resolveStartupGate(false, false));
+        assertEquals(SetupActivity.StartupGateAction.BLOCK_NO_ROOT,
+                SetupActivity.resolveStartupGate(false, true));
+        assertEquals(SetupActivity.StartupGateAction.SHOW_RISK_DISCLOSURE,
+                SetupActivity.resolveStartupGate(true, false));
+        assertEquals(SetupActivity.StartupGateAction.ENTER_SILENTLY,
+                SetupActivity.resolveStartupGate(true, true));
+
         // 未同意风险告知前绝不执行 Root 写盘同步通道凭据
         assertFalse(QqSocketSender.shouldSyncChannelToDisk(false));
         assertTrue(QqSocketSender.shouldSyncChannelToDisk(true));

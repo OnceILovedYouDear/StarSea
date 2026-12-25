@@ -153,8 +153,25 @@ public final class SetupActivity extends Activity {
     private Button settingsRequestScopeBtn;
 
     private boolean updatingWatchdogUi = false;
-    private boolean rootGateShown = false;
+    private boolean rootGateChecked = false;
+    private boolean rootGateChecking = false;
     private boolean rootDialogShowing = false;
+    private boolean riskDialogShowing = false;
+
+    /** 启动门禁决策动作（纯静态可测）。 */
+    enum StartupGateAction {
+        /** 未获取到 Root 权限：弹窗阻断并提示退出。 */
+        BLOCK_NO_ROOT,
+        /** 已获取 Root 且尚未同意风险告知：直接弹出必读风险与权限告知弹窗。 */
+        SHOW_RISK_DISCLOSURE,
+        /** 已获取 Root 且已同意过风险告知：静默直达主界面，不再重复弹窗。 */
+        ENTER_SILENTLY
+    }
+
+    static StartupGateAction resolveStartupGate(boolean rootGranted, boolean riskAcked) {
+        if (!rootGranted) return StartupGateAction.BLOCK_NO_ROOT;
+        return riskAcked ? StartupGateAction.ENTER_SILENTLY : StartupGateAction.SHOW_RISK_DISCLOSURE;
+    }
 
     private final Runnable islandStateListener = () -> ui.post(() -> {
         if (isFinishing() || isDestroyed()) return;
@@ -214,7 +231,7 @@ public final class SetupActivity extends Activity {
             facePayPanel.onResume();
             syncFacePaySummaries();
         }
-        if (!rootGateShown) checkRootGate();
+        if (!rootGateChecked && !rootGateChecking) checkRootGate();
         if (isRiskAcked()) {
             applySelfPermissionsIfAgreed(false);
         }
@@ -276,21 +293,31 @@ public final class SetupActivity extends Activity {
         return uiPrefs().getBoolean(KEY_WATCHDOG_ENABLED, false);
     }
 
-    // ───────────────────── Root 进入检测弹窗 ─────────────────────
+    // ───────────────────── 启动门禁（无 Root 阻断 / 未同意直达风险告知 / 已同意静默进入） ─────────────────────
 
     private void checkRootGate() {
+        if (rootGateChecked || rootGateChecking) return;
+        rootGateChecking = true;
         new Thread(() -> {
             boolean root = RootUi.available();
             ui.post(() -> {
-                if (!rootGateShown) {
-                    rootGateShown = true;
-                    showRootDialog(root);
+                rootGateChecking = false;
+                if (isFinishing() || isDestroyed() || rootGateChecked) return;
+                rootGateChecked = true;
+                StartupGateAction action = resolveStartupGate(root, isRiskAcked());
+                if (action == StartupGateAction.BLOCK_NO_ROOT) {
+                    showNoRootDialog();
+                } else if (action == StartupGateAction.SHOW_RISK_DISCLOSURE) {
+                    showRiskDisclosureDialog(true);
+                } else {
+                    applySelfPermissionsIfAgreed(false);
+                    refresh();
                 }
             });
         }).start();
     }
 
-    private void showRootDialog(boolean granted) {
+    private void showNoRootDialog() {
         if (rootDialogShowing || isFinishing() || isDestroyed()) return;
         rootDialogShowing = true;
         final Dialog d = new Dialog(this);
@@ -300,16 +327,14 @@ public final class SetupActivity extends Activity {
         LinearLayout box = makeDialogCard();
 
         TextView title = new TextView(this);
-        title.setText(granted ? "已获取 Root 权限" : "未获取 Root 权限");
+        title.setText("未获取 Root 权限");
         title.setTextSize(18f);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setTextColor(TEXT);
         box.addView(title);
 
         TextView body = new TextView(this);
-        body.setText(granted
-                ? "已检测到 Root 权限。阅读并同意「风险与权限告知」后即可开始使用。"
-                : "未检测到 Root 权限，无法正常使用该软件。请在 Root 管理器中给予该软件 Root 权限。");
+        body.setText("未检测到 Root 权限，无法正常使用该软件。请在 Root 管理器中给予该软件 Root 权限。");
         body.setTextSize(13.5f);
         body.setTextColor(TEXT2);
         body.setLineSpacing(dp(3), 1f);
@@ -318,7 +343,7 @@ public final class SetupActivity extends Activity {
         blp.topMargin = dp(12);
         box.addView(body, blp);
 
-        final Button ok = makePrimaryDialogButton(granted ? "继续" : "退出", granted ? ACCENT : DANGER);
+        final Button ok = makePrimaryDialogButton("退出", DANGER);
         LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         alp.topMargin = dp(16);
@@ -327,16 +352,7 @@ public final class SetupActivity extends Activity {
         ok.setOnClickListener(v -> {
             d.dismiss();
             rootDialogShowing = false;
-            if (granted) {
-                if (!isRiskAcked()) {
-                    showRiskDisclosureDialog(true);
-                } else {
-                    applySelfPermissionsIfAgreed(false);
-                    refresh();
-                }
-            } else {
-                finishAffinity();
-            }
+            finishAffinity();
         });
 
         showCenteredDialog(d, box);
@@ -368,10 +384,12 @@ public final class SetupActivity extends Activity {
     }
 
     private void showRiskDisclosureDialog(boolean requireAgree) {
-        if (isFinishing() || isDestroyed()) return;
+        if (riskDialogShowing || isFinishing() || isDestroyed()) return;
+        riskDialogShowing = true;
         final Dialog d = new Dialog(this);
         d.requestWindowFeature(Window.FEATURE_NO_TITLE);
         d.setCancelable(!requireAgree);
+        d.setOnDismissListener(x -> riskDialogShowing = false);
 
         LinearLayout box = makeDialogCard();
 

@@ -4,8 +4,8 @@
 
 | Version | Supported |
 | --- | --- |
-| `v2.38` (latest `main`) | Yes |
-| `< v2.38` | No |
+| `v2.39` (latest `main`) | Yes |
+| `< v2.39` | No |
 
 ## Security Boundaries & Trust Model
 
